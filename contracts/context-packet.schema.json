@@ -25,7 +25,7 @@
     "version": {"type": "integer", "minimum": 1},
     "previous_version": {"type": ["integer", "null"], "minimum": 1},
     "visibility": {"$ref": "#/$defs/id"},
-    "content_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "content_hash": {"type": "string", "minLength": 71, "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$"},
     "created_at": {"type": "string", "format": "date-time"}
   },
   "$defs": {"id": {"type": "string", "minLength": 1, "pattern": "\\S"}}

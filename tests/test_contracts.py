@@ -42,7 +42,7 @@ class ContractTests(unittest.TestCase):
 
     def test_invalid_contexts(self):
         cases = []
-        for field, value in [("tenant_id", " "), ("content_hash", "sha256:bad"), ("created_at", "yesterday"), ("version", 0)]:
+        for field, value in [("tenant_id", " "), ("content_hash", "sha256:bad"), ("content_hash", "sha256:" + "a" * 64 + "\n"), ("created_at", "yesterday"), ("version", 0)]:
             case = copy.deepcopy(CONTEXT)
             case[field] = value
             cases.append(case)
