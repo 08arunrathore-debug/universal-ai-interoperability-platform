@@ -2,3 +2,33 @@
 Universal AI Interoperability Platform
 
 This repository is an early prototype, not a production service. See the [architecture and roadmap](docs/unified_ai_platform_architecture.md), [provider compatibility evidence](docs/provider-compatibility.md), [message contracts](contracts/README.md), and [local context-store prototype](platform_core/README.md).
+
+## Local MCP prototype
+
+The local stdio server lets an MCP host publish and retrieve context in one preconfigured project. It uses a fixed local identity configured at startup; this is a single-user development setup, not remote authentication or multi-user security.
+
+From the repository root, on a POSIX system:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+mkdir -p "$HOME/.local/share/universal-ai-platform"
+chmod 700 "$HOME/.local/share/universal-ai-platform"
+.venv/bin/python -m platform_core.setup_cli init \
+  --db "$HOME/.local/share/universal-ai-platform/context.sqlite" \
+  --tenant local --project demo --user local-user
+```
+
+Configure an MCP host to launch the server using the absolute path to this repository's `.venv/bin/python` as `command`, and these `args` (replace the example paths with absolute paths on your machine):
+
+```json
+{
+  "command": "/absolute/path/to/repository/.venv/bin/python",
+  "args": ["-m", "platform_core.mcp_server", "--db", "/absolute/path/to/private/context.sqlite", "--tenant", "local", "--project", "demo", "--user", "local-user"],
+  "env": {"PYTHONPATH": "/absolute/path/to/repository"}
+}
+```
+
+Configure a second local MCP host with the same database and identity to share context. Client-specific configuration and support vary; this setup has not been verified against every host. Only connect hosts you trust: each host can act as the configured local user. Context is stored in plaintext; the private directory and trusted, non-replaceable ancestor directories are required. Path checks do not protect against a hostile process that can replace an ancestor or access the same OS account. The server exposes no remote listener or administrative tools.
+
+Run the automated checks with `.venv/bin/python -m unittest discover -s tests`.

@@ -1,0 +1,2 @@
+# Python MCP SDK; the lower bound includes the security fixes in 1.30.
+mcp>=1.30,<2
