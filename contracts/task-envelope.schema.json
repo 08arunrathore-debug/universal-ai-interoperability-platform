@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-ai-interoperability-platform.example/contracts/task-envelope/v1",
+  "title": "TaskEnvelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["task_id", "trace_id", "parent_task_id", "tenant_id", "project_id", "requested_by", "source_agent", "target_agent", "objective", "context_refs", "allowed_capabilities", "status", "hop_count", "idempotency_key", "policy_version", "authorization_ref", "budget"],
+  "properties": {
+    "task_id": {"$ref": "#/$defs/id"}, "trace_id": {"$ref": "#/$defs/id"},
+    "parent_task_id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "tenant_id": {"$ref": "#/$defs/id"}, "project_id": {"$ref": "#/$defs/id"},
+    "requested_by": {"$ref": "#/$defs/id"}, "source_agent": {"$ref": "#/$defs/id"},
+    "target_agent": {"$ref": "#/$defs/id"}, "objective": {"$ref": "#/$defs/id"},
+    "context_refs": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
+    "allowed_capabilities": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
+    "status": {"enum": ["submitted", "validated", "queued", "running", "approval", "cancelled", "failed", "finalizing", "completed", "artifact_stored"]},
+    "hop_count": {"type": "integer", "minimum": 0},
+    "idempotency_key": {"$ref": "#/$defs/id"}, "policy_version": {"$ref": "#/$defs/id"},
+    "authorization_ref": {"$ref": "#/$defs/id"},
+    "budget": {
+      "type": "object", "additionalProperties": false,
+      "required": ["max_tokens", "max_cost_usd", "max_runtime_seconds"],
+      "properties": {
+        "max_tokens": {"type": "integer", "minimum": 1},
+        "max_cost_usd": {"type": "number", "minimum": 0},
+        "max_runtime_seconds": {"type": "integer", "minimum": 1}
+      }
+    }
+  },
+  "$defs": {"id": {"type": "string", "minLength": 1, "pattern": "\\S"}}
+}

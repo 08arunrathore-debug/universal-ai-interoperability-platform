@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-ai-interoperability-platform.example/contracts/context-packet/v1",
+  "title": "ContextPacket",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["context_id", "tenant_id", "project_id", "source", "type", "summary", "content_ref", "classification", "trust_level", "version", "previous_version", "visibility", "content_hash", "created_at"],
+  "properties": {
+    "context_id": {"$ref": "#/$defs/id"},
+    "tenant_id": {"$ref": "#/$defs/id"},
+    "project_id": {"$ref": "#/$defs/id"},
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["provider", "agent_id", "session_id", "user_id"],
+      "properties": {
+        "provider": {"$ref": "#/$defs/id"}, "agent_id": {"$ref": "#/$defs/id"},
+        "session_id": {"$ref": "#/$defs/id"}, "user_id": {"$ref": "#/$defs/id"}
+      }
+    },
+    "type": {"$ref": "#/$defs/id"},
+    "summary": {"type": "string", "minLength": 1},
+    "content_ref": {"$ref": "#/$defs/id"},
+    "classification": {"$ref": "#/$defs/id"},
+    "trust_level": {"$ref": "#/$defs/id"},
+    "version": {"type": "integer", "minimum": 1},
+    "previous_version": {"type": ["integer", "null"], "minimum": 1},
+    "visibility": {"$ref": "#/$defs/id"},
+    "content_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "created_at": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {"id": {"type": "string", "minLength": 1, "pattern": "\\S"}}
+}
