@@ -1,0 +1,108 @@
+"""Integration tests against an actual SDK client and subprocess stdio transport."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from platform_core.context_store import AccessDenied, ContextStore
+from platform_core.mcp_server import create_server
+
+
+class MCPServerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = Path(self.tmp.name) / "context #1.sqlite"
+        self.store = ContextStore(self.db)
+        self.db.chmod(0o600)
+        self.store.provision_project("tenant", "project")
+        self.store.set_membership("tenant", "project", "alice", "writer")
+        self.store.provision_project("tenant", "other")
+        self.store.set_membership("tenant", "other", "alice", "writer")
+        self.params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "platform_core.mcp_server", "--db", str(self.db), "--tenant", "tenant",
+                  "--user", "alice", "--project", "project"],
+            cwd=Path(__file__).resolve().parents[1],
+        )
+
+    async def test_stdio_client_publish_read_update_revoke_and_scope(self):
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                tools = await client.list_tools()
+                self.assertEqual({t.name for t in tools.tools}, {"context_publish", "context_get", "context_list"})
+                for tool in tools.tools:
+                    self.assertTrue({"tenant", "user", "project"}.isdisjoint(tool.inputSchema.get("properties", {})))
+                first = await client.call_tool("context_publish", {"summary": "Decision", "content": "first"})
+                self.assertFalse(first.isError, first)
+                item = first.structuredContent
+                self.assertEqual((item["project_id"], item["author"], item["version"]), ("project", "alice", 1))
+                for invalid in (True, "1", 1.0):
+                    rejected = await client.call_tool("context_publish", {
+                        "summary": "Invalid version", "content": "data", "context_id": item["context_id"],
+                        "expected_version": invalid,
+                    })
+                    self.assertTrue(rejected.isError)
+                rejected = await client.call_tool("context_get", {"context_id": item["context_id"], "version": True})
+                self.assertTrue(rejected.isError)
+                rejected = await client.call_tool("context_list", {"limit": "1"})
+                self.assertTrue(rejected.isError)
+                # Extra untrusted input cannot switch the bound identity or project.
+                attempt = await client.call_tool("context_publish", {"summary": "Scoped", "content": "data", "project": "other", "user": "mallory"})
+                if not attempt.isError:
+                    self.assertEqual((attempt.structuredContent["project_id"], attempt.structuredContent["author"]), ("project", "alice"))
+                read_result = await client.call_tool("context_get", {"context_id": item["context_id"]})
+                self.assertEqual(read_result.structuredContent["content"], "first")
+                updated = await client.call_tool("context_publish", {"summary": "Updated", "content": "second", "context_id": item["context_id"], "expected_version": 1})
+                self.assertEqual(updated.structuredContent["version"], 2)
+                conflict = await client.call_tool("context_publish", {"summary": "Stale", "content": "wrong", "context_id": item["context_id"], "expected_version": 1})
+                self.assertTrue(conflict.isError)
+                listing = await client.call_tool("context_list", {})
+                self.assertFalse(listing.isError, listing)
+                self.assertNotIn("content", listing.structuredContent["result"][0])
+                self.store.set_membership("tenant", "project", "alice", None)
+                denied = await client.call_tool("context_get", {"context_id": item["context_id"]})
+                self.assertTrue(denied.isError)
+                denied = await client.call_tool("context_list", {})
+                self.assertTrue(denied.isError)
+
+    async def test_context_is_shared_between_independent_client_processes(self):
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as first_client:
+                await first_client.initialize()
+                published = await first_client.call_tool("context_publish", {"summary": "Shared", "content": "from client one"})
+                self.assertFalse(published.isError, published)
+                context_id = published.structuredContent["context_id"]
+        # Closing the first session stops its server process. The second client
+        # starts a separate server and retrieves the persisted context.
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as second_client:
+                await second_client.initialize()
+                retrieved = await second_client.call_tool("context_get", {"context_id": context_id})
+                self.assertFalse(retrieved.isError, retrieved)
+                self.assertEqual(retrieved.structuredContent["content"], "from client one")
+
+    async def test_startup_rejects_missing_insecure_and_unauthorized_databases(self):
+        missing = self.db.parent / "missing.sqlite"
+        with self.assertRaises(ValueError):
+            create_server(missing, "tenant", "alice", "project")
+        self.assertFalse(missing.exists())
+        self.db.chmod(0o644)
+        with self.assertRaises(ValueError):
+            create_server(self.db, "tenant", "alice", "project")
+        self.db.chmod(0o600)
+        with self.assertRaises(AccessDenied):
+            create_server(self.db, "tenant", "nobody", "project")
+        empty = self.db.parent / "empty.sqlite"
+        empty.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            create_server(empty, "tenant", "alice", "project")
+        self.assertEqual(empty.stat().st_size, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
