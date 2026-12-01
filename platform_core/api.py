@@ -92,6 +92,15 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     async def health():
         return {"status": "ok"}
 
+    @app.get("/v1/projects")
+    async def project_list(limit: Annotated[int, Query(ge=1, le=100)] = 100, after: str | None = None,
+                           authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "project.read")
+        try:
+            return await asyncio.to_thread(store.list_projects, principal, limit=limit, after=after)
+        except ValueError:
+            raise HTTPException(422, "Invalid page") from None
+
     @app.get("/v1/projects/{project_id}/contexts/{context_id}")
     async def context_get(project_id: str, context_id: str, version: Annotated[int | None, Query(ge=1, lt=2**63)] = None,
                           authorization: list[str] | None = Header(default=None)):

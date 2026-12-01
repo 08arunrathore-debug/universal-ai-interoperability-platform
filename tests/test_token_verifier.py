@@ -58,6 +58,16 @@ class TokenVerifierTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(InvalidToken):
             await self.verifier(httpx.Response(200, json=self.claims)).verify("not valid")
 
+    async def test_scope_must_follow_oauth_space_delimited_grammar(self):
+        for scope in ("context.read\tcontext.write", "context.read\ncontext.write", "context.read\u00a0context.write",
+                      " context.read", "context.read ", "context.read  context.write", 'context.read "write"',
+                      r"context.read context\write"):
+            with self.subTest(scope=repr(scope)):
+                with self.assertRaises(InvalidToken):
+                    await self.verifier(httpx.Response(200, json=dict(self.claims, scope=scope))).verify("secret-token")
+        claims = await self.verifier(httpx.Response(200, json=dict(self.claims, scope="context.read context.write"))).verify("secret-token")
+        self.assertEqual(claims.scopes, frozenset({"context.read", "context.write"}))
+
     async def test_redirects_outages_and_invalid_responses_fail_closed(self):
         for response in (httpx.Response(302, headers={"location": "https://attacker.example"}),
                          httpx.Response(500), httpx.Response(200, content=b"not json"),
