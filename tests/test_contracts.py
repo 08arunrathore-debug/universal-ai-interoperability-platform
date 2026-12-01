@@ -52,6 +52,57 @@ class ContractTests(unittest.TestCase):
         for case in cases:
             self.assertFalse(validator("context-packet.schema.json").is_valid(case))
 
+    def test_context_revision_shape(self):
+        check = validator("context-packet.schema.json")
+        for version, previous, valid in [
+            (1, None, True), (1, 1, False), (2, None, False),
+            (2, 1, True), (3, 2, True),
+        ]:
+            with self.subTest(version=version, previous=previous):
+                case = copy.deepcopy(CONTEXT)
+                case["version"] = version
+                case["previous_version"] = previous
+                self.assertEqual(check.is_valid(case), valid)
+
+        # Schema validates the shape only. A service must verify the referenced
+        # revision is earlier, exists, and is the current parent under concurrency.
+        case = copy.deepcopy(CONTEXT)
+        case.update(version=2, previous_version=999)
+        self.assertTrue(check.is_valid(case))
+
+    def test_identifier_constraints_match_local_store_for_representative_values(self):
+        from platform_core.context_store import _identifier
+
+        values = ["a", "a b", "a" * 128, "", " ", " a", "a ",
+                  "a\nb", "a\x00b", "a\x7fb", "a" * 129, "\u2003a", "a\u2003"]
+        for name, example in [("context-packet.schema.json", CONTEXT), ("task-envelope.schema.json", TASK)]:
+            check = validator(name)
+            for value in values:
+                with self.subTest(name=name, value=repr(value)):
+                    try:
+                        _identifier(value, "id")
+                        allowed_by_store = True
+                    except ValueError:
+                        allowed_by_store = False
+                    case = copy.deepcopy(example)
+                    case["tenant_id"] = value
+                    self.assertEqual(check.is_valid(case), allowed_by_store)
+
+    def test_objective_is_text_not_an_identifier(self):
+        case = copy.deepcopy(TASK)
+        case["objective"] = "Perform a detailed task.\n" * 20
+        self.assertTrue(validator("task-envelope.schema.json").is_valid(case))
+        case["objective"] = " \n "
+        self.assertFalse(validator("task-envelope.schema.json").is_valid(case))
+
+    def test_nested_and_array_identifiers_use_the_same_rules(self):
+        context = copy.deepcopy(CONTEXT)
+        context["source"]["user_id"] = "user\nforged"
+        self.assertFalse(validator("context-packet.schema.json").is_valid(context))
+        task = copy.deepcopy(TASK)
+        task["allowed_capabilities"] = [" capability "]
+        self.assertFalse(validator("task-envelope.schema.json").is_valid(task))
+
     def test_invalid_tasks(self):
         cases = []
         for field, value in [("status", "unknown"), ("hop_count", -1), ("authorization_ref", ""), ("allowed_capabilities", ["read", "read"])]:
