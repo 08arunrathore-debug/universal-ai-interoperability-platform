@@ -84,6 +84,11 @@ def create_server(db_path, tenant, user, project):
         return {"items": [store.configured_project(principal, project)], "next_cursor": None}
 
     @server.tool(structured_output=True)
+    def audit_list(limit: Annotated[int, Strict()] = 100, after: str | None = None) -> dict[str, Any]:
+        """List mutation metadata for writers; use next_cursor to page or the last event_id to poll at the tail."""
+        return store.audit_list(principal, project, limit=limit, after=after)
+
+    @server.tool(structured_output=True)
     def context_publish(summary: str, content: str, context_id: str | None = None,
                         expected_version: Annotated[int, Strict()] = 0) -> dict[str, Any]:
         """Create a context, or append a revision using its current expected_version."""

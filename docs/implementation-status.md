@@ -1,6 +1,6 @@
 # Implementation status
 
-Status reviewed on 2026-12-01 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. This review does not record a new test run or claim external client verification.
+Status reviewed on 2026-12-01 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. A Claude Code stdio connection smoke test is recorded below; it is not a tool-use or cross-host test.
 
 ## Phase 0 — Architecture validation and proof of concept
 
@@ -8,7 +8,7 @@ Status reviewed on 2026-12-01 against the [reference architecture and roadmap](u
 |---|---|---|
 | P0.01 | Partial | The [reference architecture](unified_ai_platform_architecture.md) describes proposed scope, requirements, assumptions and unresolved decisions. Product and deployment requirements remain unconfirmed. |
 | P0.02 | Partial | The [provider compatibility assessment](provider-compatibility.md) records documented capabilities and limits; deployment-specific clients, accounts and terms remain to be verified. |
-| P0.03 | Partial | The [local MCP server](../platform_core/mcp_server.py) uses stdio, with an SDK client and subprocess integration tests in [test_mcp_server.py](../tests/test_mcp_server.py). Real host transport and authentication compatibility remain unverified. |
+| P0.03 | Partial | The [local MCP server](../platform_core/mcp_server.py) uses stdio, with an SDK client and subprocess integration tests in [test_mcp_server.py](../tests/test_mcp_server.py). Claude Code 2.1.332 reported a [successful local connection](provider-compatibility.md); tool use, remote transport and authentication remain unverified. |
 | P0.04 | Partial | [Provider documentation](provider-compatibility.md) identifies prospective execution surfaces. No programmatic provider execution integration is implemented or tested here. |
 | P0.05 | Unverified | Commercial terms, privacy, retention and residency must be evaluated for actual provider accounts and intended use. |
 | P0.06 | Partial | Initial [ContextPacket](../contracts/context-packet.schema.json) and [TaskEnvelope](../contracts/task-envelope.schema.json) schemas and [contract tests](../tests/test_contracts.py) exist. They are proposed wire shapes; validation does not authenticate or authorize fields. |
@@ -35,7 +35,7 @@ Status reviewed on 2026-12-01 against the [reference architecture and roadmap](u
 | P1.10 | Partial | Local context revisions are append-only through the store API with optimistic concurrency, author, timestamps and hashes; see [tests](../tests/test_context_store.py). Stored records are not complete ContextPackets, and hashes are not verified on read. |
 | P1.11 | Partial | The [local artifact store](../platform_core/artifact_store.py) persists bounded bytes in SQLite with project membership checks; it is not production object storage. |
 | P1.12 | Partial | The [local handoff store](../platform_core/handoff_store.py) saves handoffs with exact context revision references. Cross-application interoperability remains unverified. |
-| P1.13 | Not implemented | There is no audit metadata logging system. |
+| P1.13 | Partial | Successful local context, artifact and handoff writes produce [transactional metadata](../platform_core/context_store.py) visible to project writers. Reads, failures, membership changes and historical actions are not recorded; SQLite owners can modify logs. Production audit controls remain absent. |
 | P1.14 | Not implemented | There is no DLP or secret-scanning pipeline. Input bounds and local access checks exist but do not satisfy this item. |
 | P1.15 | Not implemented | There is no connection setup dashboard. |
 | P1.16 | Not implemented | Automated SDK client tests exist, but integration tests for three distinct AI applications have not been demonstrated. |

@@ -63,6 +63,7 @@ class ArtifactStore:
                 (tenant_id, project_id, artifact_id, author, title, content, content_hash, created_at)
                 VALUES (:tenant_id, :project_id, :artifact_id, :author, :title, :content, :content_hash, :created_at)""",
                 artifact)
+            self._contexts._audit(db, principal, project_id, "artifact.publish", artifact["artifact_id"])
             return artifact
 
     def get(self, principal, project_id, artifact_id):
