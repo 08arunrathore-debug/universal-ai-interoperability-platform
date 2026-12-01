@@ -1,0 +1,81 @@
+# Implementation status
+
+Status reviewed on 2026-12-01 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. This review does not record a new test run or claim external client verification.
+
+## Phase 0 — Architecture validation and proof of concept
+
+| ID | Status | Evidence and remaining work |
+|---|---|---|
+| P0.01 | Partial | The [reference architecture](unified_ai_platform_architecture.md) describes proposed scope, requirements, assumptions and unresolved decisions. Product and deployment requirements remain unconfirmed. |
+| P0.02 | Partial | The [provider compatibility assessment](provider-compatibility.md) records documented capabilities and limits; deployment-specific clients, accounts and terms remain to be verified. |
+| P0.03 | Partial | The [local MCP server](../platform_core/mcp_server.py) uses stdio, with an SDK client and subprocess integration tests in [test_mcp_server.py](../tests/test_mcp_server.py). Real host transport and authentication compatibility remain unverified. |
+| P0.04 | Partial | [Provider documentation](provider-compatibility.md) identifies prospective execution surfaces. No programmatic provider execution integration is implemented or tested here. |
+| P0.05 | Unverified | Commercial terms, privacy, retention and residency must be evaluated for actual provider accounts and intended use. |
+| P0.06 | Partial | Initial [ContextPacket](../contracts/context-packet.schema.json) and [TaskEnvelope](../contracts/task-envelope.schema.json) schemas and [contract tests](../tests/test_contracts.py) exist. They are proposed wire shapes; validation does not authenticate or authorize fields. |
+| P0.07 | Partial | The [architecture threat model](unified_ai_platform_architecture.md#4-threat-model-and-security-matrix) documents threats and proposed controls. Production mitigations and independent assessment remain unverified. |
+| P0.08 | Partial | The [local context store](../platform_core/context_store.py) models tenant, project, principal and viewer/writer membership; identities and provisioning are trusted inputs. Authentication and delegated agent identities are not implemented. |
+| P0.09 | Partial | Local [handoffs](../platform_core/handoff_store.py) pin context revisions, and [SDK subprocess tests](../tests/test_mcp_server.py) exercise sharing between client sessions. Two independent AI applications have not been shown sharing permission-controlled context. |
+| P0.10 | Partial | Automated [contract](../tests/test_contracts.py), [context](../tests/test_context_store.py), [handoff](../tests/test_handoff_store.py), [artifact](../tests/test_artifact_store.py), [bootstrap](../tests/test_setup_cli.py) and [MCP](../tests/test_mcp_server.py) tests exist. Provider and real-client integration validation is outstanding. |
+
+**Exit criterion not met:** two independent AI applications must successfully share the same permission-controlled project context through a prototype MCP server. Separate SDK sessions are useful protocol tests but do not establish this criterion.
+
+## Phase 1 — MVP communication hub
+
+| ID | Status | Evidence and remaining work |
+|---|---|---|
+| P1.01 | Not implemented | No FastAPI backend foundation is present. |
+| P1.02 | Not implemented | The [MCP server](../platform_core/mcp_server.py) is local stdio only; there is no remote MCP endpoint. |
+| P1.03 | Partial | The local stdio server provides a bridge for a trusted, preconfigured identity and project; see the [setup instructions](../README.md#local-mcp-prototype). Host compatibility has not been established. |
+| P1.04 | Not implemented | There is no OAuth/OIDC authentication. Startup identity is trusted local configuration. |
+| P1.05 | Partial | Trusted administration can provision projects and memberships in [ContextStore](../platform_core/context_store.py); there is no tenant/project management product or authenticated administration. |
+| P1.06 | Partial | Local membership checks enforce viewer/writer access per operation, with isolation and revocation exercised by [tests](../tests/test_context_store.py). This is not remote multi-user security. |
+| P1.07 | Not implemented | There is no connected-application registry. |
+| P1.08 | Partial | Local [context publication, retrieval and search](../platform_core/context_store.py) are exposed through MCP. Search is a literal SQLite scan, and the deployment is local and trusted. |
+| P1.09 | Not implemented | Semantic project memory and embedding-based retrieval are absent. |
+| P1.10 | Partial | Local context revisions are append-only through the store API with optimistic concurrency, author, timestamps and hashes; see [tests](../tests/test_context_store.py). Stored records are not complete ContextPackets, and hashes are not verified on read. |
+| P1.11 | Partial | The [local artifact store](../platform_core/artifact_store.py) persists bounded bytes in SQLite with project membership checks; it is not production object storage. |
+| P1.12 | Partial | The [local handoff store](../platform_core/handoff_store.py) saves handoffs with exact context revision references. Cross-application interoperability remains unverified. |
+| P1.13 | Not implemented | There is no audit metadata logging system. |
+| P1.14 | Not implemented | There is no DLP or secret-scanning pipeline. Input bounds and local access checks exist but do not satisfy this item. |
+| P1.15 | Not implemented | There is no connection setup dashboard. |
+| P1.16 | Not implemented | Automated SDK client tests exist, but integration tests for three distinct AI applications have not been demonstrated. |
+
+**Exit criterion not met:** permission-aware context transfer across three supported AI applications, including tenant isolation and revocation tests, must be demonstrated. Local store and SDK tests do not establish actual provider compatibility or authenticated cross-client isolation.
+
+## Phase 2 — Agent delegation and workflow automation
+
+The following roadmap items are not implemented in the repository:
+
+| IDs | Planned capabilities |
+|---|---|
+| P2.01–P2.03 | LiteLLM model gateway, model provider registry, agent capability registry |
+| P2.04–P2.07 | Temporal orchestration, LangGraph coordinator, durable TaskEnvelope lifecycle, event bus and transactional outbox |
+| P2.08–P2.13 | Agent delegation API, A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
+| P2.14–P2.18 | Human approvals, isolated coding runtime, cancellation and retries, cost reservation and reconciliation, execution dashboard |
+
+The [TaskEnvelope schema](../contracts/task-envelope.schema.json) is a contract only; it is not a durable execution engine. **Exit criterion not met:** no complete multi-agent coding workflow and business automation workflow have been demonstrated with auditable identities, approvals and failure recovery. Real integrations also depend on provider access, permissions and terms.
+
+## Phase 3 — Production hardening
+
+The following roadmap items are not implemented or have not been demonstrated:
+
+| IDs | Planned capabilities or verification |
+|---|---|
+| P3.01–P3.04 | Enterprise SSO, deprovisioning, token broker, vault integration and credential rotation |
+| P3.05–P3.09 | Fine-grained policy engine, workload identities and mTLS, strong sandbox isolation, egress controls, tool and agent provenance verification |
+| P3.10–P3.14 | Supply-chain scanning and signing, advanced DLP, prompt-injection evaluation, distributed tracing, SIEM and alerts |
+| P3.15–P3.20 | Backup and recovery, performance testing, incident response procedures, independent penetration testing, privacy and retention controls, pilot deployment |
+
+**Exit criterion not met:** production security tests and recovery must be demonstrated, critical vulnerabilities resolved, and a pilot deployment formally approved. Independent penetration testing and a real pilot require external participants and evidence; local prototype tests cannot substitute for them.
+
+## Phase 4 — Enterprise scaling and ecosystem
+
+The following roadmap items are not implemented or have not been demonstrated:
+
+| IDs | Planned capabilities or verification |
+|---|---|
+| P4.01–P4.07 | Kubernetes scaling, worker pools, multi-region deployment, tenant-specific keys, dedicated data planes, hybrid/private deployment, self-hosted agent runner |
+| P4.08–P4.12 | Connector SDK and marketplace, organizational agent registry, advanced semantic routing, parallel multi-agent scheduling |
+| P4.13–P4.18 | Enterprise governance dashboard, FinOps reporting, usage billing, data residency management, compliance evidence automation, enterprise administration and support |
+
+Enterprise deployment and compliance claims require actual infrastructure, operational evidence, customer requirements and applicable independent assessments. No such validation is established by this repository.

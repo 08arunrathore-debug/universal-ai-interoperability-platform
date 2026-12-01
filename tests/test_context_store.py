@@ -122,6 +122,59 @@ class ContextStoreTests(unittest.TestCase):
         self.assertNotIn(old["context_id"], [r["context_id"] for r in self.store.list_latest(self.writer, "shared")])
         self.assertEqual(self.store.search(self.writer, "shared", "needle")[0]["context_id"], old["context_id"])
 
+    def test_search_pages_are_project_scoped_and_recheck_access(self):
+        first = self.store.publish(self.writer, "shared", "shared needle", "content")
+        second = self.store.publish(self.writer, "shared", "shared needle", "content")
+        self.store.provision_project("tenant-a", "other")
+        self.store.set_membership("tenant-a", "other", "alice", "writer")
+        self.store.publish(self.writer, "other", "shared needle", "private")
+        page = self.store.search_page(self.viewer, "shared", "needle", limit=1)
+        self.assertIsNotNone(page["next_cursor"])
+        following = self.store.search_page(self.viewer, "shared", "needle", limit=1, after=page["next_cursor"])
+        self.assertEqual({page["items"][0]["context_id"], following["items"][0]["context_id"]}, {first["context_id"], second["context_id"]})
+        self.assertIsNone(following["next_cursor"])
+        self.store.set_membership("tenant-a", "shared", "bob", None)
+        with self.assertRaises(AccessDenied):
+            self.store.search_page(self.viewer, "shared", "needle", limit=1, after=page["next_cursor"])
+
+    def test_list_projects_is_principal_scoped_paginated_and_revocable(self):
+        for project in ("alpha", "beta", "private"):
+            self.store.provision_project("tenant-a", project)
+        for project in ("alpha", "beta"):
+            self.store.set_membership("tenant-a", project, "alice", "viewer")
+        self.store.set_membership("tenant-a", "private", "bob", "writer")
+        self.store.provision_project("tenant-b", "foreign")
+        self.store.set_membership("tenant-b", "foreign", "alice", "writer")
+        first = self.store.list_projects(self.writer, limit=1)
+        self.assertEqual(first, {"items": [{"project_id": "alpha", "role": "viewer"}], "next_cursor": "alpha"})
+        self.store.set_membership("tenant-a", "beta", "alice", None)
+        second = self.store.list_projects(self.writer, limit=1, after=first["next_cursor"])
+        self.assertEqual(second, {"items": [{"project_id": "shared", "role": "writer"}], "next_cursor": None})
+        self.assertEqual(self.store.list_projects(Principal("tenant-a", "nobody"))["items"], [])
+        self.assertEqual(self.store.list_projects(Principal("tenant-b", "alice"))["items"],
+                         [{"project_id": "foreign", "role": "writer"}])
+        with self.assertRaises(AccessDenied):
+            self.store.list_projects(None)
+        for limit, after in [(0, None), (True, None), (101, None), (1, " ")]:
+            with self.subTest(limit=limit, after=after), self.assertRaises(ValueError):
+                self.store.list_projects(self.writer, limit=limit, after=after)
+
+    def test_context_pages_use_stable_id_order_and_recheck_membership(self):
+        created = [self.store.publish(self.writer, "shared", "title", str(i)) for i in range(3)]
+        first = self.store.list_latest_page(self.viewer, "shared", limit=1)
+        first_id = first["items"][0]["context_id"]
+        self.assertEqual(first["next_cursor"], first_id)
+        self.store.publish(self.writer, "shared", "changed", "v2", context_id=first_id, expected_version=1)
+        second = self.store.list_latest_page(self.viewer, "shared", limit=1, after=first["next_cursor"])
+        third = self.store.list_latest_page(self.viewer, "shared", limit=1, after=second["next_cursor"])
+        actual = [first_id, second["items"][0]["context_id"], third["items"][0]["context_id"]]
+        self.assertEqual(actual, sorted(c["context_id"] for c in created))
+        self.assertIsNone(third["next_cursor"])
+        self.assertTrue(all("content" not in row for page in (first, second, third) for row in page["items"]))
+        self.store.set_membership("tenant-a", "shared", "bob", None)
+        with self.assertRaises(AccessDenied):
+            self.store.list_latest_page(self.viewer, "shared", after=first_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,48 @@ class ContextStore:
                               ON CONFLICT(tenant_id, project_id, user_id)
                               DO UPDATE SET role=excluded.role""", (tenant_id, project_id, user_id, role))
 
+    def list_projects(self, principal, *, limit=100, after=None):
+        """List current memberships for the trusted principal's tenant.
+
+        Results use project-id keyset pagination, not a snapshot: membership
+        changes take effect on each request. A cursor is a project ID; it never
+        grants access or selects a tenant.
+        """
+        if not isinstance(principal, Principal):
+            raise AccessDenied("access denied")
+        _identifier(principal.tenant_id, "tenant_id")
+        _identifier(principal.user_id, "user_id")
+        self._validate_page(limit, after)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            rows = db.execute("""SELECT project_id, role FROM memberships
+                WHERE tenant_id=? AND user_id=? AND (? IS NULL OR project_id>?)
+                ORDER BY project_id LIMIT ?""",
+                (principal.tenant_id, principal.user_id, after, after, limit + 1)).fetchall()
+            return self._page(rows, limit, "project_id")
+
+    @staticmethod
+    def _validate_page(limit, after):
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        if after is not None:
+            _identifier(after, "after")
+
+    @staticmethod
+    def _page(rows, limit, cursor_field):
+        items = [dict(row) for row in rows[:limit]]
+        return {"items": items,
+                "next_cursor": items[-1][cursor_field] if len(rows) > limit else None}
+
+    def configured_project(self, principal, project_id):
+        """Return only the configured project and current role, after authorization."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            self._authorize(db, principal, project_id)
+            row = db.execute("SELECT role FROM memberships WHERE tenant_id=? AND project_id=? AND user_id=?",
+                             (principal.tenant_id, project_id, principal.user_id)).fetchone()
+            return {"project_id": project_id, "role": row["role"]}
+
     @staticmethod
     def _authorize(db, principal, project_id, write=False):
         if not isinstance(principal, Principal):
@@ -213,6 +255,29 @@ class ContextStore:
                 (principal.tenant_id, project_id, limit)).fetchall()
             return [dict(row, previous_version=row["version"] - 1 or None) for row in rows]
 
+    def list_latest_page(self, principal, project_id, *, limit=100, after=None):
+        """List current context metadata by stable ID, with keyset pagination.
+
+        Authorization is checked on every page. This is a live view, not a
+        snapshot; contexts added before the cursor may be missed during a scan.
+        Revisions do not change the order of existing context IDs.
+        """
+        self._validate_page(limit, after)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            self._authorize(db, principal, project_id)
+            rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
+                    r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
+                WHERE r.tenant_id=? AND r.project_id=? AND (? IS NULL OR r.context_id>?)
+                  AND r.version=(SELECT MAX(r2.version) FROM context_revisions r2
+                    WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
+                ORDER BY r.context_id LIMIT ?""",
+                (principal.tenant_id, project_id, after, after, limit + 1)).fetchall()
+            page = self._page(rows, limit, "context_id")
+            for row in page["items"]:
+                row["previous_version"] = row["version"] - 1 or None
+            return page
+
     def search(self, principal, project_id, query, *, limit=100):
         """Search latest revisions literally, using SQLite's ASCII case folding.
 
@@ -234,3 +299,23 @@ class ContextStore:
                 ORDER BY r.created_at DESC, r.context_id LIMIT ?""",
                 (principal.tenant_id, project_id, query, query, limit)).fetchall()
             return [dict(row, previous_version=row["version"] - 1 or None) for row in rows]
+
+    def search_page(self, principal, project_id, query, *, limit=100, after=None):
+        """Search latest revisions literally in project-scoped, live ID-ordered pages."""
+        _text(query, "query", 256)
+        self._validate_page(limit, after)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            self._authorize(db, principal, project_id)
+            rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
+                       r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
+                WHERE r.tenant_id=? AND r.project_id=? AND (? IS NULL OR r.context_id>?)
+                  AND r.version=(SELECT MAX(r2.version) FROM context_revisions r2
+                    WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
+                  AND (instr(lower(r.summary), lower(?)) > 0 OR instr(lower(r.content), lower(?)) > 0)
+                ORDER BY r.context_id LIMIT ?""",
+                (principal.tenant_id, project_id, after, after, query, query, limit + 1)).fetchall()
+            page = self._page(rows, limit, "context_id")
+            for row in page["items"]:
+                row["previous_version"] = row["version"] - 1 or None
+            return page

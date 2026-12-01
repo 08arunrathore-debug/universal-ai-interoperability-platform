@@ -34,11 +34,13 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 tools = await client.list_tools()
-                self.assertEqual({t.name for t in tools.tools}, {"context_publish", "context_get", "context_list", "context_search", "artifact_publish", "artifact_get", "handoff_create", "handoff_get"})
+                self.assertEqual({t.name for t in tools.tools}, {"project_list", "context_publish", "context_get", "context_list", "context_list_page", "context_search", "context_search_page", "artifact_publish", "artifact_get", "artifact_list", "handoff_create", "handoff_get", "handoff_list"})
                 handoff_schema = next(t.inputSchema for t in tools.tools if t.name == "handoff_create")
                 self.assertEqual(set(handoff_schema["$defs"]["ContextReference"]["required"]), {"context_id", "version"})
                 for tool in tools.tools:
                     self.assertTrue({"tenant", "user", "project"}.isdisjoint(tool.inputSchema.get("properties", {})))
+                projects = await client.call_tool("project_list", {})
+                self.assertEqual({p["project_id"] for p in projects.structuredContent["items"]}, {"project"})
                 first = await client.call_tool("context_publish", {"summary": "Decision", "content": "first"})
                 self.assertFalse(first.isError, first)
                 item = first.structuredContent
@@ -110,12 +112,22 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
                 await client.initialize()
                 found = await client.call_tool("context_search", {"query": "BLUE-GREEN"})
                 self.assertEqual(found.structuredContent["result"][0]["context_id"], context_id)
-                artifact = await client.call_tool("artifact_get", {"artifact_id": artifact_id})
+                found_page = await client.call_tool("context_search_page", {"query": "BLUE-GREEN", "limit": 1})
+                self.assertEqual(found_page.structuredContent["items"][0]["context_id"], context_id)
+                contexts = await client.call_tool("context_list_page", {"limit": 1})
+                self.assertEqual(contexts.structuredContent["items"][0]["context_id"], context_id)
+                artifacts = await client.call_tool("artifact_list", {})
+                discovered_artifact = artifacts.structuredContent["items"][0]["artifact_id"]
+                self.assertEqual(discovered_artifact, artifact_id)
+                artifact = await client.call_tool("artifact_get", {"artifact_id": discovered_artifact})
                 self.assertEqual(artifact.structuredContent["content_base64"], "aGVsbG8=")
-                handoff = await client.call_tool("handoff_get", {"handoff_id": handoff_id})
+                handoffs = await client.call_tool("handoff_list", {})
+                discovered_handoff = handoffs.structuredContent["items"][0]["handoff_id"]
+                self.assertEqual(discovered_handoff, handoff_id)
+                handoff = await client.call_tool("handoff_get", {"handoff_id": discovered_handoff})
                 self.assertEqual(handoff.structuredContent["context_refs"], [{"context_id": context_id, "version": 1}])
                 self.store.set_membership("tenant", "project", "alice", None)
-                for name, args in [("context_search", {"query": "decision"}), ("artifact_get", {"artifact_id": artifact_id}), ("handoff_get", {"handoff_id": handoff_id})]:
+                for name, args in [("project_list", {}), ("context_search", {"query": "decision"}), ("context_list_page", {}), ("artifact_list", {}), ("handoff_list", {}), ("artifact_get", {"artifact_id": artifact_id}), ("handoff_get", {"handoff_id": handoff_id})]:
                     self.assertTrue((await client.call_tool(name, args)).isError)
 
     async def test_startup_rejects_missing_insecure_and_unauthorized_databases(self):
@@ -134,6 +146,23 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             create_server(empty, "tenant", "alice", "project")
         self.assertEqual(empty.stat().st_size, 0)
+
+    async def test_search_pagination_and_revocation_over_stdio(self):
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                ids = set()
+                for title in ("one", "two"):
+                    result = await client.call_tool("context_publish", {"summary": title, "content": "unique-query"})
+                    ids.add(result.structuredContent["context_id"])
+                first = await client.call_tool("context_search_page", {"query": "unique-query", "limit": 1})
+                cursor = first.structuredContent["next_cursor"]
+                self.assertIsNotNone(cursor)
+                second = await client.call_tool("context_search_page", {"query": "unique-query", "limit": 1, "after": cursor})
+                self.assertEqual({first.structuredContent["items"][0]["context_id"], second.structuredContent["items"][0]["context_id"]}, ids)
+                self.store.set_membership("tenant", "project", "alice", None)
+                denied = await client.call_tool("context_search_page", {"query": "unique-query", "limit": 1, "after": cursor})
+                self.assertTrue(denied.isError)
 
 
 if __name__ == "__main__":

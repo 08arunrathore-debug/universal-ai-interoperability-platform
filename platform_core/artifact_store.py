@@ -77,3 +77,35 @@ class ArtifactStore:
             if row is None:
                 raise NotFound("artifact not found")
             return dict(row)
+
+    def list(self, principal, project_id, *, limit=50, cursor=None):
+        """List project artifact metadata in pages, newest first.
+
+        The opaque cursor is the last artifact ID of the preceding page; it is
+        scoped to the authorized project. Contents are never returned here.
+        Pages are not a snapshot: newly published artifacts may be missed until
+        pagination restarts.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        if cursor is not None:
+            _identifier(cursor, "cursor")
+        with self._contexts._connect() as db:
+            db.execute("BEGIN")
+            self._contexts._authorize(db, principal, project_id)
+            args = [principal.tenant_id, project_id]
+            predicate = ""
+            if cursor is not None:
+                anchor = db.execute("""SELECT created_at FROM artifacts
+                    WHERE tenant_id=? AND project_id=? AND artifact_id=?""",
+                    (*args, cursor)).fetchone()
+                if anchor is None:
+                    raise ValueError("invalid cursor")
+                predicate = " AND (created_at < ? OR (created_at = ? AND artifact_id < ?))"
+                args.extend((anchor["created_at"], anchor["created_at"], cursor))
+            args.append(limit + 1)
+            rows = db.execute("""SELECT tenant_id, project_id, artifact_id, author, title,
+                    content_hash, created_at FROM artifacts WHERE tenant_id=? AND project_id=?"""
+                + predicate + " ORDER BY created_at DESC, artifact_id DESC LIMIT ?", args).fetchall()
+            items = [dict(row) for row in rows[:limit]]
+            return {"items": items, "next_cursor": items[-1]["artifact_id"] if len(rows) > limit else None}

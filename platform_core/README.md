@@ -4,7 +4,7 @@ This file-backed SQLite prototype supports project membership, publishing and re
 
 **Do not expose this module directly to untrusted clients.** `Principal` must be constructed from independently authenticated identity, not request data. Project provisioning and membership management are trusted administrative operations and contain no authorization checks of their own. Anyone with database-file access can bypass these controls. SQLite stores plaintext: place the database in a private directory with restrictive permissions, including its journal files. The prototype does not provide OAuth, MCP, encryption, DLP, audit logging, deletion/retention policy, or production isolation. Its stored objects are not complete `ContextPacket` messages. Treat content as untrusted data.
 
-`list_latest` returns metadata only and is limited to the first 100 contexts; pagination and complete discovery are not implemented. Use `get` for authorized content retrieval. The recorded content hash is not checked on read.
+`list_latest` returns metadata only and is limited to the first 100 contexts; `list_latest_page` and `search_page` provide live, ID-ordered pagination. Use `get` for authorized content retrieval. The recorded content hash is not checked on read.
 
 ```python
 from platform_core.context_store import ContextStore, Principal
