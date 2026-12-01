@@ -25,8 +25,8 @@ Status reviewed on 2026-12-01 against the [reference architecture and roadmap](u
 
 | ID | Status | Evidence and remaining work |
 |---|---|---|
-| P1.01 | Partial | An experimental [FastAPI app factory](../platform_core/api.py) exposes two context operations with explicit trusted dependencies. It has no deployment configuration or production controls. |
-| P1.02 | Not implemented | The [MCP server](../platform_core/mcp_server.py) is local stdio only; there is no remote MCP endpoint. |
+| P1.01 | Partial | An experimental [FastAPI app factory](../platform_core/api.py) exposes context, artifact and handoff operations with explicit trusted dependencies. It has no deployment configuration or production controls. |
+| P1.02 | Partial | An experimental [Streamable HTTP MCP factory](../platform_core/remote_mcp.py) supports authenticated context publish/get and static protected-resource metadata, tested with an SDK client and mocked IdP. It has no configured public listener, real authorization-server integration or real-provider verification. The [stdio server](../platform_core/mcp_server.py) remains separate. |
 | P1.03 | Partial | The local stdio server provides a bridge for a trusted, preconfigured identity and project; see the [setup instructions](../README.md#local-mcp-prototype). Host compatibility has not been established. |
 | P1.04 | Partial | An experimental [introspection verifier and subject mapping](phase1-auth-foundation.md) are tested with a mocked authorization server for the API. There is no configured real identity provider, login flow, remote MCP authorization or production deployment. The stdio server still uses trusted local startup identity. |
 | P1.05 | Partial | Trusted administration can provision projects and memberships in [ContextStore](../platform_core/context_store.py); there is no tenant/project management product or authenticated administration. |

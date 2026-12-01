@@ -2,18 +2,23 @@
 
 An operator must explicitly provide a configured token verifier and trusted
 identity mappings. This module does not provide TLS termination, an identity
-provider, remote MCP, request size limits, or production deployment controls.
+provider, remote MCP, or production deployment controls.
 Never bind it to an untrusted network until those controls have been provided.
 """
 
 import asyncio
+import base64
+import binascii
 import re
 from typing import Annotated
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Strict
 
+from .artifact_store import ArtifactStore, MAX_ARTIFACT_BYTES
+from .body_limit import BodyLimitMiddleware
 from .context_store import AccessDenied, Conflict, ContextStore, NotFound
+from .handoff_store import HandoffStore
 from .identity_map import IdentityMap, IdentityNotMapped
 from .token_verifier import IntrospectionUnavailable, InvalidToken, TokenVerifier
 
@@ -29,6 +34,25 @@ class ContextWrite(BaseModel):
     expected_version: Annotated[int, Strict()] = 0
 
 
+class ArtifactWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str
+    content_base64: str
+
+
+class ContextReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    context_id: str
+    version: Annotated[int, Strict()]
+
+
+class HandoffWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    summary: str
+    instructions: str
+    context_refs: list[ContextReference]
+
+
 def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
@@ -40,12 +64,15 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         raise TypeError("store and identities must be configured explicitly")
     if identities._store is not store or not isinstance(verifier, TokenVerifier):
         raise ValueError("identity map must use this store and verifier must be configured")
+    artifacts = ArtifactStore(store)
+    handoffs = HandoffStore(store)
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
-    async def principal_for(authorization: str | None, required_scope: str):
-        if not authorization or len(authorization) > 4103:
+    async def principal_for(authorization: list[str] | None, required_scope: str):
+        if not authorization or len(authorization) != 1 or len(authorization[0]) > 4103:
             raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
-        match = _BEARER.fullmatch(authorization)
+        match = _BEARER.fullmatch(authorization[0])
         if not match:
             raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
         try:
@@ -66,17 +93,18 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         return {"status": "ok"}
 
     @app.get("/v1/projects/{project_id}/contexts/{context_id}")
-    async def context_get(project_id: str, context_id: str, authorization: str | None = Header(default=None)):
+    async def context_get(project_id: str, context_id: str, version: Annotated[int | None, Query(ge=1, lt=2**63)] = None,
+                          authorization: list[str] | None = Header(default=None)):
         principal = await principal_for(authorization, "context.read")
         try:
-            return await asyncio.to_thread(store.get, principal, project_id, context_id)
+            return await asyncio.to_thread(store.get, principal, project_id, context_id, version=version)
         except (AccessDenied, NotFound):
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid identifier") from None
 
     @app.post("/v1/projects/{project_id}/contexts", status_code=201)
-    async def context_publish(project_id: str, body: ContextWrite, authorization: str | None = Header(default=None)):
+    async def context_publish(project_id: str, body: ContextWrite, authorization: list[str] | None = Header(default=None)):
         principal = await principal_for(authorization, "context.write")
         try:
             return await asyncio.to_thread(store.publish, principal, project_id, body.summary, body.content,
@@ -87,5 +115,96 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(409, "Context revision changed") from None
         except ValueError:
             raise HTTPException(422, "Invalid context") from None
+
+    @app.get("/v1/projects/{project_id}/contexts")
+    async def context_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                           after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "context.read")
+        try:
+            return await asyncio.to_thread(store.list_latest_page, principal, project_id, limit=limit, after=after)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid page") from None
+
+    @app.get("/v1/projects/{project_id}/context-search")
+    async def context_search(project_id: str, q: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                             after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "context.read")
+        try:
+            return await asyncio.to_thread(store.search_page, principal, project_id, q, limit=limit, after=after)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid search") from None
+
+    @app.post("/v1/projects/{project_id}/artifacts", status_code=201)
+    async def artifact_publish(project_id: str, body: ArtifactWrite, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "artifact.write")
+        if len(body.content_base64) > 4 * ((MAX_ARTIFACT_BYTES + 2) // 3):
+            raise HTTPException(422, "Invalid artifact")
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+            item = await asyncio.to_thread(artifacts.publish, principal, project_id, body.title, content)
+            return {key: value for key, value in item.items() if key != "content"}
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except (ValueError, binascii.Error):
+            raise HTTPException(422, "Invalid artifact") from None
+
+    @app.get("/v1/projects/{project_id}/artifacts/{artifact_id}")
+    async def artifact_get(project_id: str, artifact_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "artifact.read")
+        try:
+            item = await asyncio.to_thread(artifacts.get, principal, project_id, artifact_id)
+            item["content_base64"] = base64.b64encode(item.pop("content")).decode("ascii")
+            return item
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid identifier") from None
+
+    @app.get("/v1/projects/{project_id}/artifacts")
+    async def artifact_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 50,
+                            cursor: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "artifact.read")
+        try:
+            return await asyncio.to_thread(artifacts.list, principal, project_id, limit=limit, cursor=cursor)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid page") from None
+
+    @app.post("/v1/projects/{project_id}/handoffs", status_code=201)
+    async def handoff_create(project_id: str, body: HandoffWrite, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "handoff.write")
+        try:
+            return await asyncio.to_thread(handoffs.create, principal, project_id, body.summary, body.instructions,
+                                           [ref.model_dump() for ref in body.context_refs])
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid handoff") from None
+
+    @app.get("/v1/projects/{project_id}/handoffs/{handoff_id}")
+    async def handoff_get(project_id: str, handoff_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "handoff.read")
+        try:
+            return await asyncio.to_thread(handoffs.get, principal, project_id, handoff_id)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid identifier") from None
+
+    @app.get("/v1/projects/{project_id}/handoffs")
+    async def handoff_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 50,
+                           cursor: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "handoff.read")
+        try:
+            return await asyncio.to_thread(handoffs.list, principal, project_id, limit=limit, cursor=cursor)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid page") from None
 
     return app
