@@ -19,14 +19,16 @@ Status reviewed on 2026-12-01 against the [reference architecture and roadmap](u
 
 **Exit criterion not met:** two independent AI applications must successfully share the same permission-controlled project context through a prototype MCP server. Separate SDK sessions are useful protocol tests but do not establish this criterion.
 
+**Transition decision:** The project owner authorized proceeding to Phase 1 with this real-client check deferred because subscriptions for multiple AI tools are unavailable. This is a waiver of the sequencing gate, not a successful test. Return to the check when suitable accounts are available.
+
 ## Phase 1 — MVP communication hub
 
 | ID | Status | Evidence and remaining work |
 |---|---|---|
-| P1.01 | Not implemented | No FastAPI backend foundation is present. |
+| P1.01 | Partial | An experimental [FastAPI app factory](../platform_core/api.py) exposes two context operations with explicit trusted dependencies. It has no deployment configuration or production controls. |
 | P1.02 | Not implemented | The [MCP server](../platform_core/mcp_server.py) is local stdio only; there is no remote MCP endpoint. |
 | P1.03 | Partial | The local stdio server provides a bridge for a trusted, preconfigured identity and project; see the [setup instructions](../README.md#local-mcp-prototype). Host compatibility has not been established. |
-| P1.04 | Not implemented | There is no OAuth/OIDC authentication. Startup identity is trusted local configuration. |
+| P1.04 | Partial | An experimental [introspection verifier and subject mapping](phase1-auth-foundation.md) are tested with a mocked authorization server for the API. There is no configured real identity provider, login flow, remote MCP authorization or production deployment. The stdio server still uses trusted local startup identity. |
 | P1.05 | Partial | Trusted administration can provision projects and memberships in [ContextStore](../platform_core/context_store.py); there is no tenant/project management product or authenticated administration. |
 | P1.06 | Partial | Local membership checks enforce viewer/writer access per operation, with isolation and revocation exercised by [tests](../tests/test_context_store.py). This is not remote multi-user security. |
 | P1.07 | Not implemented | There is no connected-application registry. |
