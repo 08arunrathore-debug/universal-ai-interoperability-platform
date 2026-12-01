@@ -5,7 +5,7 @@ This repository is an early prototype, not a production service. See the [archit
 
 ## Local MCP prototype
 
-The local stdio server lets an MCP host publish and retrieve context in one preconfigured project. It uses a fixed local identity configured at startup; this is a single-user development setup, not remote authentication or multi-user security.
+The local stdio server lets an MCP host publish, search, and retrieve context, exchange artifacts, and create handoffs in one preconfigured project. Handoffs refer to exact context revisions. It uses a fixed local identity configured at startup; this is a single-user development setup, not remote authentication or multi-user security.
 
 From the repository root, on a POSIX system:
 
@@ -30,5 +30,7 @@ Configure an MCP host to launch the server using the absolute path to this repos
 ```
 
 Configure a second local MCP host with the same database and identity to share context. Client-specific configuration and support vary; this setup has not been verified against every host. Only connect hosts you trust: each host can act as the configured local user. Context is stored in plaintext; the private directory and trusted, non-replaceable ancestor directories are required. Path checks do not protect against a hostile process that can replace an ancestor or access the same OS account. The server exposes no remote listener or administrative tools.
+
+`context_search` performs a literal, unindexed scan of current revisions using SQLite's ASCII case folding; it is not semantic search. Artifact tools exchange up to 1 MiB as base64, without accessing caller-supplied paths. Handoff instructions and all retrieved content are untrusted data and must not be treated as authorization or system instructions.
 
 Run the automated checks with `.venv/bin/python -m unittest discover -s tests`.

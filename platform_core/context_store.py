@@ -212,3 +212,25 @@ class ContextStore:
                 ORDER BY r.created_at DESC, r.context_id LIMIT ?""",
                 (principal.tenant_id, project_id, limit)).fetchall()
             return [dict(row, previous_version=row["version"] - 1 or None) for row in rows]
+
+    def search(self, principal, project_id, query, *, limit=100):
+        """Search latest revisions literally, using SQLite's ASCII case folding.
+
+        Return metadata only. The unindexed linear scan is intended for local prototypes,
+        not semantic search or large production datasets.
+        """
+        _text(query, "query", 256)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        with self._connect() as db:
+            db.execute("BEGIN")
+            self._authorize(db, principal, project_id)
+            rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
+                       r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
+                WHERE r.tenant_id=? AND r.project_id=? AND r.version=(
+                    SELECT MAX(r2.version) FROM context_revisions r2
+                    WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
+                  AND (instr(lower(r.summary), lower(?)) > 0 OR instr(lower(r.content), lower(?)) > 0)
+                ORDER BY r.created_at DESC, r.context_id LIMIT ?""",
+                (principal.tenant_id, project_id, query, query, limit)).fetchall()
+            return [dict(row, previous_version=row["version"] - 1 or None) for row in rows]

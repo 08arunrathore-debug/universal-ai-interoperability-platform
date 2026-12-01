@@ -34,7 +34,9 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 tools = await client.list_tools()
-                self.assertEqual({t.name for t in tools.tools}, {"context_publish", "context_get", "context_list"})
+                self.assertEqual({t.name for t in tools.tools}, {"context_publish", "context_get", "context_list", "context_search", "artifact_publish", "artifact_get", "handoff_create", "handoff_get"})
+                handoff_schema = next(t.inputSchema for t in tools.tools if t.name == "handoff_create")
+                self.assertEqual(set(handoff_schema["$defs"]["ContextReference"]["required"]), {"context_id", "version"})
                 for tool in tools.tools:
                     self.assertTrue({"tenant", "user", "project"}.isdisjoint(tool.inputSchema.get("properties", {})))
                 first = await client.call_tool("context_publish", {"summary": "Decision", "content": "first"})
@@ -85,6 +87,36 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
                 retrieved = await second_client.call_tool("context_get", {"context_id": context_id})
                 self.assertFalse(retrieved.isError, retrieved)
                 self.assertEqual(retrieved.structuredContent["content"], "from client one")
+
+    async def test_search_artifact_and_handoff_cross_client(self):
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                context = await client.call_tool("context_publish", {"summary": "Deployment decision", "content": "Use blue-green"})
+                context_id = context.structuredContent["context_id"]
+                artifact = await client.call_tool("artifact_publish", {"title": "Output", "content_base64": "aGVsbG8="})
+                self.assertFalse(artifact.isError, artifact)
+                artifact_id = artifact.structuredContent["artifact_id"]
+                bad = await client.call_tool("artifact_publish", {"title": "bad", "content_base64": "?"})
+                self.assertTrue(bad.isError)
+                handoff = await client.call_tool("handoff_create", {"summary": "Resume", "instructions": "Read the decision", "context_refs": [{"context_id": context_id, "version": 1}]})
+                self.assertFalse(handoff.isError, handoff)
+                handoff_id = handoff.structuredContent["handoff_id"]
+                for ref in ({"context_id": context_id, "version": True}, {"context_id": context_id, "version": "1"}, {"context_id": context_id, "version": 1, "extra": "x"}):
+                    invalid = await client.call_tool("handooff_create", {"summary": "Invalid", "instructions": "Read", "context_refs": [ref]})
+                    self.assertTrue(invalid.isError)
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                found = await client.call_tool("context_search", {"query": "BLUE-GREEN"})
+                self.assertEqual(found.structuredContent["result"][0]["context_id"], context_id)
+                artifact = await client.call_tool("artifact_get", {"artifact_id": artifact_id})
+                self.assertEqual(artifact.structuredContent["content_base64"], "aGVsbG8=")
+                handoff = await client.call_tool("handoff_get", {"handoff_id": handoff_id})
+                self.assertEqual(handoff.structuredContent["context_refs"], [{"context_id": context_id, "version": 1}])
+                self.store.set_membership("tenant", "project", "alice", None)
+                for name, args in [("context_search", {"query": "decision"}), ("artifact_get", {"artifact_id": artifact_id}), ("handoff_get", {"handoff_id": handoff_id})]:
+                    self.assertTrue((await client.call_tool(name, args)).isError)
 
     async def test_startup_rejects_missing_insecure_and_unauthorized_databases(self):
         missing = self.db.parent / "missing.sqlite"
