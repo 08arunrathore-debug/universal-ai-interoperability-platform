@@ -7,7 +7,9 @@ from pathlib import Path
 import httpx
 
 from platform_core.api import create_app
+from platform_core.artifact_store import ArtifactStore
 from platform_core.context_store import ContextStore, Principal
+from platform_core.handoff_store import HandoffStore
 from platform_core.identity_map import IdentityMap
 from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
 
@@ -108,6 +110,9 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         for header in ("Basic abc", "Bearer two tokens", "Bearer ", "Bearer " + "a" * 5000):
             self.assertEqual((await self.client.get("/v1/projects/project/contexts/x", headers={"Authorization": header})).status_code, 401)
         self.assertEqual(self.calls, 0)
+        duplicates = [("Authorization", "Bearer test-token"), ("Authorization", "Bearer another")]
+        self.assertEqual((await self.client.get("/v1/projects/project/contexts/x", headers=duplicates)).status_code, 401)
+        self.assertEqual(self.calls, 0)
 
     async def test_identity_provider_failure_fails_closed_without_exposing_token(self):
         self.introspection_status = 503
@@ -115,6 +120,64 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("test-token", response.text)
         self.assertNotIn("secret", response.text)
+
+    async def test_oversized_body_rejected_before_authentication(self):
+        response = await self.client.post("/v1/projects/project/contexts", content=b"x" * (2 * 1024 * 1024 + 1))
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(self.calls, 0)
+
+    async def test_shared_work_roundtrip_discovery_and_revocation(self):
+        self.claims["scope"] = "platform.access context.read context.write artifact.read artifact.write handoff.read handoff.write"
+        path = "/v1/projects/project"
+        created = await self.client.post(path + "/contexts", headers=self.headers, json={"summary": "Architecture", "content": "Use SQLite"})
+        self.assertEqual(created.status_code, 201)
+        context_id = created.json()["context_id"]
+        artifact = await self.client.post(path + "/artifacts", headers=self.headers, json={"title": "Output", "content_base64": "aGVsbG8="})
+        self.assertEqual(artifact.status_code, 201)
+        self.assertNotIn("content", artifact.json())
+        handoff = await self.client.post(path + "/handoffs", headers=self.headers, json={"summary": "Resume", "instructions": "Read", "context_refs": [{"context_id": context_id, "version": 1}]})
+        self.assertEqual(handoff.status_code, 201)
+        self.store.set_membership("tenant-a", "project", "reader", "viewer")
+        self.identities.provision("https://issuer.example", "reader-sub", "tenant-a", "reader")
+        self.claims["sub"] = "reader-sub"
+        found = await self.client.get(path + "/context-search", headers=self.headers, params={"q": "sqlite"})
+        self.assertEqual(found.json()["items"][0]["context_id"], context_id)
+        contexts = await self.client.get(path + "/contexts", headers=self.headers)
+        self.assertEqual(contexts.json()["items"][0]["context_id"], context_id)
+        listed_artifacts = await self.client.get(path + "/artifacts", headers=self.headers)
+        artifact_id = listed_artifacts.json()["items"][0]["artifact_id"]
+        fetched = await self.client.get(path + "/artifacts/" + artifact_id, headers=self.headers)
+        self.assertEqual(fetched.json()["content_base64"], "aGVsbG8=")
+        listed_handoffs = await self.client.get(path + "/handoffs", headers=self.headers)
+        handoff_id = listed_handoffs.json()["items"][0]["handoff_id"]
+        fetched = await self.client.get(path + "/handoffs/" + handoff_id, headers=self.headers)
+        self.assertEqual(fetched.json()["context_refs"], [{"context_id": context_id, "version": 1}])
+        self.assertEqual((await self.client.post(path + "/artifacts", headers=self.headers, json={"title": "denied", "content_base64": "YQ=="})).status_code, 404)
+        self.store.set_membership("tenant-a", "project", "reader", None)
+        for endpoint in ("/contexts", "/context-search?q=sqlite", "/artifacts", "/artifacts/" + artifact_id, "/handoffs", "/handoffs/" + handoff_id):
+            self.assertEqual((await self.client.get(path + endpoint, headers=self.headers)).status_code, 404)
+
+    async def test_artifact_and_handoff_validate_scope_and_input(self):
+        path = "/v1/projects/project"
+        self.assertEqual((await self.client.get(path + "/artifacts", headers=self.headers)).status_code, 403)
+        self.claims["scope"] += " artifact.write handoff.write"
+        invalid_artifact = await self.client.post(path + "/artifacts", headers=self.headers, json={"title": "bad", "content_base64": "?"})
+        self.assertEqual(invalid_artifact.status_code, 422)
+        invalid_handoff = await self.client.post(path + "/handoffs", headers=self.headers, json={"summary": "x", "instructions": "y", "context_refs": [{"context_id": "x", "version": True}]})
+        self.assertEqual(invalid_handoff.status_code, 422)
+        missing = await self.client.post(path + "/handoffs", headers=self.headers, json={"summary": "x", "instructions": "y", "context_refs": [{"context_id": "x", "version": 1}]})
+        self.assertEqual(missing.status_code, 404)
+
+    async def test_other_tenant_artifact_and_handoff_are_not_visible(self):
+        other = Principal("tenant-b", "bob")
+        artifact = ArtifactStore(self.store).publish(other, "project", "Other", b"secret")
+        handoff = HandoffStore(self.store).create(other, "project", "Other", "secret", [])
+        self.claims["scope"] += " artifact.read handoff.read"
+        root = "/v1/projects/project"
+        self.assertEqual((await self.client.get(root + "/artifacts/" + artifact["artifact_id"], headers=self.headers)).status_code, 404)
+        self.assertEqual((await self.client.get(root + "/handoffs/" + handoff["handoff_id"], headers=self.headers)).status_code, 404)
+        self.assertEqual((await self.client.get(root + "/artifacts", headers=self.headers)).json()["items"], [])
+        self.assertEqual((await self.client.get(root + "/handoffs", headers=self.headers)).json()["items"], [])
 
 
 if __name__ == "__main__":

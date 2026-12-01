@@ -1,0 +1,260 @@
+import asyncio
+from dataclasses import replace
+import json
+import socket
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import parse_qs
+import unittest
+
+import httpx
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from platform_core.context_store import ContextStore
+from platform_core.identity_map import IdentityMap
+from platform_core.remote_mcp import create_remote_app
+from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+
+
+class ByteStream(httpx.AsyncByteStream):
+    def __init__(self, data):
+        self.data = data
+
+    async def __aiter__(self):
+        yield self.data
+
+
+def with_lifespan(test):
+    async def run(self):
+        async with self.app.router.lifespan_context(self.app):
+            await test(self)
+    return run
+
+
+class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = ContextStore(Path(self.tmp.name) / "data.sqlite")
+        self.identities = IdentityMap(self.store)
+        for tenant, user in (("tenant-a", "alice"), ("tenant-b", "bob")):
+            self.store.provision_project(tenant, "shared")
+            self.store.set_membership(tenant, "shared", user, "writer")
+            self.identities.provision("https://issuer.example", user, tenant, user)
+        self.tokens = {
+            "token-alice": ("alice", "mcp context.read context.write"),
+            "token-bob": ("bob", "mcp context.read context.write"),
+            "token-read": ("alice", "mcp context.read"),
+            "token-no-base": ("alice", "context.read context.write"),
+        }
+        self.calls = []
+        self.outage = False
+        def introspection(request):
+            if self.outage:
+                raise httpx.ConnectError("introspection unavailable", request=request)
+            token = parse_qs(request.content.decode()).get("token", [""])[0]
+            self.calls.append(token)
+            match = self.tokens.get(token)
+            obj = {"active": False} if match is None else {
+                "active": True, "iss": "https://issuer.example", "sub": match[0],
+                "aud": "https://mcp.example/mcp", "scope": match[1], "token_type": "Bearer", "exp": time.time() + 300}
+            return httpx.Response(200, stream=ByteStream(json.dumps(obj).encode()))
+        cfg = IntrospectionConfig(endpoint="https://issuer.example/introspect", client_id="client",
+                                  client_secret="test-secret", issuer="https://issuer.example",
+                                  audience="https://mcp.example/mcp", required_scope="mcp")
+        self.verifier = TokenVerifier(cfg, transport=httpx.MockTransport(introspection))
+        self.app = create_remote_app(self.store, self.identities, self.verifier,
+                                     allowed_hosts=["mcp.example"], allowed_origins=[],
+                                     resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")
+        self.transport = httpx.ASGITransport(app=self.app)
+
+    def client(self, token):
+        return httpx.AsyncClient(transport=self.transport, base_url="https://mcp.example",
+                                 headers={"Authorization": f"Bearer {token}"})
+
+    @with_lifespan
+    async def test_real_sdk_sessions_are_isolated_and_scope_checked(self):
+        async with self.client("token-alice") as a_http, self.client("token-bob") as b_http:
+            async with streamable_http_client("https://mcp.example/mcp", http_client=a_http) as (ar, aw, _), \
+                       streamable_http_client("https://mcp.example/mcp", http_client=b_http) as (br, bw, _):
+                async with ClientSession(ar, aw) as alice, ClientSession(br, bw) as bob:
+                    await asyncio.gather(alice.initialize(), bob.initialize())
+                    async def publish(client, content):
+                        return await client.call_tool("context_publish", {"project_id": "shared", "summary": "x", "content": content})
+                    a, b = await asyncio.gather(publish(alice, "alice private"), publish(bob, "bob private"))
+                    self.assertFalse(a.isError, a)
+                    self.assertFalse(b.isError, b)
+                    self.assertEqual(a.structuredContent["tenant_id"], "tenant-a")
+                    self.assertEqual(b.structuredContent["tenant_id"], "tenant-b")
+                    for client, item in ((alice, b), (bob, a)):
+                        result = await client.call_tool("context_get", {"project_id": "shared", "context_id": item.structuredContent["context_id"]})
+                        self.assertTrue(result.isError)
+                    owned = await alice.call_tool("context_get", {"project_id": "shared", "context_id": a.structuredContent["context_id"]})
+                    self.assertEqual(owned.structuredContent["content"], "alice private")
+                    # The same SDK client does not retain an earlier request's principal.
+                    a_http.headers["Authorization"] = "Bearer token-bob"
+                    switched = await alice.call_tool("context_get", {"project_id": "shared", "context_id": b.structuredContent["context_id"]})
+                    self.assertEqual(switched.structuredContent["content"], "bob private")
+                    denied_after_switch = await alice.call_tool("context_get", {"project_id": "shared", "context_id": a.structuredContent["context_id"]})
+                    self.assertTrue(denied_after_switch.isError)
+                    a_http.headers["Authorization"] = "Bearer token-alice"
+                    self.store.set_membership("tenant-a", "shared", "alice", None)
+                    denied = await alice.call_tool("context_get", {"project_id": "shared", "context_id": a.structuredContent["context_id"]})
+                    self.assertTrue(denied.isError)
+                    still_owned = await bob.call_tool("context_get", {"project_id": "shared", "context_id": b.structuredContent["context_id"]})
+                    self.assertFalse(still_owned.isError)
+        self.assertGreaterEqual(self.calls.count("token-alice"), 4)
+        self.assertGreaterEqual(self.calls.count("token-bob"), 3)
+
+    @with_lifespan
+    async def test_read_only_scope_cannot_publish(self):
+        async with self.client("token-read") as client:
+            async with streamable_http_client("https://mcp.example/mcp", http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool("context_publish", {"project_id": "shared", "summary": "x", "content": "y"})
+                    self.assertTrue(result.isError)
+                    self.assertEqual(self.store.list_latest_page(self.identities.resolve("https://issuer.example", "alice"), "shared")["items"], [])
+
+    @with_lifespan
+    async def test_http_requests_require_fresh_auth_and_mapping(self):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(transport=self.transport, base_url="https://mcp.example") as client:
+            for extra, expected in [({}, 401), ({"Authorization": "Bearer unknown"}, 401),
+                                    ({"Authorization": "Bearer token-no-base"}, 401),
+                                    ({"Authorization": "Basic abc"}, 401)]:
+                response = await client.post("/mcp", json=body, headers={**headers, **extra})
+                self.assertEqual(response.status_code, expected)
+                self.assertEqual(response.headers["www-authenticate"],
+                                 'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp"')
+            response = await client.post("/mcp", json=body, headers={**headers, "Authorization": "Bearer token-alice"})
+            self.assertEqual(response.status_code, 200)
+            self.identities.revoke("https://issuer.example", "alice")
+            response = await client.post("/mcp", json=body, headers={**headers, "Authorization": "Bearer token-alice"})
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("test-secret", response.text)
+            duplicate = [("accept", headers["Accept"]), ("content-type", "application/json"),
+                         ("authorization", "Bearer token-bob"), ("authorization", "Bearer token-alice")]
+            self.assertEqual((await client.post("/mcp", json=body, headers=duplicate)).status_code, 401)
+            self.outage = True
+            response = await client.post("/mcp", json=body, headers={**headers, "Authorization": "Bearer token-bob"})
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("token-bob", response.text)
+
+    @with_lifespan
+    async def test_public_metadata_uses_only_trusted_configuration(self):
+        path = "/.well-known/oauth-protected-resource/mcp"
+        async with httpx.AsyncClient(transport=self.transport, base_url="https://mcp.example") as client:
+            response = await client.get(path, headers={"Forwarded": "host=evil.example;proto=http",
+                                                       "X-Forwarded-Host": "evil.example"})
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.headers["content-type"].startswith("application/json"))
+            self.assertEqual(response.json(), {"resource": "https://mcp.example/mcp",
+                "authorization_servers": ["https://issuer.example"], "bearer_methods_supported": ["header"],
+                "scopes_supported": ["mcp", "context.read", "context.write"]})
+            self.assertEqual(self.calls, [])
+            self.assertNotIn("test-secret", response.text)
+            self.assertEqual((await client.get(path, headers={"Host": "evil.example"})).status_code, 421)
+            self.assertEqual((await client.get(path, headers={"Origin": "https://evil.example"})).status_code, 403)
+            self.assertEqual((await client.get(path, headers=[("host", "mcp.example"), ("host", "mcp.example")])).status_code, 400)
+            self.assertEqual((await client.get(path, headers=[("origin", "https://evil.example"),
+                                                               ("origin", "https://evil.example")])).status_code, 400)
+            for method, other_path in [("POST", path), ("HEAD", path), ("GET", path + "/"),
+                                       ("GET", "/.well-known/oauth-protected-resource")]:
+                self.assertEqual((await client.request(method, other_path)).status_code, 401)
+
+    @with_lifespan
+    async def test_host_and_origin_allowlists(self):
+        async with self.client("token-bob") as client:
+            headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+            body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            self.assertEqual((await client.post("/mcp", json=body, headers={**headers, "Host": "evil.example"})).status_code, 421)
+            self.assertEqual((await client.post("/mcp", json=body, headers={**headers, "Origin": "https://evil.example"})).status_code, 403)
+            self.assertEqual((await client.post("/mcp", json=body, headers={**headers, "Origin": ""})).status_code, 403)
+            self.assertEqual((await client.get("/.well-known/oauth-protected-resource/mcp", headers={"Origin": ""})).status_code, 403)
+            for name, value in (("host", "mcp.example"), ("origin", "https://evil.example")):
+                duplicate = [("accept", headers["Accept"]), ("content-type", "application/json"),
+                             ("authorization", "Bearer token-bob"), (name, value), (name, value)]
+                self.assertEqual((await client.post("/mcp", json=body, headers=duplicate)).status_code, 400)
+
+    @with_lifespan
+    async def test_oversized_http_body_rejected(self):
+        async with self.client("token-bob") as client:
+            response = await client.post("/mcp", content=b"x" * (2 * 1024 * 1024 + 1),
+                                         headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"})
+            self.assertEqual(response.status_code, 413)
+
+    async def test_factory_rejects_unsafe_configuration(self):
+        for hosts in ([], ["*"], ["mcp.example", "*.example"]):
+            with self.assertRaises(ValueError):
+                create_remote_app(self.store, self.identities, self.verifier, allowed_hosts=hosts, allowed_origins=[],
+                                  resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")
+        with self.assertRaises(ValueError):
+            create_remote_app(self.store, self.identities, self.verifier, allowed_hosts=["mcp.example"], allowed_origins=["*"],
+                              resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")
+        for resource, issuer in [
+            ("http://mcp.example/mcp", "https://issuer.example"),
+            ("https://mcp.example/mcp?query=1", "https://issuer.example"),
+            ("https://mcp.example/mcp#fragment", "https://issuer.example"),
+            ("https://user@mcp.example/mcp", "https://issuer.example"),
+            ("https://mcp.example/other", "https://issuer.example"),
+            ("https://mcp.example/mcp", "http://issuer.example"),
+            ("https://mcp.example/mcp", "https://issuer.example/?foo=1"),
+            ("https://mcp.example/mcp", "https://issuer.example/#fragment"),
+            ("https://mcp.example/mcp", "https://user@issuer.example"),
+            ("https://mcp.example/mcp", 'https://issuer.example".evil'),
+            ("https://mcp.example/mcp", "https://issuer.example:invalid"),
+        ]:
+            with self.subTest(resource=resource, issuer=issuer), self.assertRaises(ValueError):
+                # Match the verifier values to ensure URL validation, not only mismatch, rejects them.
+                config = replace(self.verifier.config, audience=resource, issuer=issuer)
+                create_remote_app(self.store, self.identities, TokenVerifier(config),
+                                  allowed_hosts=["mcp.example"], allowed_origins=[],
+                                  resource_url=resource, issuer_url=issuer)
+        for resource, issuer in [("https://mcp.example/mcp", "https://other.example"),
+                                 ("https://other.example/mcp", "https://issuer.example")]:
+            with self.subTest(resource=resource, issuer=issuer), self.assertRaises(ValueError):
+                create_remote_app(self.store, self.identities, self.verifier, allowed_hosts=["mcp.example"],
+                                  allowed_origins=[], resource_url=resource, issuer_url=issuer)
+
+    async def test_real_loopback_http_transport(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        port = listener.getsockname()[1]
+        app = create_remote_app(self.store, self.identities, self.verifier,
+                                allowed_hosts=["mcp.example"], allowed_origins=[],
+                                resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", access_log=False, lifespan="on"))
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    if task.done():
+                        await task
+                        self.fail("loopback server stopped before startup")
+                    await asyncio.sleep(0.01)
+            url = f"http://127.0.0.1:{port}/mcp"
+            # Plain loopback emulates the hop behind a TLS-terminating reverse proxy.
+            async with httpx.AsyncClient(headers={"Authorization": "Bearer token-alice", "Host": "mcp.example"}) as http_client:
+                async with streamable_http_client(url, http_client=http_client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        created = await session.call_tool("context_publish", {"project_id": "shared", "summary": "loopback", "content": "persisted"})
+                        self.assertFalse(created.isError, created)
+                        result = await session.call_tool("context_get", {"project_id": "shared", "context_id": created.structuredContent["context_id"]})
+                        self.assertEqual(result.structuredContent["content"], "persisted")
+        finally:
+            server.should_exit = True
+            try:
+                await asyncio.wait_for(task, 10)
+            finally:
+                listener.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
