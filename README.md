@@ -39,6 +39,8 @@ The writer-only `audit_list` tool returns local metadata for successful context,
 
 Run the automated checks with `.venv/bin/python -m unittest discover -s tests`.
 
+To try the experimental HTTP workflow without an API key or subscription, run `.venv/bin/python scripts/demo_remote_mcp.py` from the repository root. It uses a temporary database, a fake in-process identity provider and a short-lived loopback-only HTTP server, then removes its test data. It does not verify TLS, a real identity provider, or production deployment.
+
 ## Engineering case study
 
 The [Unified AI Platform case study](https://arunrathore.netlify.app/projects/unified-ai-system/) explains the local context store and revision-aware handoff design. The accompanying [introduction to MCP servers](https://arunrathore.netlify.app/blog/what-is-mcp-server/) covers the protocol's host, client and server responsibilities. These resources describe the architecture, not evidence of universal host compatibility or production multi-tenant security.

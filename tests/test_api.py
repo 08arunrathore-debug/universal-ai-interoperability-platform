@@ -179,6 +179,15 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(root + "/artifacts", headers=self.headers)).json()["items"], [])
         self.assertEqual((await self.client.get(root + "/handoffs", headers=self.headers)).json()["items"], [])
 
+    async def test_project_listing_requires_scope_and_respects_tenant_and_membership(self):
+        self.assertEqual((await self.client.get("/v1/projects", headers=self.headers)).status_code, 403)
+        self.claims["scope"] += " project.read"
+        result = await self.client.get("/v1/projects", headers=self.headers)
+        self.assertEqual(result.json()["items"], [{"project_id": "project", "role": "writer"}])
+        self.store.set_membership("tenant-a", "project", "alice", None)
+        result = await self.client.get("/v1/projects", headers=self.headers)
+        self.assertEqual(result.json()["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

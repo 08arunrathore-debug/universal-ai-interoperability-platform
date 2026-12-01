@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from dataclasses import replace
 import json
 import socket
@@ -44,10 +45,15 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             self.store.provision_project(tenant, "shared")
             self.store.set_membership(tenant, "shared", user, "writer")
             self.identities.provision("https://issuer.example", user, tenant, user)
+        self.store.set_membership("tenant-a", "shared", "carol", "viewer")
+        self.identities.provision("https://issuer.example", "carol", "tenant-a", "carol")
+        all_scopes = "mcp project.read context.read context.write artifact.read artifact.write handoff.read handoff.write"
         self.tokens = {
-            "token-alice": ("alice", "mcp context.read context.write"),
-            "token-bob": ("bob", "mcp context.read context.write"),
-            "token-read": ("alice", "mcp context.read"),
+            "token-alice": ("alice", all_scopes),
+            "token-bob": ("bob", all_scopes),
+            "token-carol": ("carol", all_scopes),
+            "token-read": ("alice", "mcp context.read artifact.read handoff.read"),
+            "token-context-only": ("alice", "mcp context.read context.write"),
             "token-no-base": ("alice", "context.read context.write"),
         }
         self.calls = []
@@ -82,6 +88,11 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
                        streamable_http_client("https://mcp.example/mcp", http_client=b_http) as (br, bw, _):
                 async with ClientSession(ar, aw) as alice, ClientSession(br, bw) as bob:
                     await asyncio.gather(alice.initialize(), bob.initialize())
+                    self.store.provision_project("tenant-a", "alice-only")
+                    self.store.set_membership("tenant-a", "alice-only", "alice", "viewer")
+                    a_projects, b_projects = await asyncio.gather(alice.call_tool("project_list", {}), bob.call_tool("project_list", {}))
+                    self.assertEqual({item["project_id"] for item in a_projects.structuredContent["items"]}, {"shared", "alice-only"})
+                    self.assertEqual({item["project_id"] for item in b_projects.structuredContent["items"]}, {"shared"})
                     async def publish(client, content):
                         return await client.call_tool("context_publish", {"project_id": "shared", "summary": "x", "content": content})
                     a, b = await asyncio.gather(publish(alice, "alice private"), publish(bob, "bob private"))
@@ -115,9 +126,98 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             async with streamable_http_client("https://mcp.example/mcp", http_client=client) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
+                    self.assertTrue((await session.call_tool("project_list", {})).isError)
                     result = await session.call_tool("context_publish", {"project_id": "shared", "summary": "x", "content": "y"})
                     self.assertTrue(result.isError)
                     self.assertEqual(self.store.list_latest_page(self.identities.resolve("https://issuer.example", "alice"), "shared")["items"], [])
+
+    @with_lifespan
+    async def test_two_principals_exchange_pinned_handoff_and_artifact(self):
+        async with self.client("token-alice") as a_http, self.client("token-carol") as c_http, self.client("token-bob") as b_http:
+            async with streamable_http_client("https://mcp.example/mcp", http_client=a_http) as (ar, aw, _), \
+                       streamable_http_client("https://mcp.example/mcp", http_client=c_http) as (cr, cw, _), \
+                       streamable_http_client("https://mcp.example/mcp", http_client=b_http) as (br, bw, _):
+                async with ClientSession(ar, aw) as alice, ClientSession(cr, cw) as carol, ClientSession(br, bw) as bob:
+                    await asyncio.gather(alice.initialize(), carol.initialize(), bob.initialize())
+                    first = await alice.call_tool("context_publish", {"project_id": "shared", "summary": "Decision", "content": "blue-green"})
+                    self.assertFalse(first.isError, first)
+                    context_id = first.structuredContent["context_id"]
+                    updated = await alice.call_tool("context_publish", {"project_id": "shared", "summary": "Decision", "content": "blue-green revised", "context_id": context_id, "expected_version": 1})
+                    self.assertFalse(updated.isError, updated)
+                    second = await alice.call_tool("context_publish", {"project_id": "shared", "summary": "Second", "content": "also blue-green", "tenant_id": "tenant-b"})
+                    self.assertFalse(second.isError, second)
+                    self.assertEqual(second.structuredContent["tenant_id"], "tenant-a")
+                    search = await carol.call_tool("context_search_page", {"project_id": "shared", "query": "blue-green", "limit": 1})
+                    self.assertIsNotNone(search.structuredContent["next_cursor"])
+                    next_search = await carol.call_tool("context_search_page", {"project_id": "shared", "query": "blue-green", "limit": 1, "after": search.structuredContent["next_cursor"]})
+                    self.assertEqual({search.structuredContent["items"][0]["context_id"],
+                                      next_search.structuredContent["items"][0]["context_id"]},
+                                     {context_id, second.structuredContent["context_id"]})
+                    self.assertIsNone(next_search.structuredContent["next_cursor"])
+                    handoff = await alice.call_tool("handoff_create", {"project_id": "shared", "summary": "Resume", "instructions": "Read the original decision", "context_refs": [{"context_id": context_id, "version": 1}]})
+                    self.assertFalse(handoff.isError, handoff)
+                    handoff_id = handoff.structuredContent["handoff_id"]
+                    discovered = await carol.call_tool("handoff_list", {"project_id": "shared"})
+                    self.assertEqual(discovered.structuredContent["items"][0]["handoff_id"], handoff_id)
+                    received = await carol.call_tool("handoff_get", {"project_id": "shared", "handoff_id": handoff_id})
+                    self.assertEqual(received.structuredContent["context_refs"], [{"context_id": context_id, "version": 1}])
+                    revision = await carol.call_tool("context_get", {"project_id": "shared", "context_id": context_id, "version": 1})
+                    self.assertEqual(revision.structuredContent["content"], "blue-green")
+                    artifact = await alice.call_tool("artifact_publish", {"project_id": "shared", "title": "Output", "content_base64": "aGVsbG8="})
+                    self.assertFalse(artifact.isError, artifact)
+                    artifact_id = artifact.structuredContent["artifact_id"]
+                    listed = await carol.call_tool("artifact_list", {"project_id": "shared"})
+                    self.assertEqual(listed.structuredContent["items"][0]["artifact_id"], artifact_id)
+                    retrieved = await carol.call_tool("artifact_get", {"project_id": "shared", "artifact_id": artifact_id})
+                    self.assertEqual(retrieved.structuredContent["content_base64"], "aGVsbG8=")
+                    for name, args in [("context_list_page", {"project_id": "shared"}),
+                                       ("context_search_page", {"project_id": "shared", "query": "blue-green"}),
+                                       ("handoff_list", {"project_id": "shared"}),
+                                       ("artifact_list", {"project_id": "shared"})]:
+                        result = await bob.call_tool(name, args)
+                        self.assertEqual(result.structuredContent["items"], [])
+                    for name, args in [("artifact_get", {"project_id": "shared", "artifact_id": artifact_id}),
+                                       ("handoff_get", {"project_id": "shared", "handoff_id": handoff_id}),
+                                       ("handoff_create", {"project_id": "shared", "summary": "x", "instructions": "x", "context_refs": [{"context_id": context_id, "version": 1}]})]:
+                        self.assertTrue((await bob.call_tool(name, args)).isError)
+                    for name, args in [("artifact_publish", {"project_id": "shared", "title": "x", "content_base64": "eA=="}),
+                                       ("handoff_create", {"project_id": "shared", "summary": "x", "instructions": "x", "context_refs": []})]:
+                        self.assertTrue((await carol.call_tool(name, args)).isError)
+                    self.store.set_membership("tenant-a", "shared", "carol", None)
+                    for name, args in [("context_search_page", {"project_id": "shared", "query": "blue-green"}),
+                                       ("artifact_get", {"project_id": "shared", "artifact_id": artifact_id}),
+                                       ("handoff_get", {"project_id": "shared", "handoff_id": handoff_id})]:
+                        self.assertTrue((await carol.call_tool(name, args)).isError)
+
+    @with_lifespan
+    async def test_remote_tool_scopes_references_and_bounded_artifacts(self):
+        async with self.client("token-alice") as http:
+            async with streamable_http_client("https://mcp.example/mcp", http_client=http) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    context = await session.call_tool("context_publish", {"project_id": "shared", "summary": "one", "content": "data"})
+                    context_id = context.structuredContent["context_id"]
+                    for ref in ({"context_id": context_id, "version": True}, {"context_id": context_id, "version": "1"},
+                                {"context_id": context_id, "version": 1, "extra": "untrusted"}):
+                        invalid = await session.call_tool("handoff_create", {"project_id": "shared", "summary": "x", "instructions": "x", "context_refs": [ref]})
+                        self.assertTrue(invalid.isError)
+                    too_many = await session.call_tool("handoff_create", {"project_id": "shared", "summary": "x", "instructions": "x", "context_refs": [{"context_id": context_id, "version": 1}] * 101})
+                    self.assertTrue(too_many.isError)
+                    for value in ("?", "", "A" * (4 * ((1024 * 1024 + 2) // 3) + 1)):
+                        invalid = await session.call_tool("artifact_publish", {"project_id": "shared", "title": "x", "content_base64": value})
+                        self.assertTrue(invalid.isError)
+                    payload = base64.b64encode(b"x" * (1024 * 1024)).decode()
+                    max_valid = await session.call_tool("artifact_publish", {"project_id": "shared", "title": "max", "content_base64": payload})
+                    self.assertFalse(max_valid.isError, max_valid)
+                    for invalid_limit in (True, "1", 0, 101):
+                        result = await session.call_tool("context_list_page", {"project_id": "shared", "limit": invalid_limit})
+                        self.assertTrue(result.isError)
+                    http.headers["Authorization"] = "Bearer token-context-only"
+                    for name, args in [("artifact_get", {"project_id": "shared", "artifact_id": max_valid.structuredContent["artifact_id"]}),
+                                       ("artifact_list", {"project_id": "shared"}),
+                                       ("handoff_list", {"project_id": "shared"}),
+                                       ("handoff_create", {"project_id": "shared", "summary": "x", "instructions": "x", "context_refs": []})]:
+                        self.assertTrue((await session.call_tool(name, args)).isError)
 
     @with_lifespan
     async def test_http_requests_require_fresh_auth_and_mapping(self):
@@ -155,7 +255,8 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(response.headers["content-type"].startswith("application/json"))
             self.assertEqual(response.json(), {"resource": "https://mcp.example/mcp",
                 "authorization_servers": ["https://issuer.example"], "bearer_methods_supported": ["header"],
-                "scopes_supported": ["mcp", "context.read", "context.write"]})
+                "scopes_supported": ["mcp", "project.read", "context.read", "context.write", "artifact.read", "artifact.write",
+                                     "handoff.read", "handoff.write"]})
             self.assertEqual(self.calls, [])
             self.assertNotIn("test-secret", response.text)
             self.assertEqual((await client.get(path, headers={"Host": "evil.example"})).status_code, 421)
@@ -166,6 +267,19 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             for method, other_path in [("POST", path), ("HEAD", path), ("GET", path + "/"),
                                        ("GET", "/.well-known/oauth-protected-resource")]:
                 self.assertEqual((await client.request(method, other_path)).status_code, 401)
+
+    async def test_metadata_allows_only_explicit_browser_origins(self):
+        app = create_remote_app(self.store, self.identities, self.verifier,
+            allowed_hosts=["mcp.example"], allowed_origins=["https://app.example"],
+            resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://mcp.example") as client:
+                path = "/.well-known/oauth-protected-resource/mcp"
+                allowed = await client.get(path, headers={"Origin": "https://app.example"})
+                self.assertEqual(allowed.status_code, 200)
+                self.assertEqual(allowed.headers["access-control-allow-origin"], "https://app.example")
+                self.assertEqual(allowed.headers["vary"], "Origin")
+                self.assertEqual((await client.get(path, headers={"Origin": "https://evil.example"})).status_code, 403)
 
     @with_lifespan
     async def test_host_and_origin_allowlists(self):
@@ -189,7 +303,7 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 413)
 
     async def test_factory_rejects_unsafe_configuration(self):
-        for hosts in ([], ["*"], ["mcp.example", "*.example"]):
+        for hosts in ([], ["*"], ["mcp.example", "*.example"], ["mcp.example", "alias.example"]):
             with self.assertRaises(ValueError):
                 create_remote_app(self.store, self.identities, self.verifier, allowed_hosts=hosts, allowed_origins=[],
                                   resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")

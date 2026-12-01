@@ -13,11 +13,15 @@ import asyncio
 import ipaddress
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from urllib.parse import quote_plus, urlsplit
 
 import httpx
+
+_SCOPE_TOKEN = r"[\x21\x23-\x5b\x5d-\x7e]+"
+_SCOPE = re.compile(_SCOPE_TOKEN + r"(?: " + _SCOPE_TOKEN + r")*\Z")
 
 
 class InvalidToken(Exception):
@@ -57,7 +61,7 @@ class IntrospectionConfig:
     def __post_init__(self):
         for name in ("endpoint", "client_id", "client_secret", "issuer", "audience", "required_scope"):
             _configured_text(getattr(self, name), name)
-        if any(c.isspace() for c in self.required_scope):
+        if not re.fullmatch(_SCOPE_TOKEN, self.required_scope):
             raise ValueError("required_scope must be one scope")
         if (isinstance(self.timeout_seconds, bool) or not isinstance(self.timeout_seconds, (float, int))
                 or not math.isfinite(self.timeout_seconds) or not 0 < self.timeout_seconds <= 30):
@@ -150,11 +154,12 @@ class TokenVerifier:
         if (obj.get("active") is not True or obj.get("iss") != config.issuer
                 or not audiences or any(not isinstance(a, str) or not a for a in audiences)
                 or config.audience not in audiences
-                or not isinstance(scope, str) or len(scope) > 8192 or config.required_scope not in scope.split()
+                or not isinstance(scope, str) or len(scope) > 8192 or not _SCOPE.fullmatch(scope)
+                or config.required_scope not in scope.split(" ")
                 or not isinstance(subject, str) or not subject or len(subject) > 2048
                 or subject.strip() != subject or any(ord(c) < 32 or ord(c) == 127 for c in subject)
                 or not _number(expiry) or expiry <= now
                 or ("nbf" in obj and (not _number(nbf) or nbf > now))
                 or not isinstance(token_type, str) or token_type.lower() != "bearer"):
             raise InvalidToken("invalid token")
-        return TokenClaims(subject, config.issuer, audiences, frozenset(scope.split()), expiry)
+        return TokenClaims(subject, config.issuer, audiences, frozenset(scope.split(" ")), expiry)
