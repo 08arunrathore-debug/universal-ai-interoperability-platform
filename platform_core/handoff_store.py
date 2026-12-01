@@ -101,3 +101,35 @@ class HandoffStore:
             result = dict(row)
             result["context_refs"] = [dict(ref) for ref in refs]
             return result
+
+    def list(self, principal, project_id, *, limit=50, cursor=None):
+        """List project handoff metadata in pages, newest first.
+
+        The opaque cursor is the last handoff ID of the preceding page; it is
+        scoped to the authorized project. Instructions and references are omitted.
+        Pages are not a snapshot: newly created handoffs may be missed until
+        pagination restarts.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        if cursor is not None:
+            _identifier(cursor, "cursor")
+        with self.context_store._connect() as db:
+            db.execute("BEGIN")
+            self.context_store._authorize(db, principal, project_id)
+            args = [principal.tenant_id, project_id]
+            predicate = ""
+            if cursor is not None:
+                anchor = db.execute("""SELECT created_at FROM handoffs
+                    WHERE tenant_id=? AND project_id=? AND handoff_id=?""",
+                    (*args, cursor)).fetchone()
+                if anchor is None:
+                    raise ValueError("invalid cursor")
+                predicate = " AND (created_at < ? OR (created_at = ? AND handoff_id < ?))"
+                args.extend((anchor["created_at"], anchor["created_at"], cursor))
+            args.append(limit + 1)
+            rows = db.execute("""SELECT tenant_id, project_id, handoff_id, author, summary,
+                    created_at FROM handoffs WHERE tenant_id=? AND project_id=?"""
+                + predicate + " ORDER BY created_at DESC, handoff_id DESC LIMIT ?", args).fetchall()
+            items = [dict(row) for row in rows[:limit]]
+            return {"items": items, "next_cursor": items[-1]["handoff_id"] if len(rows) > limit else None}

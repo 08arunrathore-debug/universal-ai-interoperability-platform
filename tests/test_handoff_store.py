@@ -72,6 +72,39 @@ class HandoffStoreTests(unittest.TestCase):
         handoff = self.store.create(self.writer, "project", "Title", "Continue", [])
         self.assertEqual(self.store.get(self.viewer, "project", handoff["handoff_id"])["context_refs"], [])
 
+    def test_paginated_metadata_listing_is_scoped_and_revocable(self):
+        self.assertEqual(self.store.list(self.viewer, "project"), {"items": [], "next_cursor": None})
+        created = [self.store.create(self.writer, "project", f"title {n}", "private instructions", self.refs)
+                   for n in range(5)]
+        with self.contexts._connect() as db:
+            db.execute("UPDATE handoffs SET created_at=?", ("2026-01-01T00:00:00+00:00",))
+        found, cursor = [], None
+        while True:
+            page = self.store.list(self.viewer, "project", limit=2, cursor=cursor)
+            for item in page["items"]:
+                self.assertNotIn("instructions", item)
+                self.assertNotIn("context_refs", item)
+                found.append(item["handoff_id"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(found, sorted((h["handoff_id"] for h in created), reverse=True))
+        self.contexts.provision_project("a", "other")
+        self.contexts.set_membership("a", "other", "writer", "writer")
+        other = self.store.create(self.writer, "other", "other", "private", [])
+        self.assertEqual(self.store.list(self.writer, "other")["items"][0]["handoff_id"], other["handoff_id"])
+        with self.assertRaises(ValueError):
+            self.store.list(self.writer, "other", cursor=created[0]["handoff_id"])
+        self.contexts.provision_project("b", "project")
+        self.contexts.set_membership("b", "project", "writer", "writer")
+        self.assertEqual(self.store.list(Principal("b", "writer"), "project")["items"], [])
+        self.contexts.set_membership("a", "project", "viewer", None)
+        with self.assertRaises(AccessDenied):
+            self.store.list(self.viewer, "project", cursor=other["handoff_id"])
+        for limit in (0, 101, True, "1"):
+            with self.assertRaises(ValueError):
+                self.store.list(self.writer, "project", limit=limit)
+
 
 if __name__ == "__main__":
     unittest.main()

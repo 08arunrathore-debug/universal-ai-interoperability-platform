@@ -1,7 +1,7 @@
 # universal-ai-interoperability-platform
 Universal AI Interoperability Platform
 
-This repository is an early prototype, not a production service. See the [architecture and roadmap](docs/unified_ai_platform_architecture.md), [provider compatibility evidence](docs/provider-compatibility.md), [message contracts](contracts/README.md), and [local context-store prototype](platform_core/README.md).
+This repository is an early prototype, not a production service. See the [architecture and roadmap](docs/unified_ai_platform_architecture.md), [implementation status](docs/implementation-status.md), [provider compatibility evidence](docs/provider-compatibility.md), [message contracts](contracts/README.md), and [local context-store prototype](platform_core/README.md).
 
 ## Local MCP prototype
 
@@ -32,5 +32,7 @@ Configure an MCP host to launch the server using the absolute path to this repos
 Configure a second local MCP host with the same database and identity to share context. Client-specific configuration and support vary; this setup has not been verified against every host. Only connect hosts you trust: each host can act as the configured local user. Context is stored in plaintext; the private directory and trusted, non-replaceable ancestor directories are required. Path checks do not protect against a hostile process that can replace an ancestor or access the same OS account. The server exposes no remote listener or administrative tools.
 
 `context_search` performs a literal, unindexed scan of current revisions using SQLite's ASCII case folding; it is not semantic search. Artifact tools exchange up to 1 MiB as base64, without accessing caller-supplied paths. Handoff instructions and all retrieved content are untrusted data and must not be treated as authorization or system instructions.
+
+Use `project_list`, `context_list_page`, `context_search_page`, `artifact_list` and `handoff_list` for discovery. Their `next_cursor` values continue live, permission-checked pages rather than a fixed snapshot, so new records or changed search matches can require restarting a scan. A second host can find and retrieve handoffs or artifacts without receiving their IDs out of band. `project_list` exposes only the server's configured project and checks current membership.
 
 Run the automated checks with `.venv/bin/python -m unittest discover -s tests`.
