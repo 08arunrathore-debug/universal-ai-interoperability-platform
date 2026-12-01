@@ -78,6 +78,15 @@ class ContextStore:
                     PRIMARY KEY (tenant_id, project_id, context_id),
                     FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, project_id)
                 );
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, tenant_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                    actor_id TEXT NOT NULL, operation TEXT NOT NULL, resource_id TEXT,
+                    resource_version INTEGER,
+                    outcome TEXT NOT NULL CHECK(outcome = 'success'), created_at TEXT NOT NULL,
+                    FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, project_id)
+                );
+                CREATE INDEX IF NOT EXISTS audit_events_project_order
+                    ON audit_events(tenant_id, project_id, seq);
                 CREATE TABLE IF NOT EXISTS context_revisions (
                     tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, context_id TEXT NOT NULL,
                     version INTEGER NOT NULL, author TEXT NOT NULL, summary TEXT NOT NULL,
@@ -175,6 +184,42 @@ class ContextStore:
         if row is None or (write and row["role"] != "writer"):
             raise AccessDenied("access denied")
 
+    @staticmethod
+    def _audit(db, principal, project_id, operation, resource_id=None, resource_version=None):
+        """Write fixed-operation metadata to the caller's transaction, never payloads."""
+        db.execute("""INSERT INTO audit_events
+            (event_id, tenant_id, project_id, actor_id, operation, resource_id, resource_version, outcome, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'success', ?)""",
+            (str(uuid4()), principal.tenant_id, project_id, principal.user_id,
+             operation, resource_id, resource_version, datetime.now(timezone.utc).isoformat()))
+
+    def audit_list(self, principal, project_id, *, limit=100, after=None):
+        """List local audit metadata for writers, in commit-order pages.
+
+        Reads, unsuccessful calls, and trusted provisioning are not recorded.
+        Pages are live; use the last event ID as `after` to poll at the tail.
+        Direct SQLite access can alter or erase events; this is
+        not a tamper-evident or production audit system. No payloads are captured.
+        """
+        self._validate_page(limit, after)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            self._authorize(db, principal, project_id, write=True)
+            args = [principal.tenant_id, project_id]
+            predicate = ""
+            if after is not None:
+                anchor = db.execute("""SELECT seq FROM audit_events
+                    WHERE tenant_id=? AND project_id=? AND event_id=?""", (*args, after)).fetchone()
+                if anchor is None:
+                    raise ValueError("invalid cursor")
+                predicate = " AND seq > ?"
+                args.append(anchor["seq"])
+            args.append(limit + 1)
+            rows = db.execute("""SELECT event_id, tenant_id, project_id, actor_id, operation,
+                    resource_id, resource_version, outcome, created_at FROM audit_events WHERE tenant_id=? AND project_id=?"""
+                + predicate + " ORDER BY seq LIMIT ?", args).fetchall()
+            return self._page(rows, limit, "event_id")
+
     def publish(self, principal, project_id, summary, content, *, context_id=None, expected_version=0):
         """Create a context or append to it if expected_version is still current.
 
@@ -213,6 +258,7 @@ class ContextStore:
             created_at = datetime.now(timezone.utc).isoformat()
             db.execute("INSERT INTO context_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (tenant, project_id, context_id, version, principal.user_id, summary, content, digest, created_at))
+            self._audit(db, principal, project_id, "context.publish", context_id, version)
             return {"context_id": context_id, "tenant_id": tenant, "project_id": project_id,
                     "version": version, "previous_version": current or None, "author": principal.user_id,
                     "summary": summary, "content": content, "content_hash": digest, "created_at": created_at}

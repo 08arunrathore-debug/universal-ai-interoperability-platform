@@ -1,10 +1,12 @@
 # Provider compatibility evidence
 
-Reviewed against provider documentation on **2026-11-30**. This is a
-documentation assessment, not a record of successful connections to this
-platform. Client versions, account entitlements, organizational policies,
+Reviewed against provider documentation on **2026-11-30**. The table below is a
+documentation assessment; the single connection smoke test is described separately.
+Client versions, account entitlements, organizational policies,
 commercial terms, and data handling terms still need verification for the
 intended deployment.
+
+On **2026-12-01**, Claude Code 2.1.332 reported the local stdio server as connected via `claude mcp list`, using a temporary isolated home, configuration and database. No provider credentials or inference were used. This smoke test did not exercise tool calls or cross-application sharing, and does not establish remote OAuth compatibility.
 
 | Surface | Documented MCP connectivity and authentication | Programmatic execution and limits |
 | --- | --- | --- |

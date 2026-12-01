@@ -34,7 +34,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 tools = await client.list_tools()
-                self.assertEqual({t.name for t in tools.tools}, {"project_list", "context_publish", "context_get", "context_list", "context_list_page", "context_search", "context_search_page", "artifact_publish", "artifact_get", "artifact_list", "handoff_create", "handoff_get", "handoff_list"})
+                self.assertEqual({t.name for t in tools.tools}, {"audit_list", "project_list", "context_publish", "context_get", "context_list", "context_list_page", "context_search", "context_search_page", "artifact_publish", "artifact_get", "artifact_list", "handoff_create", "handoff_get", "handoff_list"})
                 handoff_schema = next(t.inputSchema for t in tools.tools if t.name == "handoff_create")
                 self.assertEqual(set(handoff_schema["$defs"]["ContextReference"]["required"]), {"context_id", "version"})
                 for tool in tools.tools:
@@ -126,8 +126,11 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(discovered_handoff, handoff_id)
                 handoff = await client.call_tool("handoff_get", {"handoff_id": discovered_handoff})
                 self.assertEqual(handoff.structuredContent["context_refs"], [{"context_id": context_id, "version": 1}])
+                audit = await client.call_tool("audit_list", {})
+                self.assertEqual({item["operation"] for item in audit.structuredContent["items"]}, {"context.publish", "artifact.publish", "handoff.create"})
+                self.assertNotIn("blue-green", str(audit.structuredContent).lower())
                 self.store.set_membership("tenant", "project", "alice", None)
-                for name, args in [("project_list", {}), ("context_search", {"query": "decision"}), ("context_list_page", {}), ("artifact_list", {}), ("handoff_list", {}), ("artifact_get", {"artifact_id": artifact_id}), ("handoff_get", {"handoff_id": handoff_id})]:
+                for name, args in [("audit_list", {}), ("project_list", {}), ("context_search", {"query": "decision"}), ("context_list_page", {}), ("artifact_list", {}), ("handoff_list", {}), ("artifact_get", {"artifact_id": artifact_id}), ("handoff_get", {"handoff_id": handoff_id})]:
                     self.assertTrue((await client.call_tool(name, args)).isError)
 
     async def test_startup_rejects_missing_insecure_and_unauthorized_databases(self):

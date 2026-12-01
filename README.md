@@ -35,4 +35,6 @@ Configure a second local MCP host with the same database and identity to share c
 
 Use `project_list`, `context_list_page`, `context_search_page`, `artifact_list` and `handoff_list` for discovery. Their `next_cursor` values continue live, permission-checked pages rather than a fixed snapshot, so new records or changed search matches can require restarting a scan. A second host can find and retrieve handoffs or artifacts without receiving their IDs out of band. `project_list` exposes only the server's configured project and checks current membership.
 
+The writer-only `audit_list` tool returns local metadata for successful context, artifact and handoff writes, committed with each change. It does not log content, reads, denied requests, membership changes or earlier activity. IDs and timestamps can still be sensitive. SQLite owners can alter the records; this is not a tamper-evident production audit log. Pages follow local commit order; to poll after reaching the end, pass the last event's `event_id` as `after`.
+
 Run the automated checks with `.venv/bin/python -m unittest discover -s tests`.

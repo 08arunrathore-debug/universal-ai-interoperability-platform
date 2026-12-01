@@ -78,6 +78,7 @@ class HandoffStore:
             db.executemany("INSERT INTO handoff_context_refs VALUES (?, ?, ?, ?, ?, ?)",
                            [(tenant, project_id, handoff_id, i, context_id, version)
                             for i, (context_id, version) in enumerate(refs)])
+            self.context_store._audit(db, principal, project_id, "handoff.create", handoff_id)
             return {"tenant_id": tenant, "project_id": project_id, "handoff_id": handoff_id,
                     "author": principal.user_id, "summary": summary, "instructions": instructions,
                     "created_at": created_at,
