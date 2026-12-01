@@ -91,6 +91,37 @@ class ContextStoreTests(unittest.TestCase):
         with self.assertRaises(AccessDenied):
             self.store.list_latest(None, "shared")
 
+    def test_search_is_literal_scoped_and_only_matches_current_revision(self):
+        first = self.store.publish(self.writer, "shared", "Old", "SECRET old text")
+        self.store.publish(self.writer, "shared", "Current", "Progress is 100%_done",
+                           context_id=first["context_id"], expected_version=1)
+        self.assertEqual(self.store.search(self.viewer, "shared", "secret"), [])
+        matches = self.store.search(self.viewer, "shared", "%_")
+        self.assertEqual([m["context_id"] for m in matches], [first["context_id"]])
+        self.assertNotIn("content", matches[0])
+        self.assertEqual(self.store.search(self.viewer, "shared", "' OR 1=1 --"), [])
+        self.store.provision_project("tenant-a", "other")
+        self.store.set_membership("tenant-a", "other", "alice", "writer")
+        self.store.publish(self.writer, "other", "private", "find-only-in-other")
+        self.assertEqual(self.store.search(self.writer, "shared", "find-only-in-other"), [])
+        self.store.provision_project("tenant-b", "shared")
+        self.store.set_membership("tenant-b", "shared", "alice", "writer")
+        self.store.publish(Principal("tenant-b", "alice"), "shared", "private", "other-tenant")
+        self.assertEqual(self.store.search(self.writer, "shared", "other-tenant"), [])
+        self.store.set_membership("tenant-a", "shared", "bob", None)
+        with self.assertRaises(AccessDenied):
+            self.store.search(self.viewer, "shared", "Current")
+        for query in ("", " " , "x" * 257):
+            with self.assertRaises(ValueError):
+                self.store.search(self.writer, "shared", query)
+
+    def test_search_is_not_limited_to_first_page_of_contexts(self):
+        old = self.store.publish(self.writer, "shared", "needle", "old item")
+        for _ in range(100):
+            self.store.publish(self.writer, "shared", "other", "new item")
+        self.assertNotIn(old["context_id"], [r["context_id"] for r in self.store.list_latest(self.writer, "shared")])
+        self.assertEqual(self.store.search(self.writer, "shared", "needle")[0]["context_id"], old["context_id"])
+
 
 if __name__ == "__main__":
     unittest.main()
