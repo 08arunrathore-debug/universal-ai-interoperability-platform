@@ -38,3 +38,7 @@ Use `project_list`, `context_list_page`, `context_search_page`, `artifact_list` 
 The writer-only `audit_list` tool returns local metadata for successful context, artifact and handoff writes, committed with each change. It does not log content, reads, denied requests, membership changes or earlier activity. IDs and timestamps can still be sensitive. SQLite owners can alter the records; this is not a tamper-evident production audit log. Pages follow local commit order; to poll after reaching the end, pass the last event's `event_id` as `after`.
 
 Run the automated checks with `.venv/bin/python -m unittest discover -s tests`.
+
+## Engineering case study
+
+The [Unified AI Platform case study](https://arunrathore.netlify.app/projects/unified-ai-system/) explains the local context store and revision-aware handoff design. The accompanying [introduction to MCP servers](https://arunrathore.netlify.app/blog/what-is-mcp-server/) covers the protocol's host, client and server responsibilities. These resources describe the architecture, not evidence of universal host compatibility or production multi-tenant security.
