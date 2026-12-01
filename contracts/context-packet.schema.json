@@ -28,5 +28,18 @@
     "content_hash": {"type": "string", "minLength": 71, "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$"},
     "created_at": {"type": "string", "format": "date-time"}
   },
-  "$defs": {"id": {"type": "string", "minLength": 1, "pattern": "\\S"}}
+  "allOf": [
+    {
+      "if": {"properties": {"version": {"const": 1}}},
+      "then": {"properties": {"previous_version": {"type": "null"}}},
+      "else": {"properties": {"previous_version": {"type": "integer", "minimum": 1}}}
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string", "minLength": 1, "maxLength": 128,
+      "pattern": "^\\S(?:[\\s\\S]*\\S)?$",
+      "not": {"pattern": "[\\u0000-\\u001f\\u007f]"}
+    }
+  }
 }

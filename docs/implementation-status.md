@@ -1,21 +1,21 @@
 # Implementation status
 
-Status reviewed on 2026-12-01 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. A Claude Code stdio connection smoke test is recorded below; it is not a tool-use or cross-host test.
+Status reviewed on 2026-12-01 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
 
 ## Phase 0 — Architecture validation and proof of concept
 
 | ID | Status | Evidence and remaining work |
 |---|---|---|
-| P0.01 | Partial | The [reference architecture](unified_ai_platform_architecture.md) describes proposed scope, requirements, assumptions and unresolved decisions. Product and deployment requirements remain unconfirmed. |
+| P0.01 | Partial | The [Phase 0 proof scope](phase0-scope.md) and [reference architecture](unified_ai_platform_architecture.md) define a local test baseline. Product and deployment requirements remain unconfirmed. |
 | P0.02 | Partial | The [provider compatibility assessment](provider-compatibility.md) records documented capabilities and limits; deployment-specific clients, accounts and terms remain to be verified. |
-| P0.03 | Partial | The [local MCP server](../platform_core/mcp_server.py) uses stdio, with an SDK client and subprocess integration tests in [test_mcp_server.py](../tests/test_mcp_server.py). Claude Code 2.1.332 reported a [successful local connection](provider-compatibility.md); tool use, remote transport and authentication remain unverified. |
+| P0.03 | Partial | The [local MCP server](../platform_core/mcp_server.py) uses stdio, with an SDK client and subprocess integration tests in [test_mcp_server.py](../tests/test_mcp_server.py). [Claude Code connected and Codex app-server invoked tools](provider-compatibility.md) locally; remote transport and authentication remain unverified. |
 | P0.04 | Partial | [Provider documentation](provider-compatibility.md) identifies prospective execution surfaces. No programmatic provider execution integration is implemented or tested here. |
-| P0.05 | Unverified | Commercial terms, privacy, retention and residency must be evaluated for actual provider accounts and intended use. |
+| P0.05 | Partial | An initial [public terms and data-handling review](phase0-provider-terms.md) exists. Account-specific agreements, privacy settings, retention and residency still require verification for intended use. |
 | P0.06 | Partial | Initial [ContextPacket](../contracts/context-packet.schema.json) and [TaskEnvelope](../contracts/task-envelope.schema.json) schemas and [contract tests](../tests/test_contracts.py) exist. They are proposed wire shapes; validation does not authenticate or authorize fields. |
-| P0.07 | Partial | The [architecture threat model](unified_ai_platform_architecture.md#4-threat-model-and-security-matrix) documents threats and proposed controls. Production mitigations and independent assessment remain unverified. |
-| P0.08 | Partial | The [local context store](../platform_core/context_store.py) models tenant, project, principal and viewer/writer membership; identities and provisioning are trusted inputs. Authentication and delegated agent identities are not implemented. |
+| P0.07 | Partial | The [local security model](phase0-security-model.md) and [architecture threat model](unified_ai_platform_architecture.md#4-threat-model-and-security-matrix) document current controls and residual risks. Independent assessment remains unverified. |
+| P0.08 | Partial | The [local identity model](phase0-security-model.md#identity-and-authorization) defines tenant, project, user and roles; identities and provisioning are trusted inputs. Authentication and delegated agent identities are not implemented. |
 | P0.09 | Partial | Local [handoffs](../platform_core/handoff_store.py) pin context revisions, and [SDK subprocess tests](../tests/test_mcp_server.py) exercise sharing between client sessions. Two independent AI applications have not been shown sharing permission-controlled context. |
-| P0.10 | Partial | Automated [contract](../tests/test_contracts.py), [context](../tests/test_context_store.py), [handoff](../tests/test_handoff_store.py), [artifact](../tests/test_artifact_store.py), [bootstrap](../tests/test_setup_cli.py) and [MCP](../tests/test_mcp_server.py) tests exist. Provider and real-client integration validation is outstanding. |
+| P0.10 | Partial | Automated [contract](../tests/test_contracts.py), [context](../tests/test_context_store.py), [handoff](../tests/test_handoff_store.py), [artifact](../tests/test_artifact_store.py), [bootstrap](../tests/test_setup_cli.py) and [MCP](../tests/test_mcp_server.py) tests exist, plus an opt-in [Codex host test](../tests/test_codex_host_opt_in.py). Two-application integration validation is outstanding. |
 
 **Exit criterion not met:** two independent AI applications must successfully share the same permission-controlled project context through a prototype MCP server. Separate SDK sessions are useful protocol tests but do not establish this criterion.
 

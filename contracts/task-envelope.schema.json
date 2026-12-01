@@ -10,7 +10,7 @@
     "parent_task_id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
     "tenant_id": {"$ref": "#/$defs/id"}, "project_id": {"$ref": "#/$defs/id"},
     "requested_by": {"$ref": "#/$defs/id"}, "source_agent": {"$ref": "#/$defs/id"},
-    "target_agent": {"$ref": "#/$defs/id"}, "objective": {"$ref": "#/$defs/id"},
+    "target_agent": {"$ref": "#/$defs/id"}, "objective": {"type": "string", "minLength": 1, "pattern": "\\S"},
     "context_refs": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
     "allowed_capabilities": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
     "status": {"enum": ["submitted", "validated", "queued", "running", "approval", "cancelled", "failed", "finalizing", "completed", "artifact_stored"]},
@@ -27,5 +27,11 @@
       }
     }
   },
-  "$defs": {"id": {"type": "string", "minLength": 1, "pattern": "\\S"}}
+  "$defs": {
+    "id": {
+      "type": "string", "minLength": 1, "maxLength": 128,
+      "pattern": "^\\S(?:[\\s\\S]*\\S)?$",
+      "not": {"pattern": "[\\u0000-\\u001f\\u007f]"}
+    }
+  }
 }
