@@ -78,7 +78,7 @@ class ArtifactStore:
             if row is None:
                 raise NotFound("artifact not found")
             result = dict(row)
-            _verify_content(result["content"], result["content_hash"])
+            _verify_content(result["content"], result["content_hash"], expected_type=bytes)
             return result
 
     def list(self, principal, project_id, *, limit=50, cursor=None):

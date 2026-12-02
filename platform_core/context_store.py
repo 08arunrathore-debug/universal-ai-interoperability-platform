@@ -31,8 +31,10 @@ class IntegrityError(Exception):
     """Stored content does not match its recorded digest."""
 
 
-def _verify_content(content, digest):
+def _verify_content(content, digest, *, expected_type):
     """Detect corruption; a database administrator can replace both fields."""
+    if not isinstance(content, expected_type):
+        raise IntegrityError("Stored content failed integrity verification")
     if isinstance(content, str):
         try:
             content = content.encode("utf-8")
@@ -298,7 +300,7 @@ class ContextStore:
             if row is None:
                 raise NotFound("context not found")
             result = dict(row)
-            _verify_content(result["content"], result["content_hash"])
+            _verify_content(result["content"], result["content_hash"], expected_type=str)
             result["previous_version"] = result["version"] - 1 or None
             return result
 

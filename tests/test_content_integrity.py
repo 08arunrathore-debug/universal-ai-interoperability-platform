@@ -40,7 +40,8 @@ class ContentIntegrityTests(unittest.TestCase):
 
     def test_artifact_content_digest_and_storage_type_corruption(self):
         artifacts = ArtifactStore(self.store)
-        for column, replacement in (("content", b"corrupted"), ("content_hash", "bad"), ("content", 42)):
+        for column, replacement in (("content", b"corrupted"), ("content_hash", "bad"),
+                                    ("content", 42), ("content", "original")):
             with self.subTest(column=column, replacement=replacement):
                 item = artifacts.publish(self.principal, "project", "title", b"\x00\xfforiginal")
                 with self.store._connect() as db:
