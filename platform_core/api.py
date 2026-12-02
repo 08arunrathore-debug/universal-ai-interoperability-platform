@@ -12,12 +12,13 @@ import binascii
 import re
 from typing import Annotated
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Strict
 
 from .artifact_store import ArtifactStore, MAX_ARTIFACT_BYTES
 from .body_limit import BodyLimitMiddleware
-from .context_store import AccessDenied, Conflict, ContextStore, NotFound
+from .context_store import AccessDenied, Conflict, ContextStore, IntegrityError, NotFound
 from .handoff_store import HandoffStore
 from .identity_map import IdentityMap, IdentityNotMapped
 from .token_verifier import IntrospectionUnavailable, InvalidToken, TokenVerifier
@@ -68,6 +69,10 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     handoffs = HandoffStore(store)
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
+
+    @app.exception_handler(IntegrityError)
+    async def integrity_failure(request: Request, exc: IntegrityError):
+        return JSONResponse(status_code=500, content={"detail": "Stored content failed integrity verification"})
 
     async def principal_for(authorization: list[str] | None, required_scope: str):
         if not authorization or len(authorization) != 1 or len(authorization[0]) > 4103:

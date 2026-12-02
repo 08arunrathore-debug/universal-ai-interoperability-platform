@@ -1,6 +1,6 @@
 # Implementation status
 
-Status reviewed on 2026-12-01 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
+Status reviewed on 2026-12-02 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
 
 ## Phase 0 — Architecture validation and proof of concept
 
@@ -34,7 +34,7 @@ Status reviewed on 2026-12-01 against the [reference architecture and roadmap](u
 | P1.07 | Not implemented | There is no connected-application registry. |
 | P1.08 | Partial | Local [context publication, retrieval and search](../platform_core/context_store.py) are exposed through MCP. Search is a literal SQLite scan, and the deployment is local and trusted. |
 | P1.09 | Not implemented | Semantic project memory and embedding-based retrieval are absent. |
-| P1.10 | Partial | Local context revisions are append-only through the store API with optimistic concurrency, author, timestamps and hashes; see [tests](../tests/test_context_store.py). Stored records are not complete ContextPackets, and hashes are not verified on read. |
+| P1.10 | Partial | Local context revisions are append-only through the store API with optimistic concurrency, author, timestamps and hashes; see [tests](../tests/test_context_store.py). Context and artifact content hashes are verified on retrieval, including pinned context revisions; corruption fails closed after authorization. [Corruption tests](../tests/test_content_integrity.py) cover payload, digest and storage-type changes. Metadata-only listings do not verify payloads. Stored records are not complete ContextPackets; unkeyed hashes cannot establish authenticity against a database administrator. |
 | P1.11 | Partial | The [local artifact store](../platform_core/artifact_store.py) persists bounded bytes in SQLite with project membership checks; it is not production object storage. |
 | P1.12 | Partial | The [local handoff store](../platform_core/handoff_store.py) saves handoffs with exact context revision references. Cross-application interoperability remains unverified. |
 | P1.13 | Partial | Successful local context, artifact and handoff writes produce [transactional metadata](../platform_core/context_store.py) visible to project writers. Reads, failures, membership changes and historical actions are not recorded; SQLite owners can modify logs. Production audit controls remain absent. |

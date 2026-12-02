@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 from uuid import uuid4
 
-from .context_store import ContextStore, NotFound, _identifier, _text
+from .context_store import ContextStore, NotFound, _identifier, _text, _verify_content
 
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -77,7 +77,9 @@ class ArtifactStore:
                 (principal.tenant_id, project_id, artifact_id)).fetchone()
             if row is None:
                 raise NotFound("artifact not found")
-            return dict(row)
+            result = dict(row)
+            _verify_content(result["content"], result["content_hash"], expected_type=bytes)
+            return result
 
     def list(self, principal, project_id, *, limit=50, cursor=None):
         """List project artifact metadata in pages, newest first.
