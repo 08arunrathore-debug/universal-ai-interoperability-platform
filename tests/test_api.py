@@ -66,6 +66,24 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(f"/v1/projects/project/contexts/{context_id}", headers=self.headers)).status_code, 404)
         self.assertEqual(self.calls, 3)
 
+    async def test_corrupt_content_returns_sanitized_error_after_authorization(self):
+        principal = Principal("tenant-a", "alice")
+        context = self.store.publish(principal, "project", "summary", "original")
+        artifact = ArtifactStore(self.store).publish(principal, "project", "title", b"original")
+        self.claims["scope"] += " artifact.read"
+        with self.store._connect() as db:
+            db.execute("UPDATE context_revisions SET content=? WHERE context_id=?",
+                       ("SECRET CORRUPTION", context["context_id"]))
+            db.execute("UPDATE artifacts SET content=? WHERE artifact_id=?",
+                       (b"SECRET CORRUPTION", artifact["artifact_id"]))
+        for path in ("contexts/" + context["context_id"], "artifacts/" + artifact["artifact_id"]):
+            response = await self.client.get("/v1/projects/project/" + path, headers=self.headers)
+            self.assertEqual(response.status_code, 500)
+            self.assertEqual(response.json(), {"detail": "Stored content failed integrity verification"})
+        self.store.set_membership("tenant-a", "project", "alice", None)
+        response = await self.client.get("/v1/projects/project/contexts/" + context["context_id"], headers=self.headers)
+        self.assertEqual(response.status_code, 404)
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)

@@ -27,6 +27,22 @@ class Conflict(Exception):
     """The provided revision is no longer current."""
 
 
+class IntegrityError(Exception):
+    """Stored content does not match its recorded digest."""
+
+
+def _verify_content(content, digest):
+    """Detect corruption; a database administrator can replace both fields."""
+    if isinstance(content, str):
+        try:
+            content = content.encode("utf-8")
+        except UnicodeError:
+            raise IntegrityError("Stored content failed integrity verification") from None
+    if (not isinstance(content, bytes) or not isinstance(digest, str)
+            or digest != "sha256:" + hashlib.sha256(content).hexdigest()):
+        raise IntegrityError("Stored content failed integrity verification")
+
+
 @dataclass(frozen=True)
 class Principal:
     """Identity established by a trusted caller, never from request fields."""
@@ -282,6 +298,7 @@ class ContextStore:
             if row is None:
                 raise NotFound("context not found")
             result = dict(row)
+            _verify_content(result["content"], result["content_hash"])
             result["previous_version"] = result["version"] - 1 or None
             return result
 
