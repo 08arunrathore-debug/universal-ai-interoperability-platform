@@ -84,6 +84,28 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/v1/projects/project/contexts/" + context["context_id"], headers=self.headers)
         self.assertEqual(response.status_code, 404)
 
+    async def test_application_inventory_scopes_roles_and_revocation(self):
+        path = "/v1/projects/project/applications"
+        body = {"name": "My Codex", "client_kind": "codex", "transport": "stdio"}
+        self.assertEqual((await self.client.post(path, json=body, headers=self.headers)).status_code, 403)
+        self.claims["scope"] += " application.read application.write"
+        created = await self.client.post(path, json=body, headers=self.headers)
+        self.assertEqual(created.status_code, 201)
+        entry = created.json()
+        self.assertEqual(entry["registered_by"], "alice")
+        self.assertEqual((await self.client.get(path, headers=self.headers)).json()["items"], [entry])
+        changed = await self.client.patch(path + "/" + entry["application_id"],
+                                          json={"status": "disabled"}, headers=self.headers)
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(changed.json()["status"], "disabled")
+        self.assertEqual((await self.client.post(path, json={**body, "token": "forbidden"},
+                                                headers=self.headers)).status_code, 422)
+        self.store.set_membership("tenant-a", "project", "alice", "viewer")
+        self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 200)
+        self.assertEqual((await self.client.post(path, json=body, headers=self.headers)).status_code, 404)
+        self.store.set_membership("tenant-a", "project", "alice", None)
+        self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 404)
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)

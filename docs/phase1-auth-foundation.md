@@ -15,3 +15,28 @@ The local [identity administration CLI](../platform_core/identity_cli.py) provid
 For tests install `requirements-dev.txt`, then run `python -m unittest discover -s tests`. The implementation follows the token introspection model in [RFC 7662](https://datatracker.ietf.org/doc/html/rfc7662); MCP-specific authorization remains separate work, including its [resource server requirements](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
 
 For a no-key functional demonstration, run `python scripts/demo_remote_mcp.py`. It creates a temporary database, starts an ephemeral loopback-only HTTP server, and uses simulated introspection with a random one-run token. The canonical HTTPS URL and Host header simulate a proxy; there is no TLS, real identity provider, or external provider call. The database and server are cleaned up when the demonstration exits.
+
+
+## Application inventory
+
+`POST /v1/projects/{project_id}/applications` accepts `name` (up to 256 UTF-8 bytes),
+`client_kind` (`cursor`, `claude-code`, `codex`, `chatgpt`, `gemini`, `other`) and
+`transport` (`stdio`, `streamable-http`). It requires `application.write` and a
+current writer membership. It generates an application ID, registration identity
+and timestamp on the server. Extra fields, including token or command fields,
+are rejected. The service never executes or contacts registered clients.
+
+`GET /v1/projects/{project_id}/applications?limit=50&after=...` requires
+`application.read` and current project membership. The response contains `items`
+and `next_cursor`; pass the latter as `after`. Pages are live, not snapshots.
+`PATCH /v1/projects/{project_id}/applications/{application_id}` accepts
+`{"status":"disabled"}` or `{"status":"enabled"}`, requiring the write scope
+and writer membership. State changes and registrations emit metadata audit events
+in the same transaction; repeated status requests do not add redundant events.
+
+Entries describe user-declared setup, not observed connections or verified client
+identity. Disabling an inventory entry **does not revoke access tokens, identity
+mappings or memberships**. Revoke those independently using the trusted identity
+administration tools. No secrets, executable commands or remote URLs are requested
+by the registry; names are untrusted display text and must not contain secrets.
+The registry is currently exposed through the API, not through MCP or a dashboard.

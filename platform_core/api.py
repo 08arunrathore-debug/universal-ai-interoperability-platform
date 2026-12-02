@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Strict
 
 from .artifact_store import ArtifactStore, MAX_ARTIFACT_BYTES
+from .application_registry import ApplicationRegistry
 from .body_limit import BodyLimitMiddleware
 from .context_store import AccessDenied, Conflict, ContextStore, IntegrityError, NotFound
 from .handoff_store import HandoffStore
@@ -33,6 +34,18 @@ class ContextWrite(BaseModel):
     content: str
     context_id: str | None = None
     expected_version: Annotated[int, Strict()] = 0
+
+
+class ApplicationWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    client_kind: str
+    transport: str
+
+
+class ApplicationStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: str
 
 
 class ArtifactWrite(BaseModel):
@@ -67,6 +80,7 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         raise ValueError("identity map must use this store and verifier must be configured")
     artifacts = ArtifactStore(store)
     handoffs = HandoffStore(store)
+    applications = ApplicationRegistry(store)
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
@@ -216,6 +230,41 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         principal = await principal_for(authorization, "handoff.read")
         try:
             return await asyncio.to_thread(handoffs.list, principal, project_id, limit=limit, cursor=cursor)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid page") from None
+
+    @app.post("/v1/projects/{project_id}/applications", status_code=201)
+    async def application_register(project_id: str, body: ApplicationWrite,
+                                   authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "application.write")
+        try:
+            return await asyncio.to_thread(applications.register, principal, project_id,
+                                           body.name, body.client_kind, body.transport)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid application") from None
+
+    @app.patch("/v1/projects/{project_id}/applications/{application_id}")
+    async def application_status(project_id: str, application_id: str, body: ApplicationStatus,
+                                 authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "application.write")
+        try:
+            return await asyncio.to_thread(applications.set_status, principal, project_id,
+                                           application_id, body.status)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid application") from None
+
+    @app.get("/v1/projects/{project_id}/applications")
+    async def application_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 50,
+                               after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "application.read")
+        try:
+            return await asyncio.to_thread(applications.list, principal, project_id, limit=limit, after=after)
         except AccessDenied:
             raise HTTPException(404, "Not found") from None
         except ValueError:
