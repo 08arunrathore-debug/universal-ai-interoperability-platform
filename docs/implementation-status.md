@@ -53,7 +53,7 @@ Phase 2 has begun under the documented transition decision.
 | IDs | Status and planned capabilities |
 |---|---|
 | P2.01–P2.02 | Partial: [local LiteLLM gateway and project model registry](phase2-model-gateway.md), optional authenticated API, pinned local deployments, bounded credential-free worker and a real local inference smoke test. Paid providers, billing and production gateway controls are not implemented. |
-| P2.03 | Not implemented: agent capability registry |
+| P2.03 | Partial: trusted [agent descriptors](phase2-model-gateway.md#agent-capability-registry) bind project-scoped IDs to registered local models and explicit text-generation capabilities, with paginated authenticated inventory and current enablement checks. Workload authentication and executable capabilities remain outside this registry. |
 | P2.04–P2.07 | Temporal orchestration, LangGraph coordinator, durable TaskEnvelope lifecycle, event bus and transactional outbox |
 | P2.08–P2.13 | Agent delegation API, A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
 | P2.14–P2.18 | Human approvals, isolated coding runtime, cancellation and retries, cost reservation and reconciliation, execution dashboard |

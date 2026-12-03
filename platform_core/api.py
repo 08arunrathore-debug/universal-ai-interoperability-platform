@@ -27,6 +27,7 @@ from .token_verifier import InsufficientScope, IntrospectionUnavailable, Invalid
 from .semantic_memory import EmbeddingUnavailable, SemanticMemory
 from .project_admin import ProjectAdministration
 from .model_gateway import GatewayUnavailable, ModelGateway
+from .agent_registry import AgentRegistry
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
@@ -113,6 +114,7 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         raise ValueError("semantic memory must use this context store")
     if gateway is not None and (not isinstance(gateway, ModelGateway) or gateway._store is not store):
         raise ValueError("model gateway must use this context store")
+    agents = AgentRegistry(gateway.registry) if gateway is not None else None
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
@@ -431,5 +433,18 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid completion request") from None
+
+    @app.get("/v1/projects/{project_id}/agents")
+    async def agent_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                         after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "agent.read")
+        if agents is None:
+            raise HTTPException(503, "Agent registry is not configured")
+        try:
+            return await asyncio.to_thread(agents.list, principal, project_id, limit=limit, after=after)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid agent request") from None
 
     return app
