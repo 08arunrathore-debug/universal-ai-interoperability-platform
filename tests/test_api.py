@@ -155,6 +155,26 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         administration.provision_administrator("tenant-a", "alice", enabled=False)
         self.assertEqual((await self.client.get("/v1/administration", headers=self.headers)).status_code, 403)
 
+    async def test_optional_model_gateway_scopes_and_request_bounds(self):
+        from platform_core.model_gateway import LocalModelTarget, ModelGateway, ModelRegistry
+        class Client:
+            async def complete(self, target, messages, max_tokens): return {"text":"Local response", "usage":None}
+        registry = ModelRegistry(self.store)
+        registry.provision("tenant-a", "project", "local", LocalModelTarget("llama3.2:latest", "a" * 64))
+        app = create_app(self.store, self.identities, self.verifier, gateway=ModelGateway(registry, client=Client()))
+        path = "/v1/projects/project/models/local/completions"
+        body = {"messages":[{"role":"user","content":"hello"}], "max_tokens":16}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://api.example") as client:
+            self.assertEqual((await client.post(path, json=body, headers=self.headers)).status_code, 403)
+            self.claims["scope"] += " model.read model.generate"
+            self.assertEqual((await client.get("/v1/projects/project/models", headers=self.headers)).json()["items"][0]["model_id"], "local")
+            response = await client.post(path, json=body, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["text"], "Local response")
+            self.assertEqual((await client.post(path, json={**body, "api_base":"https://evil.example"}, headers=self.headers)).status_code, 422)
+            self.store.set_membership("tenant-a", "project", "alice", "viewer")
+            self.assertEqual((await client.post(path, json=body, headers=self.headers)).status_code, 404)
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)

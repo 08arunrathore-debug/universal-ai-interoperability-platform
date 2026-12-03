@@ -71,3 +71,13 @@ With a local Ollama embedding model installed, run
 and revocation demonstration. See [semantic memory setup](docs/semantic-memory.md)
 for model digest pinning, API/MCP integration and explicit indexing limits.
 No paid API key is required.
+
+
+### Phase 2 local model gateway
+
+Install `requirements-gateway.txt` in the virtual environment, then run
+`.venv/bin/python scripts/demo_model_gateway.py` with Ollama and a local model
+already installed. See [gateway scope and setup](docs/phase2-model-gateway.md).
+This is local text generation, not a complete agent workflow or coding sandbox.
+The [Phase 1 acceptance record](docs/phase1-local-acceptance.md) explains which
+external checks remain deferred.

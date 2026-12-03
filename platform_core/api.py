@@ -26,6 +26,7 @@ from .identity_map import IdentityMap, IdentityNotMapped
 from .token_verifier import InsufficientScope, IntrospectionUnavailable, InvalidToken, TokenVerifier
 from .semantic_memory import EmbeddingUnavailable, SemanticMemory
 from .project_admin import ProjectAdministration
+from .model_gateway import GatewayUnavailable, ModelGateway
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
@@ -62,6 +63,18 @@ class MembershipWrite(BaseModel):
     expected_role: str | None
 
 
+class ModelMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str
+    content: str
+
+
+class CompletionWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[ModelMessage]
+    max_tokens: Annotated[int, Strict()] = 256
+
+
 class ArtifactWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str
@@ -81,7 +94,7 @@ class HandoffWrite(BaseModel):
     context_refs: list[ContextReference]
 
 
-def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None) -> FastAPI:
+def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -98,6 +111,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     administration = ProjectAdministration(store)
     if memory is not None and (not isinstance(memory, SemanticMemory) or memory._store is not store):
         raise ValueError("semantic memory must use this context store")
+    if gateway is not None and (not isinstance(gateway, ModelGateway) or gateway._store is not store):
+        raise ValueError("model gateway must use this context store")
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
@@ -127,6 +142,10 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     @app.exception_handler(EmbeddingUnavailable)
     async def embedding_failure(request: Request, exc: EmbeddingUnavailable):
         return JSONResponse(status_code=503, content={"detail": "Semantic memory unavailable"})
+
+    @app.exception_handler(GatewayUnavailable)
+    async def model_failure(request: Request, exc: GatewayUnavailable):
+        return JSONResponse(status_code=503, content={"detail": "Model gateway unavailable"})
 
     async def principal_for(authorization: list[str] | None, required_scope: str):
         if not authorization or len(authorization) != 1 or len(authorization[0]) > 4103:
@@ -385,5 +404,32 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(409, "Membership changed") from None
         except ValueError:
             raise HTTPException(422, "Invalid membership request") from None
+
+    @app.get("/v1/projects/{project_id}/models")
+    async def model_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                         after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "model.read")
+        if gateway is None:
+            raise HTTPException(503, "Model gateway is not configured")
+        try:
+            return await asyncio.to_thread(gateway.registry.list, principal, project_id, limit=limit, after=after)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid model request") from None
+
+    @app.post("/v1/projects/{project_id}/models/{model_id}/completions")
+    async def model_complete(project_id: str, model_id: str, body: CompletionWrite,
+                             authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "model.generate")
+        if gateway is None:
+            raise HTTPException(503, "Model gateway is not configured")
+        try:
+            return await gateway.complete(principal, project_id, model_id,
+                [message.model_dump() for message in body.messages], max_tokens=body.max_tokens)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid completion request") from None
 
     return app

@@ -1,0 +1,2 @@
+# Optional Phase 2 local model gateway; not needed for the communication hub.
+litellm==1.112.1
