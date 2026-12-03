@@ -71,6 +71,17 @@ class IdentityCliTests(unittest.TestCase):
             store.list_latest(principal, "project")
         self.assertNotEqual(self.command("grant", *self.principal(), "--project", "missing", "--role", "writer").returncode, 0)
 
+    def test_explicit_tenant_admin_grant_and_revoke(self):
+        from platform_core.project_admin import ProjectAdministration
+        store = ContextStore(self.db)
+        administration = ProjectAdministration(store)
+        principal = Principal("tenant", "alice")
+        with self.assertRaises(AccessDenied): administration.create_project(principal, "new")
+        self.assertEqual(self.command("grant-tenant-admin", *self.principal()).returncode, 0)
+        self.assertEqual(administration.create_project(principal, "new")["role"], "writer")
+        self.assertEqual(self.command("revoke-tenant-admin", *self.principal()).returncode, 0)
+        with self.assertRaises(AccessDenied): administration.create_project(principal, "another")
+
     def test_never_creates_database_or_accepts_unsafe_paths(self):
         missing = self.directory / "missing.sqlite"
         self.assertNotEqual(self.command("init-bindings", db=missing).returncode, 0)

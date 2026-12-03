@@ -25,6 +25,7 @@ from .handoff_store import HandoffStore
 from .identity_map import IdentityMap, IdentityNotMapped
 from .token_verifier import IntrospectionUnavailable, InvalidToken, TokenVerifier
 from .semantic_memory import EmbeddingUnavailable, SemanticMemory
+from .project_admin import ProjectAdministration
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
@@ -48,6 +49,17 @@ class ApplicationWrite(BaseModel):
 class ApplicationStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: str
+
+
+class ProjectWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str
+
+
+class MembershipWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str | None
+    expected_role: str | None
 
 
 class ArtifactWrite(BaseModel):
@@ -83,6 +95,7 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     artifacts = ArtifactStore(store)
     handoffs = HandoffStore(store)
     applications = ApplicationRegistry(store)
+    administration = ProjectAdministration(store)
     if memory is not None and (not isinstance(memory, SemanticMemory) or memory._store is not store):
         raise ValueError("semantic memory must use this context store")
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
@@ -323,5 +336,50 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid semantic input") from None
+
+    @app.get("/v1/administration")
+    async def admin_capabilities(authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "project.manage")
+        try:
+            return await asyncio.to_thread(administration.capabilities, principal)
+        except AccessDenied:
+            raise HTTPException(403, "Administration denied") from None
+
+    @app.post("/v1/projects", status_code=201)
+    async def project_create(body: ProjectWrite, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "project.manage")
+        try:
+            return await asyncio.to_thread(administration.create_project, principal, body.project_id)
+        except AccessDenied:
+            raise HTTPException(403, "Administration denied") from None
+        except Conflict:
+            raise HTTPException(409, "Project already exists") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid project") from None
+
+    @app.get("/v1/projects/{project_id}/memberships")
+    async def membership_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                               after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "project.manage")
+        try:
+            return await asyncio.to_thread(administration.list_memberships, principal, project_id, limit=limit, after=after)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid membership request") from None
+
+    @app.put("/v1/projects/{project_id}/memberships/{user_id}")
+    async def membership_set(project_id: str, user_id: str, body: MembershipWrite,
+                              authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "project.manage")
+        try:
+            return await asyncio.to_thread(administration.set_membership, principal, project_id,
+                                           user_id, body.role, expected_role=body.expected_role)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except Conflict:
+            raise HTTPException(409, "Membership changed") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid membership request") from None
 
     return app
