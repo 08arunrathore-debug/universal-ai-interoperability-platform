@@ -38,7 +38,7 @@ Status reviewed on 2026-12-02 against the [reference architecture and roadmap](u
 | P1.11 | Partial | The [local artifact store](../platform_core/artifact_store.py) persists bounded bytes in SQLite with project membership checks; it is not production object storage. |
 | P1.12 | Partial | The [local handoff store](../platform_core/handoff_store.py) saves handoffs with exact context revision references. Cross-application interoperability remains unverified. |
 | P1.13 | Partial | Successful local context, artifact and handoff writes produce [transactional metadata](../platform_core/context_store.py) visible to project writers. Reads, failures, membership changes and historical actions are not recorded; SQLite owners can modify logs. Production audit controls remain absent. |
-| P1.14 | Not implemented | There is no DLP or secret-scanning pipeline. Input bounds and local access checks exist but do not satisfy this item. |
+| P1.14 | Partial | Shared [initial secret checks](content-policy.md) reject selected recognizable credential formats before publication across context, artifact, handoff and application stores. Tests cover all publication fields, authorization ordering and rollback. This is bounded pattern detection, not comprehensive DLP, malware scanning or prompt-injection protection. |
 | P1.15 | Not implemented | There is no connection setup dashboard. |
 | P1.16 | Not implemented | Automated SDK client tests exist, but integration tests for three distinct AI applications have not been demonstrated. |
 

@@ -11,6 +11,7 @@ import hashlib
 from uuid import uuid4
 
 from .context_store import ContextStore, NotFound, _identifier, _text, _verify_content
+from .content_policy import check_content
 
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -49,6 +50,7 @@ class ArtifactStore:
         with self._contexts._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._contexts._authorize(db, principal, project_id, write=True)
+            check_content(title, content)
             artifact = {
                 "tenant_id": principal.tenant_id,
                 "project_id": project_id,

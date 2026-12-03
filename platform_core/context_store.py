@@ -14,6 +14,8 @@ import hashlib
 import sqlite3
 from uuid import uuid4
 
+from .content_policy import check_content
+
 
 class AccessDenied(Exception):
     """The caller is not authorized to perform the requested operation."""
@@ -257,6 +259,7 @@ class ContextStore:
             db.execute("BEGIN IMMEDIATE")
             self._authorize(db, principal, project_id, write=True)
             tenant = principal.tenant_id
+            check_content(summary, content)
             if context_id is None:
                 context_id = str(uuid4())
                 db.execute("INSERT INTO contexts VALUES (?, ?, ?)", (tenant, project_id, context_id))

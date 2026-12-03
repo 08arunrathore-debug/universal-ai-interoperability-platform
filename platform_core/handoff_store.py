@@ -8,6 +8,7 @@ production identity, or safeguards against untrusted instructions in handoff con
 
 from datetime import datetime, timezone
 from uuid import uuid4
+from .content_policy import check_content
 
 from .context_store import ContextStore, NotFound, _identifier, _text
 
@@ -64,6 +65,7 @@ class HandoffStore:
         with self.context_store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self.context_store._authorize(db, principal, project_id, write=True)
+            check_content(summary, instructions)
             tenant = principal.tenant_id
             for context_id, version in refs:
                 exists = db.execute("""SELECT 1 FROM context_revisions

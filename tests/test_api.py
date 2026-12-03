@@ -106,6 +106,15 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         self.store.set_membership("tenant-a", "project", "alice", None)
         self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 404)
 
+    async def test_secret_publication_is_rejected_without_echo_or_persistence(self):
+        secret = "ghp_" + "A" * 36
+        response = await self.client.post("/v1/projects/project/contexts", headers=self.headers,
+                                          json={"summary": "decision", "content": secret})
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(secret, response.text)
+        listing = await self.client.get("/v1/projects/project/contexts", headers=self.headers)
+        self.assertEqual(listing.json()["items"], [])
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)
