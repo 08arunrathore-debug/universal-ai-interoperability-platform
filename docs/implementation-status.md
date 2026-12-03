@@ -44,13 +44,16 @@ Status reviewed on 2026-12-03 against the [reference architecture and roadmap](u
 
 **Exit criterion not met:** permission-aware context transfer across three supported AI applications, including tenant isolation and revocation tests, must be demonstrated. Local store and SDK tests do not establish actual provider compatibility or authenticated cross-client isolation.
 
+**Local implementation checkpoint:** the key-free Phase 1 work is covered as documented in [local acceptance and transition](phase1-local-acceptance.md). The owner-authorized sequencing waiver permits Phase 2 work with real IdP/three-application verification deferred; the original exit criterion remains unmet.
+
 ## Phase 2 — Agent delegation and workflow automation
 
-The following roadmap items are not implemented in the repository:
+Phase 2 has begun under the documented transition decision.
 
-| IDs | Planned capabilities |
+| IDs | Status and planned capabilities |
 |---|---|
-| P2.01–P2.03 | LiteLLM model gateway, model provider registry, agent capability registry |
+| P2.01–P2.02 | Partial: [local LiteLLM gateway and project model registry](phase2-model-gateway.md), optional authenticated API, pinned local deployments, bounded credential-free worker and a real local inference smoke test. Paid providers, billing and production gateway controls are not implemented. |
+| P2.03 | Not implemented: agent capability registry |
 | P2.04–P2.07 | Temporal orchestration, LangGraph coordinator, durable TaskEnvelope lifecycle, event bus and transactional outbox |
 | P2.08–P2.13 | Agent delegation API, A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
 | P2.14–P2.18 | Human approvals, isolated coding runtime, cancellation and retries, cost reservation and reconciliation, execution dashboard |
