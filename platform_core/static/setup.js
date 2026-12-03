@@ -1,0 +1,83 @@
+"use strict";
+const el = id => document.getElementById(id);
+let token = "", projects = [], cursor = null, generation = 0;
+const message = text => { el("message").textContent = text; };
+function disconnect() {
+  generation++; token = ""; projects = []; cursor = null;
+  el("token").value = ""; el("project").replaceChildren();
+  el("applications").replaceChildren(); el("workspace").hidden = true;
+  message("Disconnected");
+}
+async function request(path, options = {}) {
+  const started = generation;
+  const response = await fetch(path, {...options, credentials:"omit", cache:"no-store",
+    headers:{"Authorization":"Bearer " + token, "Content-Type":"application/json"}});
+  if (started !== generation) throw new Error("Connection changed; try again.");
+  if (response.status === 401) { disconnect(); throw new Error("Token rejected. Connect with a valid access token."); }
+  if (response.status === 403) throw new Error("Access denied. This token may lack the required scope.");
+  if (!response.ok) throw new Error("Request failed (" + response.status + "). Check your permissions and input.");
+  const result = await response.json();
+  if (started !== generation) throw new Error("Connection changed; try again.");
+  return result;
+}
+function projectPath() { return "/v1/projects/" + encodeURIComponent(el("project").value); }
+async function loadApplications(after = null) {
+  const project = el("project").value;
+  el("applications").replaceChildren(); el("next").hidden = true;
+  el("register").querySelectorAll("input,select,button").forEach(node => { node.disabled = true; });
+  const page = await request(projectPath() + "/applications?limit=20" + (after ? "&after=" + encodeURIComponent(after) : ""));
+  if (project !== el("project").value) return;
+  el("applications").replaceChildren();
+  const writer = projects.find(p => p.project_id === project)?.role === "writer";
+  el("register").querySelectorAll("input,select,button").forEach(node => { node.disabled = !writer; });
+  for (const item of page.items) {
+    const row = document.createElement("li"), label = document.createElement("span");
+    label.textContent = item.name + " · " + item.client_kind + " · " + item.transport + " · " + item.status;
+    row.append(label);
+    if (writer) {
+      const button = document.createElement("button");
+      button.textContent = item.status === "enabled" ? "Disable inventory entry" : "Enable inventory entry";
+      button.addEventListener("click", () => run(async () => {
+        await request(projectPath() + "/applications/" + encodeURIComponent(item.application_id),
+          {method:"PATCH", body:JSON.stringify({status:item.status === "enabled" ? "disabled" : "enabled"})});
+        await loadApplications(); message("Inventory updated. Token and membership access are unchanged.");
+      }));
+      row.append(button);
+    }
+    el("applications").append(row);
+  }
+  if (!page.items.length) { const row = document.createElement("li"); row.textContent = "No registered clients."; el("applications").append(row); }
+  cursor = page.next_cursor; el("next").hidden = !cursor;
+}
+async function run(action) { try { await action(); } catch (error) { message(error.message); } }
+el("disconnect").addEventListener("click", disconnect);
+el("connect").addEventListener("submit", event => {
+  event.preventDefault();
+  const supplied = el("token").value.trim(); disconnect(); token = supplied;
+  run(async () => {
+    if (location.protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
+      disconnect(); throw new Error("Use HTTPS or a loopback address before entering credentials.");
+    }
+    let after = null;
+    do {
+      const page = await request("/v1/projects?limit=100" + (after ? "&after=" + encodeURIComponent(after) : ""));
+      projects.push(...page.items); after = page.next_cursor;
+    } while (after);
+    for (const project of projects) { const option = document.createElement("option"); option.value = project.project_id; option.textContent = project.project_id; el("project").append(option); }
+    el("workspace").hidden = !projects.length;
+    if (!projects.length) { message("No current project memberships. Ask your operator to provision access."); return; }
+    el("role").textContent = "Role: " + projects[0].role;
+    await loadApplications(); message("Connected. Client inventory is user-declared setup metadata.");
+  });
+});
+el("project").addEventListener("change", () => run(async () => {
+  el("role").textContent = "Role: " + projects.find(p => p.project_id === el("project").value).role;
+  await loadApplications();
+}));
+el("next").addEventListener("click", () => run(() => loadApplications(cursor)));
+el("register").addEventListener("submit", event => {
+  event.preventDefault(); run(async () => {
+    await request(projectPath() + "/applications", {method:"POST", body:JSON.stringify({name:el("name").value, client_kind:el("kind").value, transport:el("transport").value})});
+    el("name").value = ""; await loadApplications(); message("Client registered. Configure the host using step 4.");
+  });
+});

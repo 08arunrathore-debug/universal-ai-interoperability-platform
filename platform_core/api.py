@@ -10,10 +10,11 @@ import asyncio
 import base64
 import binascii
 import re
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel, ConfigDict, Strict
 
 from .artifact_store import ArtifactStore, MAX_ARTIFACT_BYTES
@@ -83,6 +84,25 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     applications = ApplicationRegistry(store)
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
+
+    setup_files = Path(__file__).with_name("static")
+    setup_headers = {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    @app.get("/setup", include_in_schema=False)
+    async def setup_page():
+        return FileResponse(setup_files / "setup.html", media_type="text/html", headers=setup_headers)
+
+    @app.get("/setup-assets/{name}", include_in_schema=False)
+    async def setup_asset(name: str):
+        media = {"setup.js": "text/javascript", "setup.css": "text/css"}
+        if name not in media:
+            raise HTTPException(404, "Not found")
+        return FileResponse(setup_files / name, media_type=media[name], headers=setup_headers)
 
     @app.exception_handler(IntegrityError)
     async def integrity_failure(request: Request, exc: IntegrityError):
