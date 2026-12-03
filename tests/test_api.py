@@ -165,7 +165,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(claim=claim):
                 original = self.claims[claim]
                 self.claims[claim] = value
-                self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 401)
+                self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 403 if claim == "scope" else 401)
                 self.claims[claim] = original
         self.identities.revoke("https://issuer.example", "alice-sub")
         self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 403)

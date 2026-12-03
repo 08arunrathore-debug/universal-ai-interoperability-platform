@@ -6,7 +6,7 @@ import unittest
 
 import httpx
 
-from platform_core.token_verifier import (IntrospectionConfig, IntrospectionUnavailable,
+from platform_core.token_verifier import (InsufficientScope, IntrospectionConfig, IntrospectionUnavailable,
                                           InvalidToken, TokenVerifier)
 
 
@@ -67,6 +67,15 @@ class TokenVerifierTests(unittest.IsolatedAsyncioTestCase):
                     await self.verifier(httpx.Response(200, json=dict(self.claims, scope=scope))).verify("secret-token")
         claims = await self.verifier(httpx.Response(200, json=dict(self.claims, scope="context.read context.write"))).verify("secret-token")
         self.assertEqual(claims.scopes, frozenset({"context.read", "context.write"}))
+
+    async def test_only_otherwise_valid_tokens_receive_scope_challenge(self):
+        claims = dict(self.claims, scope="other")
+        with self.assertRaises(InsufficientScope):
+            await self.verifier(httpx.Response(200, json=claims)).verify("secret-token")
+        claims["exp"] = time.time() - 1
+        with self.assertRaises(InvalidToken) as result:
+            await self.verifier(httpx.Response(200, json=claims)).verify("secret-token")
+        self.assertNotIsInstance(result.exception, InsufficientScope)
 
     async def test_redirects_outages_and_invalid_responses_fail_closed(self):
         for response in (httpx.Response(302, headers={"location": "https://attacker.example"}),
