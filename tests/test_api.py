@@ -136,6 +136,25 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             self.store.set_membership("tenant-a", "project", "alice", None)
             self.assertEqual((await client.get("/v1/projects/project/semantic-search?q=recovery", headers=self.headers)).status_code, 404)
 
+    async def test_tenant_administration_requires_scope_and_operator_grant(self):
+        from platform_core.project_admin import ProjectAdministration
+        path = "/v1/projects"
+        body = {"project_id": "new-project"}
+        self.assertEqual((await self.client.post(path, json=body, headers=self.headers)).status_code, 403)
+        self.claims["scope"] += " project.manage"
+        self.assertEqual((await self.client.post(path, json=body, headers=self.headers)).status_code, 403)
+        administration = ProjectAdministration(self.store)
+        administration.provision_administrator("tenant-a", "alice")
+        self.assertEqual((await self.client.post(path, json=body, headers=self.headers)).status_code, 201)
+        self.assertEqual((await self.client.post(path, json=body, headers=self.headers)).status_code, 409)
+        membership = "/v1/projects/new-project/memberships/new-user"
+        granted = await self.client.put(membership, json={"role":"viewer", "expected_role":None}, headers=self.headers)
+        self.assertEqual(granted.status_code, 200)
+        self.assertEqual((await self.client.put(membership, json={"role":None, "expected_role":None}, headers=self.headers)).status_code, 409)
+        self.assertEqual((await self.client.put(membership, json={"role":None, "expected_role":"viewer"}, headers=self.headers)).status_code, 200)
+        administration.provision_administrator("tenant-a", "alice", enabled=False)
+        self.assertEqual((await self.client.get("/v1/administration", headers=self.headers)).status_code, 403)
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)

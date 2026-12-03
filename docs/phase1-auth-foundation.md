@@ -40,3 +40,43 @@ mappings or memberships**. Revoke those independently using the trusted identity
 administration tools. No secrets, executable commands or remote URLs are requested
 by the registry; names are untrusted display text and must not contain secrets.
 The registry is currently exposed through the API, not through MCP or a dashboard.
+
+## Tenant project administration
+
+Tenant-administrator authority is separate from project membership and token
+scope. A current administrator grant **and** `project.manage` scope are required.
+Only trusted local operators can bootstrap/revoke that grant:
+
+```sh
+.venv/bin/python -m platform_core.identity_cli grant-tenant-admin --db /PRIVATE/context.sqlite --tenant TENANT --user USER
+.venv/bin/python -m platform_core.identity_cli revoke-tenant-admin --db /PRIVATE/context.sqlite --tenant TENANT --user USER
+```
+
+The commands require an existing private initialized database. They do not create
+an identity binding, issue tokens, grant project membership or move a user to a
+new tenant. There is no HTTP endpoint to grant administrator authority. Tenant
+IDs come from verified subject mappings, not request fields. Operator bootstrap
+changes are not project audit events; protect and monitor the administrative host.
+
+The authenticated API supports:
+
+- `GET /v1/administration`: check current tenant-admin capability.
+- `POST /v1/projects` with `{"project_id":"project"}`: create in the mapped tenant and give the creator writer membership.
+- `GET /v1/projects/{project}/memberships?limit=100&after=...`: tenant-local membership inventory, paginated by user ID.
+- `PUT /v1/projects/{project}/memberships/{user}` with `{"role":"viewer","expected_role":null}`: grant only if no membership exists.
+
+Use `expected_role:"viewer"` or `"writer"` to change an existing membership;
+`role:null` revokes it. A stale expected role returns 409. Registration of the
+user's IdP subject remains an independent trusted administrative operation.
+Project creation and changed memberships commit with project audit metadata;
+unchanged membership updates do not emit redundant events. Tenant-admin authority
+is checked within each mutation transaction, so revocation affects the next
+transaction. Removing administrator authority does not remove project membership,
+and removing project membership does not remove administrator authority.
+
+The setup dashboard exposes project creation and membership editing only when
+its token has the manage scope and the server confirms current administrator
+authority. The no-key demo grants its temporary user that authority. Browser smoke
+testing on 2026-12-03 covered creating a project and granting a viewer membership.
+This is basic tenant-local management; tenant enrollment/deletion, external group
+synchronization, IdP lifecycle automation and enterprise SSO remain outside it.

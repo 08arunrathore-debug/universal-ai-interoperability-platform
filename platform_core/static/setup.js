@@ -1,9 +1,10 @@
 "use strict";
 const el = id => document.getElementById(id);
-let token = "", projects = [], cursor = null, generation = 0;
+let token = "", projects = [], cursor = null, generation = 0, admin = false, memberCursor = null;
 const message = text => { el("message").textContent = text; };
 function disconnect() {
-  generation++; token = ""; projects = []; cursor = null;
+  generation++; token = ""; projects = []; cursor = null; admin = false; memberCursor = null;
+  el("administration").hidden = true; el("membership-admin").hidden = true; el("members").replaceChildren();
   el("token").value = ""; el("project").replaceChildren();
   el("applications").replaceChildren(); el("workspace").hidden = true;
   message("Disconnected");
@@ -23,6 +24,8 @@ async function request(path, options = {}) {
 function projectPath() { return "/v1/projects/" + encodeURIComponent(el("project").value); }
 async function loadApplications(after = null) {
   const project = el("project").value;
+  el("membership-admin").hidden = !admin;
+  if (admin) await loadMembers();
   el("applications").replaceChildren(); el("next").hidden = true;
   el("register").querySelectorAll("input,select,button").forEach(node => { node.disabled = true; });
   const page = await request(projectPath() + "/applications?limit=20" + (after ? "&after=" + encodeURIComponent(after) : ""));
@@ -58,15 +61,11 @@ el("connect").addEventListener("submit", event => {
     if (location.protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
       disconnect(); throw new Error("Use HTTPS or a loopback address before entering credentials.");
     }
-    let after = null;
-    do {
-      const page = await request("/v1/projects?limit=100" + (after ? "&after=" + encodeURIComponent(after) : ""));
-      projects.push(...page.items); after = page.next_cursor;
-    } while (after);
-    for (const project of projects) { const option = document.createElement("option"); option.value = project.project_id; option.textContent = project.project_id; el("project").append(option); }
-    el("workspace").hidden = !projects.length;
-    if (!projects.length) { message("No current project memberships. Ask your operator to provision access."); return; }
-    el("role").textContent = "Role: " + projects[0].role;
+    try { admin = (await request("/v1/administration")).can_manage_projects === true; }
+    catch { admin = false; if (!token) return; }
+    el("administration").hidden = !admin;
+    await loadProjects();
+    if (!projects.length) { message("No current project memberships. An administrator can create a project or provision access."); return; }
     await loadApplications(); message("Connected. Client inventory is user-declared setup metadata.");
   });
 });
@@ -79,5 +78,51 @@ el("register").addEventListener("submit", event => {
   event.preventDefault(); run(async () => {
     await request(projectPath() + "/applications", {method:"POST", body:JSON.stringify({name:el("name").value, client_kind:el("kind").value, transport:el("transport").value})});
     el("name").value = ""; await loadApplications(); message("Client registered. Configure the host using step 4.");
+  });
+});
+
+async function loadProjects(selected = null) {
+  projects = []; el("project").replaceChildren();
+  let after = null;
+  do {
+    const page = await request("/v1/projects?limit=100" + (after ? "&after=" + encodeURIComponent(after) : ""));
+    projects.push(...page.items); after = page.next_cursor;
+  } while (after);
+  for (const project of projects) {
+    const option = document.createElement("option"); option.value = project.project_id; option.textContent = project.project_id;
+    el("project").append(option);
+  }
+  el("workspace").hidden = !projects.length;
+  if (projects.length) {
+    if (selected && projects.some(p => p.project_id === selected)) el("project").value = selected;
+    el("role").textContent = "Role: " + projects.find(p => p.project_id === el("project").value).role;
+  }
+}
+async function loadMembers(after = null) {
+  const project = el("project").value;
+  const page = await request(projectPath() + "/memberships?limit=50" + (after ? "&after=" + encodeURIComponent(after) : ""));
+  if (project !== el("project").value) return;
+  el("members").replaceChildren();
+  for (const member of page.items) { const row = document.createElement("li"); row.textContent = member.user_id + " · " + member.role; el("members").append(row); }
+  memberCursor = page.next_cursor; el("more-members").hidden = !memberCursor;
+}
+el("create-project").addEventListener("submit", event => {
+  event.preventDefault(); run(async () => {
+    const project = el("new-project").value;
+    await request("/v1/projects", {method:"POST", body:JSON.stringify({project_id:project})});
+    el("new-project").value = ""; await loadProjects(project); await loadApplications(); message("Project created; you have writer membership.");
+  });
+});
+el("refresh-members").addEventListener("click", () => run(() => loadMembers()));
+el("more-members").addEventListener("click", () => run(() => loadMembers(memberCursor)));
+el("set-membership").addEventListener("submit", event => {
+  event.preventDefault(); run(async () => {
+    const project = el("project").value;
+    await request(projectPath() + "/memberships/" + encodeURIComponent(el("member-user").value),
+      {method:"PUT", body:JSON.stringify({role:el("member-role").value || null, expected_role:el("expected-role").value || null})});
+    await loadProjects(project);
+    if (projects.length) await loadApplications();
+    else el("workspace").hidden = true;
+    message("Membership updated. Refresh the list before another edit.");
   });
 });

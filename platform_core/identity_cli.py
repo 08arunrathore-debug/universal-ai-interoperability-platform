@@ -98,6 +98,14 @@ def run(args):
             value = getattr(args, name, None)
             if value is not None:
                 _id(value, name)
+        if args.command in {"grant-tenant-admin", "revoke-tenant-admin"}:
+            db.execute("""CREATE TABLE IF NOT EXISTS tenant_administrators (
+                tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(tenant_id, user_id))""")
+            if args.command == "grant-tenant-admin":
+                db.execute("INSERT OR IGNORE INTO tenant_administrators VALUES (?, ?)", (args.tenant, args.user))
+            else:
+                db.execute("DELETE FROM tenant_administrators WHERE tenant_id=? AND user_id=?", (args.tenant, args.user))
+            return
         if args.command == "provision":
             row = db.execute("SELECT tenant_id, user_id, active FROM identity_bindings WHERE issuer=? AND subject=?",
                              (args.issuer, args.subject)).fetchone()
@@ -136,13 +144,14 @@ def run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Trusted local administrator only; database access bypasses authorization.")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("init-bindings", "provision", "revoke", "restore", "grant", "set-role", "revoke-membership"):
+    for name in ("init-bindings", "provision", "revoke", "restore", "grant", "set-role", "revoke-membership",
+                 "grant-tenant-admin", "revoke-tenant-admin"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--db", required=True)
         if name in {"provision", "revoke", "restore"}:
             cmd.add_argument("--issuer", required=True)
             cmd.add_argument("--subject", required=True)
-        if name in {"provision", "restore", "grant", "set-role", "revoke-membership"}:
+        if name in {"provision", "restore", "grant", "set-role", "revoke-membership", "grant-tenant-admin", "revoke-tenant-admin"}:
             cmd.add_argument("--tenant", required=True)
             cmd.add_argument("--user", required=True)
         if name in {"grant", "set-role", "revoke-membership"}:
