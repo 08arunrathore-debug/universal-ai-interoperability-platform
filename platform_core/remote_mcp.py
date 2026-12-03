@@ -15,6 +15,7 @@ import asyncio
 import base64
 import binascii
 import ipaddress
+import json
 import re
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -29,11 +30,28 @@ from .context_store import AccessDenied, Conflict, ContextStore, NotFound
 from .artifact_store import ArtifactStore, MAX_ARTIFACT_BYTES
 from .handoff_store import HandoffStore
 from .identity_map import IdentityMap, IdentityNotMapped
-from .token_verifier import IntrospectionUnavailable, InvalidToken, TokenVerifier
+from .token_verifier import InsufficientScope, IntrospectionUnavailable, InvalidToken, TokenVerifier
+from .body_limit import BodyLimitMiddleware
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
 _STATE_KEY = "uai_verified_identity"
+_TOOL_SCOPES = {
+    "project_list": "project.read",
+    "context_get": "context.read", "context_list_page": "context.read", "context_search_page": "context.read",
+    "context_publish": "context.write", "context_semantic_index": "context.write", "context_semantic_search": "context.read",
+    "artifact_get": "artifact.read", "artifact_list": "artifact.read", "artifact_publish": "artifact.write",
+    "handoff_get": "handoff.read", "handoff_list": "handoff.read", "handoff_create": "handoff.write",
+}
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
 
 
 class ContextReference(BaseModel):
@@ -52,9 +70,13 @@ class _Authentication:
         self.verifier = verifier
         self.identities = identities
         self.metadata_path = metadata_path
-        self.challenge = f'Bearer resource_metadata="{metadata_url}"'
+        self.challenge = f'Bearer resource_metadata="{metadata_url}", scope="{verifier.config.required_scope}"'
         self.hosts = hosts
         self.origins = origins
+
+    def scope_challenge(self, required_scope):
+        scopes = list(dict.fromkeys([self.verifier.config.required_scope, required_scope]))
+        return self.challenge.split(', scope=')[0] + ', error="insufficient_scope", scope="' + ' '.join(scopes) + '"'
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -77,6 +99,50 @@ class _Authentication:
         if b"origin" in headers and origin not in self.origins:
             await PlainTextResponse("Invalid Origin header", 403)(scope, receive, send)
             return
+        original_send = send
+        async def secured_send(message):
+            if message["type"] == "http.response.start":
+                message = dict(message)
+                response_headers = [(key, value) for key, value in message.get("headers", [])
+                                    if key.lower() not in (b"cache-control", b"access-control-allow-origin",
+                                                           b"access-control-expose-headers")]
+                response_headers.append((b"cache-control", b"no-store"))
+                if origin:
+                    response_headers.extend([(b"access-control-allow-origin", origin.encode("ascii")),
+                        (b"access-control-expose-headers", b"WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version")])
+                    if not any(key.lower() == b"vary" and b"origin" in
+                               [part.strip().lower() for part in value.split(b",")]
+                               for key, value in response_headers):
+                        response_headers.append((b"vary", b"Origin"))
+                message["headers"] = response_headers
+            await original_send(message)
+        send = secured_send
+        if scope.get("method") == "OPTIONS" and origin:
+            if scope.get("path") not in ("/mcp", "/mcp/", self.metadata_path):
+                await PlainTextResponse("Invalid preflight target", 404)(scope, receive, send)
+                return
+            preflight = {}
+            for key, value in scope.get("headers", []):
+                key = key.lower()
+                if key in (b"access-control-request-method", b"access-control-request-headers"):
+                    if key in preflight:
+                        await PlainTextResponse("Invalid preflight", 400)(scope, receive, send)
+                        return
+                    preflight[key] = value
+            try:
+                method = preflight.get(b"access-control-request-method", b"").decode("ascii")
+                requested = preflight.get(b"access-control-request-headers", b"").decode("ascii").lower()
+            except UnicodeDecodeError:
+                await PlainTextResponse("Invalid preflight", 400)(scope, receive, send)
+                return
+            allowed = {"authorization", "content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id"}
+            if method not in ("GET", "POST", "DELETE") or any(
+                    name.strip() not in allowed for name in requested.split(",") if requested):
+                await PlainTextResponse("Invalid preflight", 400)(scope, receive, send)
+                return
+            await PlainTextResponse("", 204, headers={"Access-Control-Allow-Methods": "GET, POST, DELETE",
+                "Access-Control-Allow-Headers": ", ".join(sorted(allowed)), "Access-Control-Max-Age": "600"})(scope, receive, send)
+            return
         # The public exception is restricted to the exact RFC 9728 metadata GET.
         raw_path = scope.get("raw_path")
         if (scope.get("method") == "GET" and scope.get("path") == self.metadata_path
@@ -96,6 +162,11 @@ class _Authentication:
         try:
             claims = await self.verifier.verify(match.group(1))
             principal = await asyncio.to_thread(self.identities.resolve, claims.issuer, claims.subject)
+        except InsufficientScope:
+            response = PlainTextResponse("Insufficient scope", 403, headers={"WWW-Authenticate":
+                self.scope_challenge(self.verifier.config.required_scope)})
+            await response(scope, receive, send)
+            return
         except InvalidToken:
             response = PlainTextResponse("Invalid credentials", 401, headers={"WWW-Authenticate": self.challenge})
             await response(scope, receive, send)
@@ -106,6 +177,42 @@ class _Authentication:
         except (IdentityNotMapped, ValueError):
             await PlainTextResponse("Access denied", 403)(scope, receive, send)
             return
+        # Inspect exactly the bounded body the SDK will consume, so an operation
+        # missing its OAuth scope gets a transport-level step-up challenge.
+        if scope.get("method") == "POST" and scope.get("path") in ("/mcp", "/mcp/"):
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > 2 * 1024 * 1024:
+                    await PlainTextResponse("Request too large", 413)(scope, receive, send)
+                    return
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    break
+            try:
+                obj = json.loads(body, object_pairs_hook=_unique_object)
+            except (ValueError, UnicodeError, RecursionError):
+                await PlainTextResponse("Invalid JSON request", 400)(scope, receive, send)
+                return
+            params = obj.get("params") if isinstance(obj, dict) else None
+            tool = params.get("name") if isinstance(params, dict) else None
+            required_scope = _TOOL_SCOPES.get(tool) if isinstance(tool, str) and obj.get("method") == "tools/call" else None
+            if required_scope and required_scope not in claims.scopes:
+                await PlainTextResponse("Insufficient scope", 403, headers={"WWW-Authenticate":
+                    self.scope_challenge(required_scope)})(scope, receive, send)
+                return
+            original_receive = receive
+            sent_body = False
+            async def replay():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await original_receive()
+            receive = replay
         # Copy ASGI scope/state so no mutable identity is shared with other requests.
         request_scope = dict(scope)
         request_scope["state"] = {**scope.get("state", {}), _STATE_KEY: (principal, claims.scopes)}
@@ -156,7 +263,7 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
                       memory=None):
     """Create a stateless ASGI app for explicit trusted dependencies and allowlists.
 
-    The sole unauthenticated route is the RFC 9728 metadata GET. TokenVerifier's
+    Metadata GET and allowlisted browser preflight do not require tokens. TokenVerifier's
     configured base scope is required on every other HTTP request;
     Each tool additionally requires its corresponding context, artifact or handoff scope.
     Caller-supplied project IDs never choose the tenant. This function starts no server.
@@ -167,6 +274,9 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
         raise ValueError("identity map must use this store and verifier must be configured")
     hosts = _allowlist(allowed_hosts, "allowed_hosts", allow_empty=False)
     origins = _allowlist(allowed_origins, "allowed_origins", allow_empty=True)
+    for origin in origins:
+        if _https_url(origin, "allowed_origin").path:
+            raise ValueError("allowed origins must be HTTPS origins without paths")
     resource = _https_url(resource_url, "resource_url")
     _https_url(issuer_url, "issuer_url")
     if (resource.path != "/mcp" or resource_url != verifier.config.audience
@@ -373,4 +483,5 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
     app.routes.insert(0, Route(metadata_path, endpoint=metadata, methods=["GET"]))
     app.add_middleware(_Authentication, verifier=verifier, identities=identities,
                        metadata_path=metadata_path, metadata_url=metadata_url, hosts=hosts, origins=origins)
+    app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
     return app

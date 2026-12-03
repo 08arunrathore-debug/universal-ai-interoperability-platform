@@ -148,13 +148,59 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
     @with_lifespan
     async def test_read_only_scope_cannot_publish(self):
         async with self.client("token-read") as client:
+            for name, args, scope in (("project_list", {}, "project.read"),
+                    ("context_publish", {"project_id":"shared", "summary":"x", "content":"y"}, "context.write")):
+                response = await client.post("/mcp", json={"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":name, "arguments":args}}, headers={"Accept":"application/json, text/event-stream"})
+                self.assertEqual(response.status_code, 403)
+                self.assertIn('error="insufficient_scope"', response.headers["www-authenticate"])
+                self.assertIn('scope="mcp ' + scope + '"', response.headers["www-authenticate"])
+            self.assertEqual(self.store.list_latest_page(self.identities.resolve("https://issuer.example", "alice"), "shared")["items"], [])
+
+    @with_lifespan
+    async def test_scope_step_up_and_duplicate_json_cannot_bypass_checks(self):
+        self.tokens["mcp-only"] = ("alice", "mcp")
+        headers = {"Accept":"application/json, text/event-stream", "Content-Type":"application/json"}
+        async with self.client("mcp-only") as client:
+            from platform_core.remote_mcp import _TOOL_SCOPES
             async with streamable_http_client("https://mcp.example/mcp", http_client=client) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
-                    self.assertTrue((await session.call_tool("project_list", {})).isError)
-                    result = await session.call_tool("context_publish", {"project_id": "shared", "summary": "x", "content": "y"})
-                    self.assertTrue(result.isError)
-                    self.assertEqual(self.store.list_latest_page(self.identities.resolve("https://issuer.example", "alice"), "shared")["items"], [])
+                    for tool in (await session.list_tools()).tools:
+                        self.assertIn(tool.name, _TOOL_SCOPES)
+                        response = await client.post("/mcp", json={"jsonrpc":"2.0", "id":1,
+                            "method":"tools/call", "params":{"name":tool.name, "arguments":{}}}, headers=headers)
+                        self.assertEqual(response.status_code, 403)
+                        self.assertIn('scope="mcp ' + _TOOL_SCOPES[tool.name] + '"', response.headers["www-authenticate"])
+            duplicate = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_list","name":"context_publish","arguments":{}}}'
+            self.assertEqual((await client.post("/mcp", content=duplicate, headers=headers)).status_code, 400)
+            client.headers["Authorization"] = "Bearer token-alice"
+            response = await client.post("/mcp", json={"jsonrpc":"2.0", "id":2, "method":"tools/call",
+                "params":{"name":"context_publish", "arguments":{"project_id":"shared", "summary":"upgraded", "content":"ok"}}}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+
+    async def test_browser_preflight_requires_trusted_host_origin_and_headers(self):
+        app = create_remote_app(self.store, self.identities, self.verifier,
+            allowed_hosts=["mcp.example"], allowed_origins=["https://client.example"],
+            resource_url="https://mcp.example/mcp", issuer_url="https://issuer.example")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://mcp.example") as client:
+            headers = {"Origin":"https://client.example", "Access-Control-Request-Method":"POST",
+                       "Access-Control-Request-Headers":"authorization, content-type, mcp-protocol-version"}
+            response = await client.options("/mcp", headers=headers)
+            self.assertEqual(response.status_code, 204)
+            self.assertEqual(response.headers["access-control-allow-origin"], "https://client.example")
+            self.assertNotIn("access-control-allow-credentials", response.headers)
+            self.assertEqual(self.calls, [])
+            for extra, status in (({"Origin":"https://evil.example"},403), ({"Host":"evil.example"},421),
+                                  ({"Access-Control-Request-Method":"TRACE"},400),
+                                  ({"Access-Control-Request-Headers":"x-evil"},400)):
+                self.assertEqual((await client.options("/mcp", headers={**headers, **extra})).status_code, status)
+            response = await client.post("/mcp", json={"jsonrpc":"2.0","id":1,"method":"ping"}, headers={"Origin":"https://client.example"})
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.headers["access-control-allow-origin"], "https://client.example")
+            self.assertIn("WWW-Authenticate", response.headers["access-control-expose-headers"])
+            duplicate = list(headers.items()) + [("Origin", "https://client.example")]
+            self.assertEqual((await client.options("/mcp", headers=duplicate)).status_code, 400)
 
     @with_lifespan
     async def test_two_principals_exchange_pinned_handoff_and_artifact(self):
@@ -242,7 +288,10 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
                                        ("artifact_list", {"project_id": "shared"}),
                                        ("handoff_list", {"project_id": "shared"}),
                                        ("handoff_create", {"project_id": "shared", "summary": "x", "instructions": "x", "context_refs": []})]:
-                        self.assertTrue((await session.call_tool(name, args)).isError)
+                        response = await http.post("/mcp", json={"jsonrpc":"2.0", "id":50, "method":"tools/call",
+                            "params":{"name":name, "arguments":args}}, headers={"Accept":"application/json, text/event-stream"})
+                        self.assertEqual(response.status_code, 403)
+                        self.assertIn('error="insufficient_scope"', response.headers["www-authenticate"])
 
     @with_lifespan
     async def test_http_requests_require_fresh_auth_and_mapping(self):
@@ -250,12 +299,13 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
         headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
         async with httpx.AsyncClient(transport=self.transport, base_url="https://mcp.example") as client:
             for extra, expected in [({}, 401), ({"Authorization": "Bearer unknown"}, 401),
-                                    ({"Authorization": "Bearer token-no-base"}, 401),
+                                    ({"Authorization": "Bearer token-no-base"}, 403),
                                     ({"Authorization": "Basic abc"}, 401)]:
                 response = await client.post("/mcp", json=body, headers={**headers, **extra})
                 self.assertEqual(response.status_code, expected)
-                self.assertEqual(response.headers["www-authenticate"],
-                                 'Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp"')
+                self.assertIn('resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp"',
+                              response.headers["www-authenticate"])
+                self.assertIn('scope="mcp"', response.headers["www-authenticate"])
             response = await client.post("/mcp", json=body, headers={**headers, "Authorization": "Bearer token-alice"})
             self.assertEqual(response.status_code, 200)
             self.identities.revoke("https://issuer.example", "alice")

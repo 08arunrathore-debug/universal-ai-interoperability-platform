@@ -23,7 +23,7 @@ from .body_limit import BodyLimitMiddleware
 from .context_store import AccessDenied, Conflict, ContextStore, IntegrityError, NotFound
 from .handoff_store import HandoffStore
 from .identity_map import IdentityMap, IdentityNotMapped
-from .token_verifier import IntrospectionUnavailable, InvalidToken, TokenVerifier
+from .token_verifier import InsufficientScope, IntrospectionUnavailable, InvalidToken, TokenVerifier
 from .semantic_memory import EmbeddingUnavailable, SemanticMemory
 from .project_admin import ProjectAdministration
 
@@ -136,12 +136,16 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
         try:
             claims = await verifier.verify(match.group(1))
+        except InsufficientScope:
+            raise HTTPException(403, "Insufficient scope", headers={"WWW-Authenticate":
+                f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'}) from None
         except InvalidToken:
             raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"}) from None
         except IntrospectionUnavailable:
             raise HTTPException(503, "Authentication service unavailable") from None
         if required_scope not in claims.scopes:
-            raise HTTPException(403, "Insufficient scope", headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'})
+            raise HTTPException(403, "Insufficient scope", headers={"WWW-Authenticate":
+                f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'})
         try:
             return await asyncio.to_thread(identities.resolve, claims.issuer, claims.subject)
         except (IdentityNotMapped, ValueError):

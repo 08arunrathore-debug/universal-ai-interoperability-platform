@@ -28,6 +28,10 @@ class InvalidToken(Exception):
     """The token is invalid or its introspection claims do not satisfy policy."""
 
 
+class InsufficientScope(InvalidToken):
+    """A valid token does not include the configured resource's base scope."""
+
+
 class IntrospectionUnavailable(Exception):
     """The configured introspection service could not be used safely."""
 
@@ -155,11 +159,12 @@ class TokenVerifier:
                 or not audiences or any(not isinstance(a, str) or not a for a in audiences)
                 or config.audience not in audiences
                 or not isinstance(scope, str) or len(scope) > 8192 or not _SCOPE.fullmatch(scope)
-                or config.required_scope not in scope.split(" ")
                 or not isinstance(subject, str) or not subject or len(subject) > 2048
                 or subject.strip() != subject or any(ord(c) < 32 or ord(c) == 127 for c in subject)
                 or not _number(expiry) or expiry <= now
                 or ("nbf" in obj and (not _number(nbf) or nbf > now))
                 or not isinstance(token_type, str) or token_type.lower() != "bearer"):
             raise InvalidToken("invalid token")
+        if config.required_scope not in scope.split(" "):
+            raise InsufficientScope("insufficient scope")
         return TokenClaims(subject, config.issuer, audiences, frozenset(scope.split(" ")), expiry)
