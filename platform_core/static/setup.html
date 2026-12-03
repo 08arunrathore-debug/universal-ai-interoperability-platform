@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Interoperability Hub · Setup</title><link rel="stylesheet" href="/setup-assets/setup.css"><script src="/setup-assets/setup.js" defer></script></head>
+<body><main><header><p class="eyebrow">UNIVERSAL AI INTEROPERABILITY PLATFORM</p><h1>Connect your project</h1><p>Manage client setup and share context through your project hub.</p></header>
+<section><h2>1. Authenticate</h2><p>Use an access token issued for this hub. The token stays in this page’s memory and is cleared when you disconnect or reload.</p><form id="connect"><label for="token">Access token</label><input id="token" type="password" required autocomplete="off" spellcheck="false"><button>Connect</button><button type="button" id="disconnect">Disconnect</button></form></section>
+<p id="message" role="status" aria-live="polite">Disconnected</p>
+<div id="workspace" hidden><section><h2>2. Choose a project</h2><label for="project">Available projects</label><select id="project"></select><p id="role"></p></section>
+<section><h2>3. Register a client</h2><p>This inventory records your setup. Registration does not authenticate a client or grant access. Disabling an entry does not revoke its tokens or project membership.</p><form id="register"><label for="name">Display name</label><input id="name" required maxlength="256" placeholder="My coding assistant"><label for="kind">Application</label><select id="kind"><option value="codex">Codex</option><option value="claude-code">Claude Code</option><option value="cursor">Cursor</option><option value="chatgpt">ChatGPT</option><option value="gemini">Gemini</option><option value="other">Other</option></select><label for="transport">Transport</label><select id="transport"><option value="stdio">Local stdio</option><option value="streamable-http">Streamable HTTP</option></select><button>Register client</button></form><h3>Registered clients</h3><ul id="applications"></ul><button id="next" type="button" hidden>Next page</button></section>
+<section><h2>4. Configure your host</h2><p>For local stdio, use your initialized database and the Python environment containing this project. Replace every placeholder with your local values.</p><pre><code>{
+  "mcpServers": {
+    "project-hub": {
+      "command": "/ABSOLUTE/REPO/.venv/bin/python",
+      "args": ["-m", "platform_core.mcp_server", "--db", "/PRIVATE/context.sqlite", "--tenant", "TENANT", "--user", "USER", "--project", "PROJECT"],
+      "env": {"PYTHONPATH": "/ABSOLUTE/REPO"}
+    }
+  }
+}</code></pre><p>Check your host’s MCP configuration format. Stdio uses a trusted local identity; registration above does not change that identity. Remote MCP requires the operator’s canonical HTTPS resource URL and authorization server. This page does not provide OAuth login or store provider credentials.</p></section></div>
+<footer>Local prototype · Shared content is untrusted data · Never publish credentials</footer></main></body></html>

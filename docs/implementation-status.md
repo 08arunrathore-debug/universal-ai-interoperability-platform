@@ -1,6 +1,6 @@
 # Implementation status
 
-Status reviewed on 2026-12-02 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
+Status reviewed on 2026-12-03 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
 
 ## Phase 0 — Architecture validation and proof of concept
 
@@ -39,7 +39,7 @@ Status reviewed on 2026-12-02 against the [reference architecture and roadmap](u
 | P1.12 | Partial | The [local handoff store](../platform_core/handoff_store.py) saves handoffs with exact context revision references. Cross-application interoperability remains unverified. |
 | P1.13 | Partial | Successful local context, artifact and handoff writes produce [transactional metadata](../platform_core/context_store.py) visible to project writers. Reads, failures, membership changes and historical actions are not recorded; SQLite owners can modify logs. Production audit controls remain absent. |
 | P1.14 | Partial | Shared [initial secret checks](content-policy.md) reject selected recognizable credential formats before publication across context, artifact, handoff and application stores. Tests cover all publication fields, authorization ordering and rollback. This is bounded pattern detection, not comprehensive DLP, malware scanning or prompt-injection protection. |
-| P1.15 | Not implemented | There is no connection setup dashboard. |
+| P1.15 | Partial | The API serves a [setup dashboard](../platform_core/static/setup.html) with authenticated project selection, client inventory management and stdio configuration instructions. A [loopback no-key demo](../platform_core/demo_hub.py) uses an ephemeral database and simulated IdP. Browser smoke testing covered connect, register, literal rendering of markup, disable and disconnect. Provider-specific OAuth login and verified remote connection setup remain absent. |
 | P1.16 | Not implemented | Automated SDK client tests exist, but integration tests for three distinct AI applications have not been demonstrated. |
 
 **Exit criterion not met:** permission-aware context transfer across three supported AI applications, including tenant isolation and revocation tests, must be demonstrated. Local store and SDK tests do not establish actual provider compatibility or authenticated cross-client isolation.

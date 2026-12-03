@@ -44,3 +44,21 @@ To try the experimental HTTP workflow without an API key or subscription, run `.
 ## Engineering case study
 
 The [Unified AI Platform case study](https://arunrathore.netlify.app/projects/unified-ai-system/) explains the local context store and revision-aware handoff design. The accompanying [introduction to MCP servers](https://arunrathore.netlify.app/blog/what-is-mcp-server/) covers the protocol's host, client and server responsibilities. These resources describe the architecture, not evidence of universal host compatibility or production multi-tenant security. For design context, [AI agents vs agentic AI](https://arunrathore.netlify.app/blog/ai-agents-vs-agentic-ai/) distinguishes individual tool-using agents from coordinated workflows.
+
+
+### No-key setup dashboard
+
+Run `.venv/bin/python -m platform_core.demo_hub --port 0` and open the loopback
+URL printed in the terminal. Paste the temporary demo token into the setup page.
+You can select the demo project, register clients and change their inventory status.
+The page also shows a local stdio configuration template. This uses a simulated
+identity provider; it does not log into AI providers or issue production tokens.
+The demo binds only to `127.0.0.1`, uses a fresh private temporary database and
+deletes its data when stopped with Ctrl+C. The token expires after eight hours.
+Use `--port 8765` to choose a fixed port if it is available.
+
+The same `/setup` page is included in the configured API factory for operators
+with a real authorization server. It requires `project.read`, `application.read`
+and (for writers) `application.write` scopes. Tokens stay in page memory; they
+are not saved to browser storage or included in URLs. Client inventory is not
+connection verification, and disabling an entry does not revoke credentials.
