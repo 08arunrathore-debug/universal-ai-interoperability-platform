@@ -62,3 +62,12 @@ with a real authorization server. It requires `project.read`, `application.read`
 and (for writers) `application.write` scopes. Tokens stay in page memory; they
 are not saved to browser storage or included in URLs. Client inventory is not
 connection verification, and disabling an entry does not revoke credentials.
+
+
+### Local semantic memory
+
+With a local Ollama embedding model installed, run
+`.venv/bin/python scripts/demo_semantic_memory.py` for a real embedding retrieval
+and revocation demonstration. See [semantic memory setup](docs/semantic-memory.md)
+for model digest pinning, API/MCP integration and explicit indexing limits.
+No paid API key is required.

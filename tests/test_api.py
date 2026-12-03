@@ -115,6 +115,27 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         listing = await self.client.get("/v1/projects/project/contexts", headers=self.headers)
         self.assertEqual(listing.json()["items"], [])
 
+    async def test_optional_semantic_memory_routes_and_revocation(self):
+        from platform_core.semantic_memory import SemanticMemory
+        class Embedder:
+            fingerprint = "test-api-model"
+            def embed(self, texts):
+                return [[1, 0] for _ in texts]
+        context = self.store.publish(Principal("tenant-a", "alice"), "project", "decision", "account recovery")
+        path = "/v1/projects/project/semantic-index/" + context["context_id"]
+        self.assertEqual((await self.client.post(path, headers=self.headers)).status_code, 503)
+        memory = SemanticMemory(self.store, Embedder())
+        app = create_app(self.store, self.identities, self.verifier, memory=memory)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://api.example") as client:
+            indexed = await client.post(path, headers=self.headers)
+            self.assertEqual(indexed.status_code, 200)
+            result = await client.get("/v1/projects/project/semantic-search?q=recovery", headers=self.headers)
+            self.assertEqual(result.json()["items"][0]["context_id"], context["context_id"])
+            self.store.set_membership("tenant-a", "project", "alice", "viewer")
+            self.assertEqual((await client.post(path, headers=self.headers)).status_code, 404)
+            self.store.set_membership("tenant-a", "project", "alice", None)
+            self.assertEqual((await client.get("/v1/projects/project/semantic-search?q=recovery", headers=self.headers)).status_code, 404)
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)

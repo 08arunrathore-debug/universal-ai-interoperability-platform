@@ -81,6 +81,31 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
         return httpx.AsyncClient(transport=self.transport, base_url="https://mcp.example",
                                  headers={"Authorization": f"Bearer {token}"})
 
+    async def test_optional_semantic_tools_use_request_identity_and_current_roles(self):
+        from platform_core.semantic_memory import SemanticMemory
+        class Embedder:
+            fingerprint = "test-mcp-model"
+            def embed(self, texts): return [[1, 0] for _ in texts]
+        memory = SemanticMemory(self.store, Embedder())
+        self.app = create_remote_app(self.store, self.identities, self.verifier, memory=memory,
+            allowed_hosts=["mcp.example"], allowed_origins=[], resource_url="https://mcp.example/mcp",
+            issuer_url="https://issuer.example")
+        self.transport = httpx.ASGITransport(app=self.app)
+        async with self.app.router.lifespan_context(self.app):
+            async with self.client("token-alice") as client:
+                async with streamable_http_client("https://mcp.example/mcp", http_client=client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        published = await session.call_tool("context_publish", {"project_id":"shared", "summary":"decision", "content":"account"})
+                        context_id = published.structuredContent["context_id"]
+                        indexed = await session.call_tool("context_semantic_index", {"project_id":"shared", "context_id":context_id})
+                        self.assertFalse(indexed.isError)
+                        searched = await session.call_tool("context_semantic_search", {"project_id":"shared", "query":"account"})
+                        self.assertEqual(searched.structuredContent["items"][0]["context_id"], context_id)
+                        self.store.set_membership("tenant-a", "shared", "alice", None)
+                        denied = await session.call_tool("context_semantic_search", {"project_id":"shared", "query":"account"})
+                        self.assertTrue(denied.isError)
+
     @with_lifespan
     async def test_real_sdk_sessions_are_isolated_and_scope_checked(self):
         async with self.client("token-alice") as a_http, self.client("token-bob") as b_http:
