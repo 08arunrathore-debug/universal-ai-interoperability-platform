@@ -1,6 +1,7 @@
 """Project-scoped application inventory; registrations confer no credentials or access."""
 from datetime import datetime, timezone
 from uuid import uuid4
+from .content_policy import check_content
 
 from .context_store import ContextStore, NotFound, _identifier, _text
 
@@ -36,6 +37,7 @@ class ApplicationRegistry:
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._store._authorize(db, principal, project_id, write=True)
+            check_content(name)
             entry = dict(tenant_id=principal.tenant_id, project_id=project_id,
                          application_id=str(uuid4()), name=name, client_kind=client_kind,
                          transport=transport, status="enabled", registered_by=principal.user_id,
