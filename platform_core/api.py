@@ -24,6 +24,7 @@ from .context_store import AccessDenied, Conflict, ContextStore, IntegrityError,
 from .handoff_store import HandoffStore
 from .identity_map import IdentityMap, IdentityNotMapped
 from .token_verifier import IntrospectionUnavailable, InvalidToken, TokenVerifier
+from .semantic_memory import EmbeddingUnavailable, SemanticMemory
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
@@ -68,7 +69,7 @@ class HandoffWrite(BaseModel):
     context_refs: list[ContextReference]
 
 
-def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier) -> FastAPI:
+def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -82,6 +83,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     artifacts = ArtifactStore(store)
     handoffs = HandoffStore(store)
     applications = ApplicationRegistry(store)
+    if memory is not None and (not isinstance(memory, SemanticMemory) or memory._store is not store):
+        raise ValueError("semantic memory must use this context store")
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
@@ -107,6 +110,10 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     @app.exception_handler(IntegrityError)
     async def integrity_failure(request: Request, exc: IntegrityError):
         return JSONResponse(status_code=500, content={"detail": "Stored content failed integrity verification"})
+
+    @app.exception_handler(EmbeddingUnavailable)
+    async def embedding_failure(request: Request, exc: EmbeddingUnavailable):
+        return JSONResponse(status_code=503, content={"detail": "Semantic memory unavailable"})
 
     async def principal_for(authorization: list[str] | None, required_scope: str):
         if not authorization or len(authorization) != 1 or len(authorization[0]) > 4103:
@@ -289,5 +296,32 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid page") from None
+
+    @app.post("/v1/projects/{project_id}/semantic-index/{context_id}")
+    async def semantic_index(project_id: str, context_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "context.write")
+        if memory is None:
+            raise HTTPException(503, "Semantic memory is not configured")
+        try:
+            return await asyncio.to_thread(memory.index, principal, project_id, context_id)
+        except (AccessDenied, NotFound):
+            raise HTTPException(404, "Not found") from None
+        except Conflict:
+            raise HTTPException(409, "Context changed; retry indexing") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid semantic input") from None
+
+    @app.get("/v1/projects/{project_id}/semantic-search")
+    async def semantic_search(project_id: str, q: str, limit: Annotated[int, Query(ge=1, le=100)] = 10,
+                               authorization: list[str] | None = Header(default=None)):
+        principal = await principal_for(authorization, "context.read")
+        if memory is None:
+            raise HTTPException(503, "Semantic memory is not configured")
+        try:
+            return await asyncio.to_thread(memory.search, principal, project_id, q, limit=limit)
+        except AccessDenied:
+            raise HTTPException(404, "Not found") from None
+        except ValueError:
+            raise HTTPException(422, "Invalid semantic input") from None
 
     return app
