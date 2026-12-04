@@ -68,3 +68,22 @@ say `billing_status: not_accounted` and `trust_level: untrusted`. Cost reservati
 paid-provider credentials, durable task state, approvals, retries, idempotency,
 Temporal, LangGraph, A2A, execution adapters and workflow dashboards are not part
 of this slice. They remain separate Phase 2 tasks.
+
+## Agent capability registry
+
+[AgentRegistry](../platform_core/agent_registry.py) adds immutable project-scoped
+agent descriptors. A trusted operator binds an agent ID to an existing enabled
+model deployment and a nonempty capability subset of `text.generate`, `plan` and
+`review`. These capabilities describe local text-generation roles, not authority
+to execute commands, edit files, send messages or create PRs. New descriptors
+require new IDs; operators can disable an agent independently of its model.
+
+The API exposes a paginated `GET /v1/projects/{project}/agents` when a gateway is
+configured. It requires `agent.read` and current project membership. No HTTP API
+can provision, repoint or enable agents. Resolution checks current membership,
+agent enablement, the requested capability subset and active model deployment
+within the same database transaction. Tenant/project keys scope every lookup.
+
+An agent ID is a descriptor, **not an authenticated workload identity**. Task
+execution must still preserve the requesting principal and recheck permissions;
+this registry does not attest provider software or authorize autonomous actions.
