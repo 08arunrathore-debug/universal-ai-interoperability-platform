@@ -121,7 +121,13 @@ class ApprovedActions:
         result, status = None, 'unknown'
         try:
             async with asyncio.timeout(90):
-                result = await handler.execute(payload)
+                authorized=getattr(handler,'execute_authorized',None)
+                if callable(authorized):
+                    from .credential_broker import ActionExecution
+                    context=ActionExecution(principal,project_id,action_id,expected_revision+1,row['payload_hash'])
+                    result=await authorized(payload,context)
+                else:
+                    result = await handler.execute(payload)
             serialized = json.dumps(result,ensure_ascii=False,allow_nan=False)
             if len(serialized.encode()) > 4000000:
                 raise ValueError('action result too large')

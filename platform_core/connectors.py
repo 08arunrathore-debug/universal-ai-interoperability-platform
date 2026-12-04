@@ -47,7 +47,8 @@ class GitHubConnector:
             raise ValueError('owner/repository required')
         self.repository, self._token, self._transport = repository, _secret(token), transport
 
-    def validate(self, payload):
+    @staticmethod
+    def validate(payload):
         if not isinstance(payload,dict) or payload.get('operation') not in ('create_issue','create_draft_pr'):
             raise ValueError('unsupported GitHub action')
         expected = {'operation','title','body'}
@@ -91,7 +92,8 @@ class N8nConnector:
             raise ValueError('fixed HTTPS production webhook URL or literal loopback required')
         self._url, self._token, self._transport = webhook_url, _secret(token), transport
 
-    def validate(self,payload):
+    @staticmethod
+    def validate(payload):
         if not isinstance(payload,dict) or set(payload) != {'event_id','data'}:
             raise ValueError('event_id and data required')
         _identifier(payload['event_id'],'event_id')
