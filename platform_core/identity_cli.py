@@ -98,6 +98,10 @@ def run(args):
             value = getattr(args, name, None)
             if value is not None:
                 _id(value, name)
+        if args.command in {"provision","restore","grant","set-role","grant-tenant-admin"}:
+            if _table_columns(db,"principal_suspensions") and db.execute(
+                "SELECT 1 FROM principal_suspensions WHERE tenant_id=? AND user_id=?",(args.tenant,args.user)).fetchone():
+                raise AdminError("principal suspended; explicit lifecycle restoration is required first")
         if args.command in {"grant-tenant-admin", "revoke-tenant-admin"}:
             db.execute("""CREATE TABLE IF NOT EXISTS tenant_administrators (
                 tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(tenant_id, user_id))""")

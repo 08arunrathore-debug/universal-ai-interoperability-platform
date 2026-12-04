@@ -93,6 +93,10 @@ class ContextStore:
                     PRIMARY KEY (tenant_id, project_id, user_id),
                     FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, project_id)
                 );
+                CREATE TABLE IF NOT EXISTS principal_suspensions (
+                    tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,event_id TEXT NOT NULL,created_at TEXT NOT NULL,
+                    PRIMARY KEY(tenant_id,user_id)
+                );
                 CREATE TABLE IF NOT EXISTS contexts (
                     tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, context_id TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, project_id, context_id),
@@ -142,6 +146,9 @@ class ContextStore:
         if role not in (None, "viewer", "writer"):
             raise ValueError("invalid role")
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if role is not None:
+                self._active_principal(db,tenant_id,user_id)
             if role is None:
                 db.execute("DELETE FROM memberships WHERE tenant_id=? AND project_id=? AND user_id=?",
                            (tenant_id, project_id, user_id))
@@ -164,6 +171,7 @@ class ContextStore:
         self._validate_page(limit, after)
         with self._connect() as db:
             db.execute("BEGIN")
+            self._active_principal(db,principal.tenant_id,principal.user_id)
             rows = db.execute("""SELECT project_id, role FROM memberships
                 WHERE tenant_id=? AND user_id=? AND (? IS NULL OR project_id>?)
                 ORDER BY project_id LIMIT ?""",
@@ -193,12 +201,18 @@ class ContextStore:
             return {"project_id": project_id, "role": row["role"]}
 
     @staticmethod
+    def _active_principal(db,tenant_id,user_id):
+        if db.execute('SELECT 1 FROM principal_suspensions WHERE tenant_id=? AND user_id=?',(tenant_id,user_id)).fetchone():
+            raise AccessDenied('principal suspended')
+
+    @staticmethod
     def _authorize(db, principal, project_id, write=False):
         if not isinstance(principal, Principal):
             raise AccessDenied("access denied")
         _identifier(principal.tenant_id, "tenant_id")
         _identifier(principal.user_id, "user_id")
         _identifier(project_id, "project_id")
+        ContextStore._active_principal(db,principal.tenant_id,principal.user_id)
         row = db.execute("SELECT role FROM memberships WHERE tenant_id=? AND project_id=? AND user_id=?",
                          (principal.tenant_id, project_id, principal.user_id)).fetchone()
         if row is None or (write and row["role"] != "writer"):

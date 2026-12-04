@@ -45,6 +45,8 @@ class EnterpriseSettings:
     port: int
     enable_local_models: bool
     verifier_config: IntrospectionConfig = field(repr=False)
+    deprovision_tenant: str | None = None
+    deprovision_credential: str | None = field(default=None,repr=False)
 
 
 def load_settings(path, *, environ=None):
@@ -56,7 +58,7 @@ def load_settings(path, *, environ=None):
         if len(raw)>65536: raise ValueError('configuration exceeds limit')
         value = json.loads(raw,object_pairs_hook=_pairs)
         required = {'database_path','resource_origin','issuer','audience','introspection_endpoint','client_id','client_secret_env'}
-        if not isinstance(value,dict) or not required.issubset(value) or set(value)-required-{'port','enable_local_models','required_scope'}:
+        if not isinstance(value,dict) or not required.issubset(value) or set(value)-required-{'port','enable_local_models','required_scope','deprovision_tenant','deprovision_secret_env'}:
             raise ValueError('invalid configuration fields')
         if not isinstance(value['database_path'],str) or not Path(value['database_path']).is_absolute():
             raise ValueError('absolute database path required')
@@ -75,7 +77,18 @@ def load_settings(path, *, environ=None):
             raise ValueError('invalid server settings')
         config = IntrospectionConfig(endpoint=value['introspection_endpoint'],client_id=value['client_id'],client_secret=secret,
             issuer=value['issuer'],audience=value['audience'],required_scope=value.get('required_scope','platform.access'))
-        return EnterpriseSettings(database,value['resource_origin'],port,models,config)
+        tenant=value.get('deprovision_tenant'); integration=None
+        if ('deprovision_tenant' in value) != ('deprovision_secret_env' in value):
+            raise ValueError('both lifecycle tenant and secret reference required')
+        if 'deprovision_tenant' in value:
+            _identifier(tenant,'deprovision_tenant')
+            reference=value['deprovision_secret_env']
+            if not isinstance(reference,str) or not re.fullmatch(r'UAIP_[A-Z][A-Z0-9_]{0,95}',reference):
+                raise ValueError('invalid lifecycle secret reference')
+            integration=environment.get(reference)
+            if not isinstance(integration,str) or not re.fullmatch(r'[A-Za-z0-9._~+/-]{32,256}={0,2}',integration):
+                raise ValueError('invalid lifecycle credential')
+        return EnterpriseSettings(database,value['resource_origin'],port,models,config,tenant,integration)
     except (AdminError,ValueError,TypeError,KeyError,OSError,UnicodeError):
         raise ConfigurationError('Enterprise configuration is invalid or a required private secret/file is unavailable') from None
 
@@ -104,6 +117,11 @@ def build_app(settings, *, transport=None):
         from .model_gateway import ModelGateway, ModelRegistry
         gateway = ModelGateway(ModelRegistry(store))
     app = create_app(store,identities,TokenVerifier(settings.verifier_config,transport=transport),gateway=gateway)
+    if settings.deprovision_tenant is not None:
+        from .deprovisioning import Deprovisioner
+        from .scim_deprovisioning import create_scim_deprovisioning_app
+        lifecycle=Deprovisioner(identities,issuer=settings.verifier_config.issuer,tenant_id=settings.deprovision_tenant)
+        app.mount('/identity-lifecycle',create_scim_deprovisioning_app(lifecycle,settings.deprovision_credential))
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=[urlsplit(settings.resource_origin).hostname,'127.0.0.1'])
     return app
 

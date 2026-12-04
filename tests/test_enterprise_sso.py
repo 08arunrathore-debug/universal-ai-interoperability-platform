@@ -74,3 +74,23 @@ class EnterpriseSSOTests(unittest.IsolatedAsyncioTestCase):
         settings=self.settings({**self.value,'database_path':str(other)})
         with self.assertRaises(ConfigurationError): build_app(settings)
         self.assertEqual(other.stat().st_size,0)
+
+    async def test_mounted_lifecycle_profile_fences_an_already_issued_token(self):
+        environment={**self.environment,'UAIP_SCIM_SECRET':'private-scim-integration-fixture-123456'}
+        value={**self.value,'deprovision_tenant':'enterprise','deprovision_secret_env':'UAIP_SCIM_SECRET'}
+        self.path.write_text(json.dumps(value))
+        settings=load_settings(self.path,environ=environment)
+        def introspect(request):
+            return httpx.Response(200,stream=Stream({'active':True,'iss':self.value['issuer'],'sub':'subject',
+                'aud':'enterprise-hub','token_type':'Bearer','scope':'platform.access project.read','exp':time.time()+60}))
+        app=build_app(settings,transport=httpx.MockTransport(introspect))
+        self.assertNotIn(environment['UAIP_SCIM_SECRET'],repr(settings))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://hub.example') as client:
+            token={'Authorization':'Bearer already-issued-token'}
+            self.assertEqual((await client.get('/v1/projects',headers=token)).status_code,200)
+            response=await client.patch('/identity-lifecycle/scim/v2/Users/subject',
+                headers={'Authorization':'Bearer '+environment['UAIP_SCIM_SECRET'],'X-Request-ID':'enterprise-departure'},
+                json={'schemas':['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+                      'Operations':[{'op':'replace','value':{'active':False}}]})
+            self.assertEqual(response.status_code,200); self.assertFalse(response.json()['active'])
+            self.assertEqual((await client.get('/v1/projects',headers=token)).status_code,403)
