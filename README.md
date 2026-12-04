@@ -81,3 +81,11 @@ already installed. See [gateway scope and setup](docs/phase2-model-gateway.md).
 This is local text generation, not a complete agent workflow or coding sandbox.
 The [Phase 1 acceptance record](docs/phase1-local-acceptance.md) explains which
 external checks remain deferred.
+
+
+### Durable local task demonstration
+
+With the optional gateway dependencies and a local Ollama model installed, run
+`.venv/bin/python scripts/demo_task_lifecycle.py`. It demonstrates the approval
+gate, real local generation, idempotent durable results and outbox delivery.
+See [task lifecycle and remaining limits](docs/phase2-tasks.md).

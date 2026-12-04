@@ -180,6 +180,45 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             self.store.set_membership("tenant-a", "project", "alice", "viewer")
             self.assertEqual((await client.post(path, json=body, headers=self.headers)).status_code, 404)
 
+    async def test_durable_task_api_requires_approval_and_does_not_reexecute_duplicates(self):
+        from platform_core.agent_registry import AgentRegistry
+        from platform_core.model_gateway import LocalModelTarget, ModelGateway, ModelRegistry
+        class Client:
+            calls = 0
+            async def complete(self, target, messages, max_tokens):
+                self.calls += 1
+                return {"text":"Approved local plan", "usage":None}
+        models = ModelRegistry(self.store)
+        models.provision("tenant-a","project","local",LocalModelTarget("llama3.2:latest","a" * 64))
+        AgentRegistry(models).provision("tenant-a","project","planner","local",["plan"])
+        provider = Client()
+        app = create_app(self.store,self.identities,self.verifier,gateway=ModelGateway(models,client=provider))
+        body = {"agent_id":"planner","objective":"Produce a plan","idempotency_key":"once",
+                "capabilities":["plan"],"context_refs":[],"max_tokens":16}
+        path = "/v1/projects/project/tasks"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://api.example") as client:
+            self.assertEqual((await client.post(path,json=body,headers=self.headers)).status_code,403)
+            self.claims["scope"] += " task.submit task.read task.approve task.execute task.cancel task.manage"
+            created = await client.post(path,json=body,headers=self.headers)
+            self.assertEqual(created.status_code,201)
+            task_id=created.json()["envelope"]["task_id"]; task_path=path+"/"+task_id
+            self.assertEqual((await client.post(task_path+"/run",json={"expected_revision":1},headers=self.headers)).status_code,409)
+            self.assertEqual(provider.calls,0)
+            approved=await client.post(task_path+"/decision",json={"expected_revision":1,"approved":True},headers=self.headers)
+            self.assertEqual(approved.status_code,200)
+            completed=await client.post(task_path+"/run",json={"expected_revision":2},headers=self.headers)
+            self.assertEqual(completed.status_code,200)
+            self.assertEqual(completed.json()["envelope"]["status"],"completed")
+            self.assertEqual(provider.calls,1)
+            repeated=await client.post(path,json=body,headers=self.headers)
+            self.assertEqual(repeated.json(),completed.json())
+            self.assertEqual(provider.calls,1)
+            self.assertEqual((await client.post(path,json={**body,"tenant_id":"other"},headers=self.headers)).status_code,422)
+            self.assertEqual(len((await client.get("/v1/projects/project/task-events",headers=self.headers)).json()["items"]),4)
+            self.store.set_membership("tenant-a","project","alice","viewer")
+            self.assertEqual((await client.get(task_path,headers=self.headers)).status_code,200)
+            self.assertEqual((await client.post(path,json={**body,"idempotency_key":"two"},headers=self.headers)).status_code,404)
+
     async def test_invalid_auth_and_cross_tenant_access_denied(self):
         path = "/v1/projects/project/contexts/" + self.other["context_id"]
         self.assertEqual((await self.client.get(path)).status_code, 401)
