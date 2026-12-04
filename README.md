@@ -98,3 +98,21 @@ then run `.venv/bin/python scripts/demo_orchestration.py`. It uses a temporary r
 Temporal test server, LangGraph and your installed local Ollama model. See
 [framework setup, dispatch authorization and recovery limits](docs/phase2-orchestration.md).
 No paid AI API key is needed.
+
+### Phase 2 local execution
+
+The key-free dashboard now supports explicit approvals and isolated coding actions:
+
+```sh
+.venv/bin/python -m platform_core.demo_hub --port 0
+```
+
+Open the printed loopback URL, connect with its temporary token, then use **Coding and connector approvals**. Refresh actions, submit the sample payload, inspect it, approve it, and run it. Linux Bubblewrap and `prlimit` are required; there is no host execution fallback. The demo deletes its temporary database on exit.
+
+For a real local planner → reviewer → approved sandbox coding scenario with an already installed Ollama model:
+
+```sh
+.venv/bin/python scripts/demo_reviewed_coding.py --model llama3.2:latest
+```
+
+See [delegation](docs/phase2-delegation.md), [coding runtime](docs/phase2-coding-runtime.md), [approvals](docs/phase2-approved-actions.md), [connectors](docs/phase2-connectors.md), [A2A](docs/phase2-a2a.md) and the [remaining Phase 2 work](docs/implementation-status.md). Codex/Claude provider workers and live business integrations are not operationally verified; local scenarios do not establish production readiness.

@@ -363,6 +363,28 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         result = await self.client.get("/v1/projects", headers=self.headers)
         self.assertEqual(result.json()["items"], [])
 
+    async def test_action_scopes_intersect_current_role_and_revoke(self):
+        from platform_core.approved_actions import ApprovedActions
+        class Handler:
+            def validate(self,payload):
+                if set(payload)!={'text'}: raise ValueError('invalid payload')
+            async def execute(self,payload): return payload
+        actions = ApprovedActions(self.store,{('tenant-a','project','fixture'):Handler()})
+        app = create_app(self.store,self.identities,self.verifier,actions=actions)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='https://api.example') as client:
+            path='/v1/projects/project/actions'
+            body={'kind':'fixture','payload':{'text':'READY'},'idempotency_key':'scopes'}
+            self.assertEqual((await client.post(path,headers=self.headers,json=body)).status_code,403)
+            self.claims['scope']+=' action.submit action.read action.approve action.execute'
+            created=await client.post(path,headers=self.headers,json=body)
+            self.assertEqual(created.status_code,201); path+='/'+created.json()['action_id']
+            self.store.set_membership('tenant-a','project','alice','viewer')
+            self.assertEqual((await client.get(path,headers=self.headers)).status_code,200)
+            self.assertEqual((await client.post(path+'/decision',headers=self.headers,
+                json={'expected_revision':1,'approved':True})).status_code,404)
+            self.store.set_membership('tenant-a','project','alice',None)
+            self.assertEqual((await client.get(path,headers=self.headers)).status_code,404)
+
 
 if __name__ == "__main__":
     unittest.main()

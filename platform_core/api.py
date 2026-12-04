@@ -171,7 +171,7 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
 
     @app.get("/setup-assets/{name}", include_in_schema=False)
     async def setup_asset(name: str):
-        media = {"setup.js": "text/javascript", "setup.css": "text/css", "executions.js": "text/javascript"}
+        media = {"setup.js": "text/javascript", "setup.css": "text/css", "executions.js": "text/javascript", "actions.js": "text/javascript"}
         if name not in media:
             raise HTTPException(404, "Not found")
         return FileResponse(setup_files / name, media_type=media[name], headers=setup_headers)

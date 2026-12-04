@@ -20,3 +20,11 @@ Use the loopback URL and temporary token printed by the command. The identity pr
 On 2026-12-04 the integrated browser completed submit → approve → run → inspect using installed llama3.2:latest. The model returned `READY`, the task reached completed revision 4, and accounting settled at zero provider cost with 41 prompt and 2 completion tokens. Disconnect hid and cleared the session, and the demo was stopped with temporary data removed.
 
 Automated checks cover asset security headers, token isolation, optional agent provisioning, approval enforcement, bounded gateway fixture execution and accounting retrieval. This does not establish external IdP, coding-agent or paid-provider compatibility.
+
+## Coding and connector panel
+
+Refresh actions to view the selected project's durable effect requests. Submit a configured kind (the key-free demo enables `coding.run`) with an exact JSON payload and scoped request key. The selected action displays its canonical stored payload, hash and revision before the approval buttons appear. Approval and execution are separate controls. Only current writers can mutate actions, and the API separately enforces scope and requester rules.
+
+The panel lists paginated states and inspects completed results or unknown outcomes using text-only rendering. It does not automatically retry effects, configure handlers or accept credentials/destinations as worker configuration. Unknown outcomes require inspection of the remote system before any new action. Disconnect/project changes clear details and restore the safe sample payload.
+
+A real integrated-browser smoke test on 2026-12-04 submitted the sample Python payload, inspected it, approved it, ran it in Bubblewrap and observed completed output `READY`. Keyboard activation was used when the integrated browser's pointer stability check timed out. No provider account, key or external side effect was used; the demo was stopped and its temporary database removed.
