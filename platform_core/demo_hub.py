@@ -30,7 +30,7 @@ class _ResponseStream(httpx.AsyncByteStream):
         yield self.body
 
 
-def create_demo(path):
+def create_demo(path, *, model_target=None):
     """Create a demo in a caller-owned private directory; return app and token."""
     path = Path(path)
     path.touch(mode=0o600, exist_ok=False)
@@ -49,13 +49,21 @@ def create_demo(path):
         active = secrets.compare_digest(supplied, token) and time.time() < expiration
         return httpx.Response(200, stream=_ResponseStream({"active": active, "iss": "https://demo-issuer.invalid",
             "sub": "demo-subject", "aud": "https://demo-hub.invalid", "exp": expiration,
-            "token_type": "Bearer", "scope": "platform.access project.read project.manage application.read application.write context.read context.write artifact.read artifact.write handoff.read handoff.write"}))
+            "token_type": "Bearer", "scope": "platform.access project.read project.manage application.read application.write context.read context.write artifact.read artifact.write handoff.read handoff.write agent.read model.read task.submit task.read task.approve task.execute task.cancel task.manage"}))
 
     config = IntrospectionConfig(endpoint="https://demo-issuer.invalid/introspect", client_id="demo",
         client_secret="simulated-demo-only", issuer="https://demo-issuer.invalid",
         audience="https://demo-hub.invalid", required_scope="platform.access")
     verifier = TokenVerifier(config, transport=httpx.MockTransport(introspect))
-    app = create_app(store, identities, verifier)
+    gateway = None
+    if model_target is not None:
+        from .model_gateway import ModelRegistry, ModelGateway
+        from .agent_registry import AgentRegistry
+        models = ModelRegistry(store)
+        models.provision("demo", "my-project", "local", model_target)
+        AgentRegistry(models).provision("demo", "my-project", "local-planner", "local", ["plan"])
+        gateway = ModelGateway(models)
+    app = create_app(store, identities, verifier, gateway=gateway)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
     return app, token
 
@@ -63,11 +71,22 @@ def create_demo(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--model", help="Explicit installed Ollama model:tag for real local executions")
+    parser.add_argument("--digest", help="Expected full model digest (64 hex characters)")
     args = parser.parse_args()
+    if bool(args.model) != bool(args.digest):
+        parser.error("--model and --digest must be supplied together")
+    target = None
+    if args.model:
+        from .model_gateway import LocalModelTarget
+        try:
+            target = LocalModelTarget(args.model, args.digest)
+        except ValueError as exc:
+            parser.error(str(exc))
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     with tempfile.TemporaryDirectory(prefix="ai-hub-demo-") as directory:
-        app, token = create_demo(Path(directory) / "demo.sqlite")
+        app, token = create_demo(Path(directory) / "demo.sqlite", model_target=target)
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", args.port))
             listener.listen(128)
