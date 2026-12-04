@@ -229,6 +229,21 @@ class TaskStore:
             return {"envelope":envelope,"claim_token":token,"model_id":agent["model_id"],
                     "context_refs":[dict(ref) for ref in refs]}
 
+    def prepare(self, principal, project_id, task_id, *, expected_revision):
+        """Validate a queued task for dispatch without claiming or changing it."""
+        _identifier(task_id, "task_id"); _revision(expected_revision)
+        with self._store._connect() as db:
+            db.execute("BEGIN")
+            self._store._authorize(db, principal, project_id, write=True)
+            row = self._row(db, principal, project_id, task_id)
+            if row["requested_by"] != principal.user_id:
+                raise AccessDenied("only the requester may dispatch this local task")
+            if row["status"] != "queued" or row["revision"] != expected_revision:
+                raise Conflict("task is not queued or state changed")
+            envelope = json.loads(row["envelope"])
+            self.agents.resolve(db, principal, project_id, envelope["target_agent"], envelope["allowed_capabilities"], write=True)
+            return self._record(row)
+
     def finish(self, principal, project_id, task_id, claim_token, *, result=None, error_code=None):
         """Trusted runner only. Cancelled, recovered or differently claimed tasks cannot be overwritten."""
         _identifier(claim_token, "claim_token")

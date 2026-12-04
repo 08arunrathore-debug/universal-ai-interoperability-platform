@@ -117,7 +117,8 @@ class HandoffWrite(BaseModel):
     context_refs: list[ContextReference]
 
 
-def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None) -> FastAPI:
+def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None,
+               orchestrator=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -139,6 +140,10 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     agents = AgentRegistry(gateway.registry) if gateway is not None else None
     tasks = TaskStore(agents) if agents is not None else None
     runner = LocalTaskRunner(tasks, gateway) if tasks is not None else None
+    if orchestrator is not None and (tasks is None or getattr(orchestrator, "_store", None) is not store
+                                     or not callable(getattr(orchestrator, "start", None))
+                                     or not callable(getattr(orchestrator, "status", None))):
+        raise ValueError("orchestrator must use this store and provide explicit dispatch/status methods")
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
@@ -556,6 +561,27 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         principal = await task_principal(authorization, "task.execute")
         try:
             return await runner.run(principal, project_id, task_id, expected_revision=body.expected_revision)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/tasks/{task_id}/dispatch", status_code=202)
+    async def task_dispatch(project_id: str, task_id: str, body: TaskRevision,
+                             authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.execute")
+        if orchestrator is None:
+            raise HTTPException(503, "Workflow dispatch is not configured")
+        try:
+            return await orchestrator.start(principal, project_id, task_id, expected_revision=body.expected_revision)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.get("/v1/projects/{project_id}/tasks/{task_id}/workflow")
+    async def task_workflow_status(project_id: str, task_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.read")
+        if orchestrator is None:
+            raise HTTPException(503, "Workflow dispatch is not configured")
+        try:
+            return await orchestrator.status(principal, project_id, task_id)
         except (AccessDenied, NotFound, Conflict, ValueError) as exc:
             raise task_error(exc) from None
 

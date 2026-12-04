@@ -2,8 +2,7 @@
 
 This slice adds a durable [TaskStore](../platform_core/task_store.py), explicit
 [local runner](../platform_core/task_runner.py) and transactional
-[outbox publisher](../platform_core/task_outbox.py). It is a dependency for future
-Temporal/LangGraph orchestration, not an implementation of those frameworks.
+[outbox publisher](../platform_core/task_outbox.py). It is the state foundation for the separate [Temporal/LangGraph integration](phase2-orchestration.md); the store itself is not an implementation of those frameworks.
 
 ## Lifecycle and authorization
 
@@ -117,6 +116,4 @@ unapproved execution was blocked, a deliberate demonstration approval enabled a
 real `READY` completion, duplicate submission returned the same result without
 re-execution, and four outbox events were delivered and acknowledged. Temporary
 data was removed. This is one local text-task workflow, **not** the roadmap's
-multi-agent coding and business-automation exit scenarios. Framework orchestration,
-A2A, provider coding adapters, external connectors, secure coding isolation and
-the execution dashboard remain outstanding.
+multi-agent coding and business-automation exit scenarios. The separate [framework integration](phase2-orchestration.md) now covers a local Temporal/LangGraph path. A2A, provider coding adapters, external connectors, secure coding isolation and the execution dashboard remain outstanding.
