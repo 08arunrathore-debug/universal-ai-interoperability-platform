@@ -49,7 +49,7 @@ def create_demo(path, *, model_target=None):
         active = secrets.compare_digest(supplied, token) and time.time() < expiration
         return httpx.Response(200, stream=_ResponseStream({"active": active, "iss": "https://demo-issuer.invalid",
             "sub": "demo-subject", "aud": "https://demo-hub.invalid", "exp": expiration,
-            "token_type": "Bearer", "scope": "platform.access project.read project.manage application.read application.write context.read context.write artifact.read artifact.write handoff.read handoff.write agent.read model.read task.submit task.read task.approve task.execute task.cancel task.manage action.submit action.read action.approve action.execute"}))
+            "token_type": "Bearer", "scope": "platform.access project.read project.manage application.read application.write context.read context.write artifact.read artifact.write handoff.read handoff.write agent.read model.read task.submit task.delegate task.read task.approve task.execute task.cancel task.manage action.submit action.read action.approve action.execute"}))
 
     config = IntrospectionConfig(endpoint="https://demo-issuer.invalid/introspect", client_id="demo",
         client_secret="simulated-demo-only", issuer="https://demo-issuer.invalid",
@@ -62,6 +62,7 @@ def create_demo(path, *, model_target=None):
         models = ModelRegistry(store)
         models.provision("demo", "my-project", "local", model_target)
         AgentRegistry(models).provision("demo", "my-project", "local-planner", "local", ["plan"])
+        AgentRegistry(models).provision("demo", "my-project", "local-reviewer", "local", ["review"])
         gateway = ModelGateway(models)
     from .approved_actions import ApprovedActions
     from .coding_actions import CodingAction
