@@ -6,7 +6,7 @@ The Temporal service and worker remain trusted operator-controlled infrastructur
 """
 import asyncio
 from datetime import timedelta
-from typing import TypedDict
+from typing_extensions import TypedDict
 from urllib.parse import urlsplit
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
