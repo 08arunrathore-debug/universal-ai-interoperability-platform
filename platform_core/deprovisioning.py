@@ -53,6 +53,8 @@ class Deprovisioner:
             aliases=db.execute('UPDATE identity_bindings SET active=0 WHERE tenant_id=? AND user_id=? AND active=1',
                                (self.tenant_id,user)).rowcount
             memberships=db.execute('DELETE FROM memberships WHERE tenant_id=? AND user_id=?',(self.tenant_id,user)).rowcount
+            if _table(db,'workload_certificates'):
+                db.execute('UPDATE workload_certificates SET enabled=0 WHERE tenant_id=? AND user_id=?',(self.tenant_id,user))
             if _table(db,'principal_attributes'):
                 db.execute('DELETE FROM principal_attributes WHERE tenant_id=? AND user_id=?',(self.tenant_id,user))
             if _table(db,'tenant_administrators'):
