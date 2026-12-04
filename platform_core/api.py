@@ -30,6 +30,7 @@ from .model_gateway import GatewayUnavailable, ModelGateway
 from .agent_registry import AgentRegistry
 from .task_store import TaskStore
 from .task_runner import LocalTaskRunner
+from .approved_actions import ApprovedActions
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
@@ -95,6 +96,13 @@ class TaskWrite(BaseModel):
     max_runtime_seconds: Annotated[int, Strict()] = 60
 
 
+class ActionWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: str
+    payload: dict
+    idempotency_key: str
+
+
 class TaskRevision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: Annotated[int, Strict()]
@@ -118,7 +126,7 @@ class HandoffWrite(BaseModel):
 
 
 def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None,
-               orchestrator=None) -> FastAPI:
+               orchestrator=None, actions=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -129,6 +137,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         raise TypeError("store and identities must be configured explicitly")
     if identities._store is not store or not isinstance(verifier, TokenVerifier):
         raise ValueError("identity map must use this store and verifier must be configured")
+    if actions is not None and (not isinstance(actions, ApprovedActions) or actions._store is not store):
+        raise ValueError("approved actions must use this context store")
     artifacts = ArtifactStore(store)
     handoffs = HandoffStore(store)
     applications = ApplicationRegistry(store)
@@ -475,6 +485,58 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid agent request") from None
+
+    async def action_principal(authorization, scope):
+        principal = await principal_for(authorization, scope)
+        if actions is None:
+            raise HTTPException(503, "Approved actions are not configured")
+        return principal
+
+    @app.post("/v1/projects/{project_id}/actions", status_code=201)
+    async def action_submit(project_id: str, body: ActionWrite, authorization: list[str] | None = Header(default=None)):
+        principal = await action_principal(authorization, "action.submit")
+        try:
+            return await asyncio.to_thread(actions.submit,principal,project_id,body.kind,body.payload,body.idempotency_key)
+        except (AccessDenied,NotFound,Conflict,ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.get("/v1/projects/{project_id}/actions")
+    async def action_list(project_id: str, limit: Annotated[int, Query(ge=1,le=100)] = 100,
+                          after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await action_principal(authorization, "action.read")
+        try:
+            return await asyncio.to_thread(actions.list,principal,project_id,limit=limit,after=after)
+        except (AccessDenied,NotFound,Conflict,ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.get("/v1/projects/{project_id}/actions/{action_id}")
+    async def action_get(project_id: str, action_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await action_principal(authorization, "action.read")
+        try:
+            return await asyncio.to_thread(actions.get,principal,project_id,action_id)
+        except (AccessDenied,NotFound,Conflict,ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/actions/{action_id}/decision")
+    async def action_decide(project_id: str, action_id: str, body: TaskDecision,
+                            authorization: list[str] | None = Header(default=None)):
+        principal = await action_principal(authorization, "action.approve")
+        try:
+            return await asyncio.to_thread(actions.decide,principal,project_id,action_id,body.approved,
+                                            expected_revision=body.expected_revision)
+        except (AccessDenied,NotFound,Conflict,ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/actions/{action_id}/run")
+    async def action_run(project_id: str, action_id: str, body: TaskRevision,
+                         authorization: list[str] | None = Header(default=None)):
+        principal = await action_principal(authorization, "action.execute")
+        try:
+            return await actions.run(principal,project_id,action_id,expected_revision=body.expected_revision)
+        except (AccessDenied,NotFound,Conflict,ValueError) as exc:
+            raise task_error(exc) from None
+        except Exception:
+            raise HTTPException(503, "Action execution failed; inspect its durable state before taking further action") from None
 
     async def task_principal(authorization, required_scope):
         principal = await principal_for(authorization, required_scope)

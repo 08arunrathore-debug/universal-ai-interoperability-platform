@@ -6,7 +6,7 @@ The root and device mounts are read-only. Writable memory filesystems have expli
 
 Inputs are at most 64 UTF-8 files totaling 1 MiB, normalized relative paths, bounded command arguments and standard input. Outputs are untrusted text: at most 64 files totaling 1 MiB plus bounded stdout/stderr. Symlinks, special files, multiply linked files, invalid text, excessive directory entries and recognized secrets are rejected. The sandbox helper cannot confer authority on its output. No generated output is automatically installed, committed, pushed or published.
 
-The operator supplies trusted absolute Bubblewrap/prlimit binary paths. The runtime fails closed if Linux namespaces or binaries are unavailable; there is no host execution fallback. No HTTP endpoint exposes arbitrary execution. The calling workflow must bind the exact files and command to an authenticated approval before invoking this trusted worker interface. Integration into coding tasks remains outstanding.
+The operator supplies trusted absolute Bubblewrap/prlimit binary paths. The runtime fails closed if Linux namespaces or binaries are unavailable; there is no host execution fallback. No HTTP endpoint exposes arbitrary execution. The calling workflow must bind the exact files and command to an authenticated approval before invoking this trusted worker interface. The [approved action API](phase2-approved-actions.md) now binds coding files, command, stdin and timeout to explicit approval before execution.
 
 ## Validation
 

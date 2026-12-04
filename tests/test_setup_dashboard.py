@@ -66,3 +66,24 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(complete.await_count,1)
             cost = (await client.get(path+"/cost", headers=headers)).json()
             self.assertEqual((cost["state"],cost["completion_tokens"]), ("settled",1))
+
+    async def test_approved_coding_api_does_not_execute_before_approval(self):
+        from unittest.mock import AsyncMock, patch
+        from platform_core.coding_runtime import IsolatedCodingRuntime
+        headers = {"Authorization":"Bearer " + self.token}
+        with patch.object(IsolatedCodingRuntime, "run", new_callable=AsyncMock,
+                          return_value={"exit_code":0,"stdout":"READY","stderr":"","files":{},"trust_level":"untrusted"}) as run:
+            created = await self.client.post("/v1/projects/my-project/actions", headers=headers, json={
+                "kind":"coding.run", "idempotency_key":"coding-demo", "payload":{
+                    "files":{"job.py":"print('READY')"}, "argv":["/usr/bin/python3","-I","-B","job.py"],
+                    "stdin":"", "timeout_seconds":10}})
+            self.assertEqual(created.status_code,201)
+            path = "/v1/projects/my-project/actions/" + created.json()["action_id"]
+            self.assertEqual((await self.client.post(path+"/run",headers=headers,json={"expected_revision":1})).status_code,409)
+            run.assert_not_called()
+            self.assertEqual((await self.client.post(path+"/decision",headers=headers,
+                json={"expected_revision":1,"approved":True})).status_code,200)
+            result = await self.client.post(path+"/run",headers=headers,json={"expected_revision":2})
+            self.assertEqual(result.json()["status"],"completed"); run.assert_awaited_once()
+            self.assertEqual((await self.client.get(path,headers=headers)).json()["result"]["stdout"],"READY")
+            self.assertEqual(len((await self.client.get("/v1/projects/my-project/actions",headers=headers)).json()["items"]),1)
