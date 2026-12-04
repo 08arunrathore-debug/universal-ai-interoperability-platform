@@ -16,7 +16,7 @@ Connector handlers run through [payload-bound approved actions](phase2-approved-
 
 The handler uses the documented [issue](https://docs.github.com/en/rest/issues/issues#create-an-issue) and [pull-request](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request) REST endpoints, with API version 2026-03-10. Supply a least-privilege installation/fine-grained token for that repository. A PR is always draft with maintainer changes disabled. The connector does not push branches, execute repository code, approve or merge PRs. Head/base are branch names; approval does not freeze external branch contents, so a reviewer must verify the actual head commit before publishing/merging. Returned URLs are derived from the configured repository and response number rather than arbitrary remote URLs.
 
-Live connector execution is not configured. Development PR credentials used by this coding session are not automatically provisioned as product credentials. Fixtures verify exact destinations, payloads, credential headers, draft policy, bounded failures and no credential persistence.
+A real approved-action connector call created draft PR #34 in this repository on 2026-12-04. The operator explicitly supplied the development credential in memory for the already-authorized PR task; the isolated proof database was removed. The normal review/CI/merge flow then handled the PR. This proves the real GitHub endpoint and draft-PR path, not a deployed product credential service. Development credentials are not automatically provisioned as product credentials. Fixtures verify exact destinations, payloads, credential headers, draft policy, bounded failures and no credential persistence.
 
 ## Outbound n8n
 
