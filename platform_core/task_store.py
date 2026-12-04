@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .agent_registry import AgentRegistry, _capabilities
 from .content_policy import check_content
+from .cost_ledger import CostLedger
 from .context_store import AccessDenied, Conflict, NotFound, _identifier, _text
 
 
@@ -67,6 +68,8 @@ class TaskStore:
                 );
                 CREATE INDEX IF NOT EXISTS task_outbox_pending ON task_outbox(delivered, lease_until, seq);
             """)
+
+        self.costs = CostLedger(self._store)
 
     @staticmethod
     def _record(row):
@@ -154,6 +157,7 @@ class TaskStore:
                     "model_id":agent["model_id"], "capabilities":requested}), now))
             db.executemany("INSERT INTO task_context_refs VALUES (?, ?, ?, ?, ?)",
                            [(principal.tenant_id, project_id, task_id, identifier, version) for identifier, version in refs])
+            self.costs.reserve(db, principal, project_id, task_id, 0, max_tokens)
             self._event(db, principal, project_id, task_id, 1, "approval")
             return self._record(self._row(db, principal, project_id, task_id))
 
@@ -188,6 +192,8 @@ class TaskStore:
             if approved:
                 self.agents.resolve(db, principal, project_id, envelope["target_agent"], envelope["allowed_capabilities"], write=True)
             status = "queued" if approved else "cancelled"
+            if not approved:
+                self.costs.close(db, principal, project_id, task_id, state="released")
             db.execute("UPDATE tasks SET status=?, revision=revision+1, approval_by=?, updated_at=? WHERE tenant_id=? AND project_id=? AND task_id=?",
                        (status, principal.user_id, _timestamp(), principal.tenant_id, project_id, task_id))
             self._event(db, principal, project_id, task_id, expected_revision + 1, status)
@@ -203,6 +209,8 @@ class TaskStore:
                 raise Conflict("task state changed or terminal")
             db.execute("UPDATE tasks SET status='cancelled', revision=revision+1, claim_token=NULL, updated_at=? WHERE tenant_id=? AND project_id=? AND task_id=?",
                        (_timestamp(), principal.tenant_id, project_id, task_id))
+            self.costs.close(db, principal, project_id, task_id,
+                             state="unknown" if row["status"] == "running" else "released")
             self._event(db, principal, project_id, task_id, expected_revision + 1, "cancelled")
             return self._record(self._row(db, principal, project_id, task_id))
 
@@ -258,6 +266,7 @@ class TaskStore:
                     or row["requested_by"] != principal.user_id):
                 return False
             envelope = json.loads(row["envelope"])
+            measured_result = result
             try:
                 self.agents.resolve(db, principal, project_id, envelope["target_agent"], envelope["allowed_capabilities"], write=True)
             except (AccessDenied, NotFound):
@@ -268,6 +277,10 @@ class TaskStore:
             payload = result if status == "completed" else {"error_code":error_code or "execution_failed"}
             db.execute("UPDATE tasks SET status=?, revision=revision+1, result=?, claim_token=NULL, updated_at=? WHERE tenant_id=? AND project_id=? AND task_id=?",
                        (status, json.dumps(payload), _timestamp(), principal.tenant_id, project_id, task_id))
+            self.costs.close(db, principal, project_id, task_id,
+                state="settled" if measured_result is not None else "unknown",
+                usage=measured_result.get("usage") if measured_result else None,
+                actual_microusd=0 if measured_result is not None else None)
             self._event(db, principal, project_id, task_id, row["revision"] + 1, status)
             return True
 
@@ -284,6 +297,7 @@ class TaskStore:
             db.execute("""UPDATE tasks SET status='failed', revision=revision+1, claim_token=NULL,
                 result=?, updated_at=? WHERE tenant_id=? AND project_id=? AND task_id=?""",
                 (json.dumps({"error_code":"unknown_outcome"}), _timestamp(), principal.tenant_id, project_id, task_id))
+            self.costs.close(db, principal, project_id, task_id, state="unknown")
             self._event(db, principal, project_id, task_id, row["revision"] + 1, "failed")
             return self._record(self._row(db, principal, project_id, task_id))
 

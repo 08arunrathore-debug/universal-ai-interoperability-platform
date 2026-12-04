@@ -55,13 +55,14 @@ Phase 2 has begun under the documented transition decision.
 | P2.01–P2.02 | Partial: [local LiteLLM gateway and project model registry](phase2-model-gateway.md), optional authenticated API, pinned local deployments, bounded credential-free worker and a real local inference smoke test. Paid providers, billing and production gateway controls are not implemented. |
 | P2.03 | Partial: trusted [agent descriptors](phase2-model-gateway.md#agent-capability-registry) bind project-scoped IDs to registered local models and explicit text-generation capabilities, with paginated authenticated inventory and current enablement checks. Workload authentication and executable capabilities remain outside this registry. |
 | P2.04–P2.05 | Partial: real [Temporal dispatch and LangGraph coordination](phase2-orchestration.md) for approved local text tasks, signed short-lived dispatch grants, bounded single-attempt Activities, optional API dispatch/status and a private worker CLI. Real test-server/worker and local-model integration passed. Production server deployment, multi-agent graphs, automatic recovery and distributed execution remain outstanding. |
-| P2.06–P2.07 | Partial: [durable local text tasks and transactional outbox](phase2-tasks.md) with schema-compatible envelopes, scoped idempotency, pinned references, current authorization, claim fencing and at-least-once publication. No distributed broker or Temporal integration yet. |
+| P2.06–P2.07 | Partial: [durable local text tasks and transactional outbox](phase2-tasks.md) with schema-compatible envelopes, scoped idempotency, pinned references, current authorization, claim fencing and at-least-once publication. No distributed broker; Temporal dispatch is implemented separately. |
 | P2.08 | Partial: authenticated [local text-task API](phase2-tasks.md#api) with submission, approval, execution, cancellation, retrieval and events. No autonomous delegation/fan-out. |
 | P2.09–P2.13 | Not implemented: A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
 | P2.14 | Partial: explicit authenticated approval decisions and recorded approver; not human-presence attestation or separation-of-duties policy. |
 | P2.15 | Not implemented: isolated coding runtime. The local SDK child is not an OS sandbox. |
 | P2.16 | Partial: revision-checked cancellation, claim fencing, runtime limits and explicit expired/unknown-outcome recovery. No automatic inference retries. |
-| P2.17–P2.18 | Not implemented: cost reservation/reconciliation and agent execution dashboard |
+| P2.17 | Partial: [transactional cost ledger](phase2-costs.md) reserves before execution, records local usage at zero provider cost, releases unstarted tasks and retains unknown outcomes for trusted reconciliation. Paid-provider pricing and billing verification remain deferred. |
+| P2.18 | Not implemented: agent execution dashboard |
 
 The [TaskEnvelope schema](../contracts/task-envelope.schema.json) is now exercised by a bounded local text-task implementation; it is not a complete multi-agent execution engine. **Exit criterion not met:** no complete multi-agent coding workflow and business automation workflow have been demonstrated with auditable identities, approvals and failure recovery. Real integrations also depend on provider access, permissions and terms.
 
