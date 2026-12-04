@@ -36,7 +36,7 @@ class ApplicationRegistry:
             raise ValueError("unsupported transport")
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='application.write')
             check_content(name)
             entry = dict(tenant_id=principal.tenant_id, project_id=project_id,
                          application_id=str(uuid4()), name=name, client_kind=client_kind,
@@ -54,7 +54,7 @@ class ApplicationRegistry:
             raise ValueError("unsupported status")
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='application.write')
             row = db.execute("""SELECT * FROM applications
                 WHERE tenant_id=? AND project_id=? AND application_id=?""",
                 (principal.tenant_id, project_id, application_id)).fetchone()
@@ -73,7 +73,7 @@ class ApplicationRegistry:
         self._store._validate_page(limit, after)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='application.read')
             rows = db.execute("""SELECT * FROM applications
                 WHERE tenant_id=? AND project_id=? AND application_id>?
                 ORDER BY application_id LIMIT ?""",

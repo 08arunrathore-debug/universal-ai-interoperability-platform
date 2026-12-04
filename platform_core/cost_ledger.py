@@ -94,7 +94,7 @@ class CostLedger:
         _identifier(task_id, 'task_id')
         with self._store._connect() as db:
             db.execute('BEGIN')
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='task.read')
             row = db.execute("SELECT * FROM task_costs WHERE tenant_id=? AND project_id=? AND task_id=?",
                              (principal.tenant_id, project_id, task_id)).fetchone()
             if row is None:

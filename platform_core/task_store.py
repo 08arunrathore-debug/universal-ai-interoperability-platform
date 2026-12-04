@@ -125,7 +125,7 @@ class TaskStore:
                                          ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='task.submit')
             check_content(objective, idempotency_key)
             existing = db.execute("""SELECT * FROM tasks WHERE tenant_id=? AND project_id=?
                 AND requested_by=? AND idempotency_key=?""",
@@ -145,6 +145,7 @@ class TaskStore:
             task_id, trace_id = str(uuid4()), str(uuid4())
             hop_count = 0
             if _parent_task_id is not None:
+                self._store._authorize(db,principal,project_id,write=True,operation='task.delegate')
                 parent = self._row(db, principal, project_id, _parent_task_id)
                 if parent['requested_by'] != principal.user_id:
                     raise AccessDenied("only the requester may delegate this local task")
@@ -190,14 +191,14 @@ class TaskStore:
         _identifier(task_id, "task_id")
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='task.read')
             return self._record(self._row(db, principal, project_id, task_id))
 
     def list(self, principal, project_id, *, limit=100, after=None):
         self._store._validate_page(limit, after)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='task.read')
             rows = db.execute("""SELECT task_id, status, revision, requested_by, created_at, updated_at FROM tasks
                 WHERE tenant_id=? AND project_id=? AND task_id>? ORDER BY task_id LIMIT ?""",
                 (principal.tenant_id, project_id, after or "", limit + 1)).fetchall()
@@ -209,7 +210,7 @@ class TaskStore:
             raise ValueError("approved must be boolean")
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='task.approve')
             row = self._row(db, principal, project_id, task_id)
             if row["status"] != "approval" or row["revision"] != expected_revision:
                 raise Conflict("task state changed")
@@ -228,7 +229,7 @@ class TaskStore:
         _identifier(task_id, "task_id"); _revision(expected_revision)
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='task.cancel')
             row = self._row(db, principal, project_id, task_id)
             if row["revision"] != expected_revision or row["status"] not in ("approval", "queued", "running"):
                 raise Conflict("task state changed or terminal")
@@ -244,7 +245,7 @@ class TaskStore:
         _identifier(task_id, "task_id"); _revision(expected_revision)
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='task.execute')
             row = self._row(db, principal, project_id, task_id)
             if row["requested_by"] != principal.user_id:
                 raise AccessDenied("only the requester may execute this local task")
@@ -267,7 +268,7 @@ class TaskStore:
         _identifier(task_id, "task_id"); _revision(expected_revision)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='task.execute')
             row = self._row(db, principal, project_id, task_id)
             if row["requested_by"] != principal.user_id:
                 raise AccessDenied("only the requester may dispatch this local task")
@@ -293,6 +294,7 @@ class TaskStore:
             envelope = json.loads(row["envelope"])
             measured_result = result
             try:
+                self._store._authorize(db,principal,project_id,write=True,operation='task.execute')
                 self.agents.resolve(db, principal, project_id, envelope["target_agent"], envelope["allowed_capabilities"], write=True)
             except (AccessDenied, NotFound):
                 result, error_code = None, "authorization_revoked"
@@ -314,7 +316,7 @@ class TaskStore:
         _identifier(task_id, "task_id"); _revision(expected_revision)
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='task.manage')
             row = self._row(db, principal, project_id, task_id)
             if (row["status"] != "running" or row["revision"] != expected_revision
                     or row["deadline"] is None or time.time() <= row["deadline"] + 30):
@@ -330,7 +332,7 @@ class TaskStore:
         self._store._validate_page(limit, after)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='task.read')
             sequence = 0
             if after is not None:
                 anchor = db.execute("SELECT seq FROM task_outbox WHERE tenant_id=? AND project_id=? AND event_id=?",

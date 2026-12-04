@@ -61,7 +61,7 @@ class ApprovedActions:
         digest = hashlib.sha256((kind + '\n' + raw).encode()).hexdigest()
         with self._store._connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='action.submit')
             check_content(raw, idempotency_key)
             handler.validate(json.loads(raw))
             row = db.execute('SELECT * FROM approved_actions WHERE tenant_id=? AND project_id=? AND requested_by=? AND idempotency_key=?',
@@ -79,7 +79,7 @@ class ApprovedActions:
     def get(self, principal, project_id, action_id):
         _identifier(action_id,'action_id')
         with self._store._connect() as db:
-            db.execute('BEGIN'); self._store._authorize(db,principal,project_id)
+            db.execute('BEGIN'); self._store._authorize(db,principal,project_id,operation='action.read')
             return self._record(self._row(db,principal,project_id,action_id))
 
     def decide(self, principal, project_id, action_id, approved, *, expected_revision):
@@ -87,7 +87,7 @@ class ApprovedActions:
         if type(approved) is not bool:
             raise ValueError('approval must be boolean')
         with self._store._connect() as db:
-            db.execute('BEGIN IMMEDIATE'); self._store._authorize(db,principal,project_id,write=True)
+            db.execute('BEGIN IMMEDIATE'); self._store._authorize(db,principal,project_id,write=True,operation='action.approve')
             row = self._row(db,principal,project_id,action_id)
             if row['status'] != 'approval' or row['revision'] != expected_revision:
                 raise Conflict('action state changed')
@@ -104,7 +104,7 @@ class ApprovedActions:
         _revision(expected_revision)
         # SQLite work is small and serial; no lock is held across an external call.
         with self._store._connect() as db:
-            db.execute('BEGIN IMMEDIATE'); self._store._authorize(db,principal,project_id,write=True)
+            db.execute('BEGIN IMMEDIATE'); self._store._authorize(db,principal,project_id,write=True,operation='action.execute')
             row = self._row(db,principal,project_id,action_id)
             if row['requested_by'] != principal.user_id:
                 raise AccessDenied('only the requester may execute the approved action')
@@ -139,7 +139,7 @@ class ApprovedActions:
                 db.execute('BEGIN IMMEDIATE')
                 row = self._row(db,principal,project_id,action_id)
                 try:
-                    self._store._authorize(db,principal,project_id,write=True)
+                    self._store._authorize(db,principal,project_id,write=True,operation='action.execute')
                 except AccessDenied:
                     status, result = 'unknown', None
                 if row['status'] == 'running' and row['revision'] == expected_revision + 1:
@@ -150,7 +150,7 @@ class ApprovedActions:
         """Trusted operator: fence an abandoned running action, never requeue it."""
         _revision(expected_revision)
         with self._store._connect() as db:
-            db.execute('BEGIN IMMEDIATE'); self._store._authorize(db,principal,project_id,write=True)
+            db.execute('BEGIN IMMEDIATE'); self._store._authorize(db,principal,project_id,write=True,operation='action.manage')
             row = self._row(db,principal,project_id,action_id)
             if row['status'] != 'running' or row['revision'] != expected_revision:
                 raise Conflict('action is not running or state changed')
@@ -160,7 +160,7 @@ class ApprovedActions:
     def list(self, principal, project_id, *, limit=100, after=None):
         self._store._validate_page(limit,after)
         with self._store._connect() as db:
-            db.execute('BEGIN'); self._store._authorize(db,principal,project_id)
+            db.execute('BEGIN'); self._store._authorize(db,principal,project_id,operation='action.read')
             rows = db.execute('''SELECT action_id,kind,status,revision,requested_by,approver,updated_at
                 FROM approved_actions WHERE tenant_id=? AND project_id=? AND action_id>?
                 ORDER BY action_id LIMIT ?''', (principal.tenant_id,project_id,after or '',limit+1)).fetchall()

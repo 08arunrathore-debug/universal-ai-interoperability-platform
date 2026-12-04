@@ -49,7 +49,7 @@ class ArtifactStore:
             raise ValueError("content must be nonempty bytes of at most 1048576 bytes")
         with self._contexts._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._contexts._authorize(db, principal, project_id, write=True)
+            self._contexts._authorize(db, principal, project_id, write=True,operation='artifact.write')
             check_content(title, content)
             artifact = {
                 "tenant_id": principal.tenant_id,
@@ -73,7 +73,7 @@ class ArtifactStore:
         _identifier(artifact_id, "artifact_id")
         with self._contexts._connect() as db:
             db.execute("BEGIN")
-            self._contexts._authorize(db, principal, project_id)
+            self._contexts._authorize(db, principal, project_id,operation='artifact.read')
             row = db.execute("""SELECT * FROM artifacts
                 WHERE tenant_id=? AND project_id=? AND artifact_id=?""",
                 (principal.tenant_id, project_id, artifact_id)).fetchone()
@@ -97,7 +97,7 @@ class ArtifactStore:
             _identifier(cursor, "cursor")
         with self._contexts._connect() as db:
             db.execute("BEGIN")
-            self._contexts._authorize(db, principal, project_id)
+            self._contexts._authorize(db, principal, project_id,operation='artifact.read')
             args = [principal.tenant_id, project_id]
             predicate = ""
             if cursor is not None:

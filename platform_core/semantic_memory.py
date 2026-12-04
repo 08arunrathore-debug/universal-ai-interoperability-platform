@@ -124,7 +124,7 @@ class SemanticMemory:
         _identifier(context_id, "context_id")
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='context.write')
         context = self._store.get(principal, project_id, context_id)
         text = context["summary"] + "\n" + context["content"]
         check_content(context["summary"], context["content"])
@@ -139,7 +139,7 @@ class SemanticMemory:
             raise EmbeddingUnavailable("Embedding dimensions changed")
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._store._authorize(db, principal, project_id, write=True)
+            self._store._authorize(db, principal, project_id, write=True,operation='context.write')
             latest = db.execute("""SELECT MAX(version) FROM context_revisions
                 WHERE tenant_id=? AND project_id=? AND context_id=?""",
                 (principal.tenant_id, project_id, context_id)).fetchone()[0]
@@ -158,7 +158,7 @@ class SemanticMemory:
         self._store._validate_page(limit, None)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='context.read')
         check_content(query)
         vectors = self._embedder.embed([query])
         if not isinstance(vectors, list) or len(vectors) != 1:
@@ -166,7 +166,7 @@ class SemanticMemory:
         query_vector = _vector(vectors[0])
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT s.*, r.summary, r.content, r.content_hash FROM semantic_chunks s
                 JOIN context_revisions r ON r.tenant_id=s.tenant_id AND r.project_id=s.project_id
                     AND r.context_id=s.context_id AND r.version=s.version
