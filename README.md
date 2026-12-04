@@ -89,3 +89,12 @@ With the optional gateway dependencies and a local Ollama model installed, run
 `.venv/bin/python scripts/demo_task_lifecycle.py`. It demonstrates the approval
 gate, real local generation, idempotent durable results and outbox delivery.
 See [task lifecycle and remaining limits](docs/phase2-tasks.md).
+
+
+### Temporal and LangGraph demonstration
+
+Install `requirements-orchestration.txt` alongside the optional gateway dependencies,
+then run `.venv/bin/python scripts/demo_orchestration.py`. It uses a temporary real
+Temporal test server, LangGraph and your installed local Ollama model. See
+[framework setup, dispatch authorization and recovery limits](docs/phase2-orchestration.md).
+No paid AI API key is needed.

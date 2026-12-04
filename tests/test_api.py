@@ -192,7 +192,8 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         models.provision("tenant-a","project","local",LocalModelTarget("llama3.2:latest","a" * 64))
         AgentRegistry(models).provision("tenant-a","project","planner","local",["plan"])
         provider = Client()
-        app = create_app(self.store,self.identities,self.verifier,gateway=ModelGateway(models,client=provider))
+        gateway = ModelGateway(models,client=provider)
+        app = create_app(self.store,self.identities,self.verifier,gateway=gateway)
         body = {"agent_id":"planner","objective":"Produce a plan","idempotency_key":"once",
                 "capabilities":["plan"],"context_refs":[],"max_tokens":16}
         path = "/v1/projects/project/tasks"
@@ -206,6 +207,24 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(provider.calls,0)
             approved=await client.post(task_path+"/decision",json={"expected_revision":1,"approved":True},headers=self.headers)
             self.assertEqual(approved.status_code,200)
+            self.assertEqual((await client.post(task_path+"/dispatch",json={"expected_revision":2},headers=self.headers)).status_code,503)
+            from platform_core.task_store import TaskStore
+            task_store = TaskStore(AgentRegistry(models))
+            class Backend:
+                _store = self.store
+                async def start(backend, principal, project_id, task_id, *, expected_revision):
+                    task_store.prepare(principal,project_id,task_id,expected_revision=expected_revision)
+                    return {"workflow_id":"test-workflow", "task_id":task_id}
+                async def status(backend, principal, project_id, task_id):
+                    task_store.get(principal,project_id,task_id)
+                    return {"workflow_status":"RUNNING"}
+            configured = create_app(self.store,self.identities,self.verifier,gateway=gateway,orchestrator=Backend())
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=configured),base_url="https://api.example") as dispatched_client:
+                dispatched = await dispatched_client.post(task_path+"/dispatch",json={"expected_revision":2},headers=self.headers)
+                self.assertEqual(dispatched.status_code,202)
+                self.assertEqual(dispatched.json()["workflow_id"],"test-workflow")
+                self.assertEqual((await dispatched_client.get(task_path+"/workflow",headers=self.headers)).json()["workflow_status"],"RUNNING")
+                self.assertEqual(provider.calls,0)
             completed=await client.post(task_path+"/run",json={"expected_revision":2},headers=self.headers)
             self.assertEqual(completed.status_code,200)
             self.assertEqual(completed.json()["envelope"]["status"],"completed")
