@@ -75,7 +75,8 @@ The following roadmap items are not implemented or have not been demonstrated:
 
 | IDs | Planned capabilities or verification |
 |---|---|
-| P3.01–P3.04 | Enterprise SSO, deprovisioning, token broker, vault integration and credential rotation |
+| P3.01 | Partial: [enterprise SSO resource-server entry point](phase3-enterprise-sso.md) loads strict private configuration, explicit secret references and existing identity mappings, with loopback-only serving and canonical Host enforcement. Configured authentication/revocation tests passed using an introspection fixture. Real IdP/login/MFA deployment remains unverified. |
+| P3.02–P3.04 | Not implemented: automated deprovisioning, centralized token broker, vault integration and credential rotation |
 | P3.05–P3.09 | Fine-grained policy engine, workload identities and mTLS, strong sandbox isolation, egress controls, tool and agent provenance verification |
 | P3.10–P3.14 | Supply-chain scanning and signing, advanced DLP, prompt-injection evaluation, distributed tracing, SIEM and alerts |
 | P3.15–P3.20 | Backup and recovery, performance testing, incident response procedures, independent penetration testing, privacy and retention controls, pilot deployment |
