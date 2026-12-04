@@ -17,7 +17,7 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_assets_have_security_headers_and_no_demo_credential(self):
         for path, mime in (("/setup", "text/html"), ("/setup-assets/setup.js", "text/javascript"),
-                           ("/setup-assets/setup.css", "text/css")):
+                           ("/setup-assets/setup.css", "text/css"), ("/setup-assets/executions.js", "text/javascript")):
             response = await self.client.get(path)
             self.assertEqual(response.status_code, 200)
             self.assertIn(mime, response.headers["content-type"])
@@ -40,3 +40,29 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
         changed = await self.client.patch(path + "/" + created.json()["application_id"], headers=headers,
                                           json={"status": "disabled"})
         self.assertEqual(changed.json()["status"], "disabled")
+
+    async def test_optional_execution_demo_approval_result_and_cost(self):
+        from platform_core.model_gateway import LocalModelTarget, LiteLLMLocalClient
+        from unittest.mock import patch, AsyncMock
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        app, token = create_demo(Path(temporary.name) / "execution.sqlite",
+            model_target=LocalModelTarget("local:latest", "a" * 64))
+        headers = {"Authorization": "Bearer " + token}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+            agents = await client.get("/v1/projects/my-project/agents", headers=headers)
+            self.assertEqual(agents.json()["items"][0]["agent_id"], "local-planner")
+            created = await client.post("/v1/projects/my-project/tasks", headers=headers, json={
+                "agent_id":"local-planner", "objective":"Reply READY", "idempotency_key":"demo-run",
+                "capabilities":["plan"], "context_refs":[], "max_tokens":128})
+            path = "/v1/projects/my-project/tasks/" + created.json()["envelope"]["task_id"]
+            with patch.object(LiteLLMLocalClient, "complete", new_callable=AsyncMock,
+                return_value={"text":"READY", "usage":{"prompt_tokens":4,"completion_tokens":1}}) as complete:
+                self.assertEqual((await client.post(path+"/run", headers=headers, json={"expected_revision":1})).status_code,409)
+                complete.assert_not_called()
+                self.assertEqual((await client.post(path+"/decision", headers=headers,
+                    json={"expected_revision":1,"approved":True})).status_code,200)
+                result = await client.post(path+"/run", headers=headers, json={"expected_revision":2})
+                self.assertEqual(result.json()["result"]["text"], "READY")
+                self.assertEqual(complete.await_count,1)
+            cost = (await client.get(path+"/cost", headers=headers)).json()
+            self.assertEqual((cost["state"],cost["completion_tokens"]), ("settled",1))

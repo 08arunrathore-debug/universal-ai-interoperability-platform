@@ -3,6 +3,7 @@ const el = id => document.getElementById(id);
 let token = "", projects = [], cursor = null, generation = 0, admin = false, memberCursor = null;
 const message = text => { el("message").textContent = text; };
 function disconnect() {
+  if (typeof clearExecutions === "function") clearExecutions();
   generation++; token = ""; projects = []; cursor = null; admin = false; memberCursor = null;
   el("administration").hidden = true; el("membership-admin").hidden = true; el("members").replaceChildren();
   el("token").value = ""; el("project").replaceChildren();

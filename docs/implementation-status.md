@@ -62,7 +62,7 @@ Phase 2 has begun under the documented transition decision.
 | P2.15 | Not implemented: isolated coding runtime. The local SDK child is not an OS sandbox. |
 | P2.16 | Partial: revision-checked cancellation, claim fencing, runtime limits and explicit expired/unknown-outcome recovery. No automatic inference retries. |
 | P2.17 | Partial: [transactional cost ledger](phase2-costs.md) reserves before execution, records local usage at zero provider cost, releases unstarted tasks and retains unknown outcomes for trusted reconciliation. Paid-provider pricing and billing verification remain deferred. |
-| P2.18 | Not implemented: agent execution dashboard |
+| P2.18 | Local text-task [execution dashboard](phase2-dashboard.md): scoped agent inventory, submission, approval/rejection, run/cancel, durable status/result and accounting inspection. Real browser-to-Ollama workflow passed. Distributed execution controls and coding/connector workflows remain outstanding. |
 
 The [TaskEnvelope schema](../contracts/task-envelope.schema.json) is now exercised by a bounded local text-task implementation; it is not a complete multi-agent execution engine. **Exit criterion not met:** no complete multi-agent coding workflow and business automation workflow have been demonstrated with auditable identities, approvals and failure recovery. Real integrations also depend on provider access, permissions and terms.
 
