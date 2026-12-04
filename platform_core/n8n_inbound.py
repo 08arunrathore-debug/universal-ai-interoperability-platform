@@ -33,7 +33,8 @@ def create_n8n_inbound_app(tasks, principal, *, project_id, agent_id, capabiliti
             return response(401,{'detail':'Invalid webhook authentication'})
         timestamp, signature = timestamps[0], signatures[0]
         if (len(timestamp)!=10 or not timestamp.isascii() or not timestamp.isdigit()
-                or abs(time.time()-int(timestamp))>300 or len(signature)!=64):
+                or abs(time.time()-int(timestamp))>300 or len(signature)!=64
+                or any(character not in "0123456789abcdef" for character in signature)):
             return response(401,{'detail':'Invalid webhook authentication'})
         raw = await request.body()
         expected = hmac.new(signing_key,timestamp.encode()+b'.'+raw,hashlib.sha256).hexdigest()

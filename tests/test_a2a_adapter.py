@@ -71,6 +71,7 @@ class A2ATests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()['error']['code'],-32700)
         response = await self.client.post('/a2a',content='x'*65537,headers={'Content-Type':'application/json'})
         self.assertEqual(response.status_code,413)
-        for url in ('http://evil.example/a2a', 'https://agent.example/other', 'https://user:secret@agent.example/a2a'):
+        for url in ('http://evil.example/a2a', 'https://agent.example/other', 'https://user:secret@agent.example/a2a', 'https://agent.example:bad/a2a',
+                    'https://agent.example:0/a2a', ' https://agent.example/a2a'):
             with self.assertRaises(ValueError):
                 create_a2a_app(self.resource,project_id='my-project',agent_id='local-planner',capabilities=['plan'],public_url=url)

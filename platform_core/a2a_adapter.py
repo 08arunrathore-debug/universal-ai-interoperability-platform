@@ -50,7 +50,15 @@ def create_a2a_app(resource_app, *, project_id, agent_id, capabilities, public_u
     """
     _identifier(project_id, 'project_id'); _identifier(agent_id, 'agent_id')
     capabilities = _capabilities(capabilities)
-    parsed = urlsplit(public_url)
+    if not isinstance(public_url,str) or len(public_url)>2048 or any(ord(c)<33 or ord(c)>126 for c in public_url):
+        raise ValueError('canonical ASCII endpoint URL required')
+    try:
+        parsed = urlsplit(public_url)
+        port = parsed.port
+    except ValueError:
+        raise ValueError('invalid canonical endpoint URL') from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError('invalid canonical endpoint port')
     if (parsed.scheme not in ('https','http') or not parsed.hostname or parsed.username or parsed.password
             or parsed.query or parsed.fragment or parsed.path != '/a2a'
             or (parsed.scheme == 'http' and parsed.hostname not in ('127.0.0.1','::1'))):
