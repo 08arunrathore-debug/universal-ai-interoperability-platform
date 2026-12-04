@@ -91,7 +91,7 @@ class CredentialBroker:
     def _binding(self,db,execution,binding_id):
         if not isinstance(execution,ActionExecution): raise AccessDenied('approved action execution required')
         principal=execution.principal
-        self._store._authorize(db,principal,execution.project_id,write=True)
+        self._store._authorize(db,principal,execution.project_id,write=True,operation='action.execute')
         action=db.execute('SELECT * FROM approved_actions WHERE tenant_id=? AND project_id=? AND action_id=?',
                           (principal.tenant_id,execution.project_id,execution.action_id)).fetchone()
         if (action is None or action['status']!='running' or action['revision']!=execution.revision

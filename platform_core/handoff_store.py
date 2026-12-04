@@ -64,7 +64,7 @@ class HandoffStore:
             raise ValueError("duplicate context references")
         with self.context_store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self.context_store._authorize(db, principal, project_id, write=True)
+            self.context_store._authorize(db, principal, project_id, write=True,operation='handoff.write')
             check_content(summary, instructions)
             tenant = principal.tenant_id
             for context_id, version in refs:
@@ -92,7 +92,7 @@ class HandoffStore:
         _identifier(handoff_id, "handoff_id")
         with self.context_store._connect() as db:
             db.execute("BEGIN")
-            self.context_store._authorize(db, principal, project_id)
+            self.context_store._authorize(db, principal, project_id,operation='handoff.read')
             row = db.execute("""SELECT * FROM handoffs
                 WHERE tenant_id=? AND project_id=? AND handoff_id=?""",
                 (principal.tenant_id, project_id, handoff_id)).fetchone()
@@ -119,7 +119,7 @@ class HandoffStore:
             _identifier(cursor, "cursor")
         with self.context_store._connect() as db:
             db.execute("BEGIN")
-            self.context_store._authorize(db, principal, project_id)
+            self.context_store._authorize(db, principal, project_id,operation='handoff.read')
             args = [principal.tenant_id, project_id]
             predicate = ""
             if cursor is not None:

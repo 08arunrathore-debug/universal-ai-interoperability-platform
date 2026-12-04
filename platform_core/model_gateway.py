@@ -72,7 +72,7 @@ class ModelRegistry:
 
     def resolve(self, db, principal, project_id, model_id, *, write=False):
         _identifier(model_id, "model_id")
-        self._store._authorize(db, principal, project_id, write=write)
+        self._store._authorize(db, principal, project_id, write=write,operation="model.execute" if write else "model.read")
         row = db.execute("SELECT * FROM model_deployments WHERE tenant_id=? AND project_id=? AND model_id=? AND enabled=1",
                          (principal.tenant_id, project_id, model_id)).fetchone()
         if row is None:
@@ -83,7 +83,7 @@ class ModelRegistry:
         self._store._validate_page(limit, after)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation="model.read")
             rows = db.execute("""SELECT model_id, model, max_tokens, enabled FROM model_deployments
                 WHERE tenant_id=? AND project_id=? AND model_id>? ORDER BY model_id LIMIT ?""",
                 (principal.tenant_id, project_id, after or "", limit + 1)).fetchall()

@@ -56,7 +56,7 @@ class AgentRegistry:
         """Resolve an active descriptor with a capability subset and current membership."""
         _identifier(agent_id, "agent_id")
         required = _capabilities(required_capabilities)
-        self._store._authorize(db, principal, project_id, write=write)
+        self._store._authorize(db, principal, project_id, write=write,operation="agent.execute" if write else "agent.read")
         row = db.execute("SELECT * FROM agents WHERE tenant_id=? AND project_id=? AND agent_id=? AND enabled=1",
                          (principal.tenant_id, project_id, agent_id)).fetchone()
         if row is None:
@@ -73,7 +73,7 @@ class AgentRegistry:
         self._store._validate_page(limit, after)
         with self._store._connect() as db:
             db.execute("BEGIN")
-            self._store._authorize(db, principal, project_id)
+            self._store._authorize(db, principal, project_id,operation="agent.read")
             rows = db.execute("""SELECT a.agent_id, a.model_id, a.capabilities, a.enabled, m.enabled AS model_enabled
                 FROM agents a JOIN model_deployments m ON a.tenant_id=m.tenant_id AND a.project_id=m.project_id AND a.model_id=m.model_id
                 WHERE a.tenant_id=? AND a.project_id=? AND a.agent_id>? ORDER BY a.agent_id LIMIT ?""",

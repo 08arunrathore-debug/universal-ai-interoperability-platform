@@ -97,6 +97,15 @@ class ContextStore:
                     tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,event_id TEXT NOT NULL,created_at TEXT NOT NULL,
                     PRIMARY KEY(tenant_id,user_id)
                 );
+                CREATE TABLE IF NOT EXISTS principal_attributes (
+                    tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,clearance INTEGER NOT NULL CHECK(clearance BETWEEN 0 AND 3),
+                    subject_type TEXT NOT NULL CHECK(subject_type IN ('human','service')),PRIMARY KEY(tenant_id,user_id)
+                );
+                CREATE TABLE IF NOT EXISTS project_access_policies (
+                    tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,classification INTEGER NOT NULL CHECK(classification BETWEEN 0 AND 3),
+                    permissions TEXT NOT NULL,subject_types TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
+                    PRIMARY KEY(tenant_id,project_id),FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
+                );
                 CREATE TABLE IF NOT EXISTS contexts (
                     tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, context_id TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, project_id, context_id),
@@ -195,7 +204,7 @@ class ContextStore:
         """Return only the configured project and current role, after authorization."""
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id)
+            self._authorize(db, principal, project_id,operation='project.read')
             row = db.execute("SELECT role FROM memberships WHERE tenant_id=? AND project_id=? AND user_id=?",
                              (principal.tenant_id, project_id, principal.user_id)).fetchone()
             return {"project_id": project_id, "role": row["role"]}
@@ -206,7 +215,7 @@ class ContextStore:
             raise AccessDenied('principal suspended')
 
     @staticmethod
-    def _authorize(db, principal, project_id, write=False):
+    def _authorize(db, principal, project_id, write=False, *, operation=None):
         if not isinstance(principal, Principal):
             raise AccessDenied("access denied")
         _identifier(principal.tenant_id, "tenant_id")
@@ -217,6 +226,8 @@ class ContextStore:
                          (principal.tenant_id, project_id, principal.user_id)).fetchone()
         if row is None or (write and row["role"] != "writer"):
             raise AccessDenied("access denied")
+        from .access_policy import enforce_project_policy
+        enforce_project_policy(db,principal,project_id,operation or ("write" if write else "read"),row['role'])
 
     @staticmethod
     def _audit(db, principal, project_id, operation, resource_id=None, resource_version=None):
@@ -238,7 +249,7 @@ class ContextStore:
         self._validate_page(limit, after)
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id, write=True)
+            self._authorize(db, principal, project_id, write=True,operation='audit.read')
             args = [principal.tenant_id, project_id]
             predicate = ""
             if after is not None:
@@ -271,7 +282,7 @@ class ContextStore:
             raise ValueError("new contexts require expected_version=0")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._authorize(db, principal, project_id, write=True)
+            self._authorize(db, principal, project_id, write=True,operation='context.write')
             tenant = principal.tenant_id
             check_content(summary, content)
             if context_id is None:
@@ -305,7 +316,7 @@ class ContextStore:
             raise ValueError("version must be between 1 and 2**63 - 1")
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id)
+            self._authorize(db, principal, project_id,operation='context.read')
             query = """SELECT * FROM context_revisions
                        WHERE tenant_id=? AND project_id=? AND context_id=?"""
             args = [principal.tenant_id, project_id, context_id]
@@ -327,7 +338,7 @@ class ContextStore:
             raise ValueError("limit must be between 1 and 100")
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id)
+            self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                        r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
                 WHERE r.tenant_id=? AND r.project_id=? AND r.version=(
@@ -347,7 +358,7 @@ class ContextStore:
         self._validate_page(limit, after)
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id)
+            self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                     r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
                 WHERE r.tenant_id=? AND r.project_id=? AND (? IS NULL OR r.context_id>?)
@@ -371,7 +382,7 @@ class ContextStore:
             raise ValueError("limit must be between 1 and 100")
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id)
+            self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                        r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
                 WHERE r.tenant_id=? AND r.project_id=? AND r.version=(
@@ -388,7 +399,7 @@ class ContextStore:
         self._validate_page(limit, after)
         with self._connect() as db:
             db.execute("BEGIN")
-            self._authorize(db, principal, project_id)
+            self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                        r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
                 WHERE r.tenant_id=? AND r.project_id=? AND (? IS NULL OR r.context_id>?)
