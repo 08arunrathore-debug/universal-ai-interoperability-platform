@@ -17,7 +17,7 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_assets_have_security_headers_and_no_demo_credential(self):
         for path, mime in (("/setup", "text/html"), ("/setup-assets/setup.js", "text/javascript"),
-                           ("/setup-assets/setup.css", "text/css"), ("/setup-assets/executions.js", "text/javascript")):
+                           ("/setup-assets/setup.css", "text/css"), ("/setup-assets/executions.js", "text/javascript"), ("/setup-assets/actions.js", "text/javascript")):
             response = await self.client.get(path)
             self.assertEqual(response.status_code, 200)
             self.assertIn(mime, response.headers["content-type"])

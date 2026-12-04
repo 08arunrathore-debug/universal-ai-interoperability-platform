@@ -2,6 +2,7 @@
 let taskCursor = null, agentEntries = [], executionEpoch = 0;
 const executionMessage = text => { el("execution-status").textContent = text; };
 function clearExecutions() {
+  if (typeof clearActions === "function") clearActions();
   executionEpoch++; taskCursor = null; agentEntries = [];
   el("task-list").replaceChildren(); el("task-agent").replaceChildren();
   el("more-tasks").hidden = true; el("task-detail").textContent = "Choose a task to inspect its result and cost.";
