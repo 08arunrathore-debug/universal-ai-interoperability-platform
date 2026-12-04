@@ -59,6 +59,7 @@ class IdentityMap:
         self._principal(tenant_id, user_id)
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._store._active_principal(db,tenant_id,user_id)
             row = db.execute("SELECT tenant_id, user_id, active FROM identity_bindings WHERE issuer=? AND subject=?",
                              (issuer, subject)).fetchone()
             if row is None:
@@ -82,6 +83,7 @@ class IdentityMap:
         self._principal(tenant_id, user_id)
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._store._active_principal(db,tenant_id,user_id)
             result = db.execute("""UPDATE identity_bindings SET active=1
                 WHERE issuer=? AND subject=? AND tenant_id=? AND user_id=?""",
                 (issuer, subject, tenant_id, user_id))
@@ -97,4 +99,7 @@ class IdentityMap:
                 WHERE issuer=? AND subject=? AND active=1""", (issuer, subject)).fetchone()
             if row is None:
                 raise IdentityNotMapped("identity not mapped")
+            if db.execute('SELECT 1 FROM principal_suspensions WHERE tenant_id=? AND user_id=?',
+                          (row['tenant_id'],row['user_id'])).fetchone():
+                raise IdentityNotMapped('identity not mapped')
             return Principal(row["tenant_id"], row["user_id"])

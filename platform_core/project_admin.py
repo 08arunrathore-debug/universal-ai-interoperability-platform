@@ -23,7 +23,9 @@ class ProjectAdministration:
         if type(enabled) is not bool:
             raise ValueError("enabled must be boolean")
         with self._store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if enabled:
+                self._store._active_principal(db,tenant_id,user_id)
                 db.execute("INSERT OR IGNORE INTO tenant_administrators VALUES (?, ?)", (tenant_id, user_id))
             else:
                 db.execute("DELETE FROM tenant_administrators WHERE tenant_id=? AND user_id=?", (tenant_id, user_id))
@@ -33,6 +35,7 @@ class ProjectAdministration:
         if not isinstance(principal, Principal):
             raise AccessDenied("Tenant administration denied")
         _identifier(principal.tenant_id, "tenant_id"); _identifier(principal.user_id, "user_id")
+        ContextStore._active_principal(db,principal.tenant_id,principal.user_id)
         if not db.execute("SELECT 1 FROM tenant_administrators WHERE tenant_id=? AND user_id=?",
                           (principal.tenant_id, principal.user_id)).fetchone():
             raise AccessDenied("Tenant administration denied")
@@ -75,6 +78,8 @@ class ProjectAdministration:
                 raise NotFound("Project not found")
             row = db.execute("SELECT role FROM memberships WHERE tenant_id=? AND project_id=? AND user_id=?",
                              (principal.tenant_id, project_id, user_id)).fetchone()
+            if role is not None:
+                self._store._active_principal(db,principal.tenant_id,user_id)
             current = row["role"] if row else None
             if current != expected_role:
                 raise Conflict("Membership changed; refresh before editing")
