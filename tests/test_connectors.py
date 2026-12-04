@@ -136,3 +136,12 @@ class ConnectorTests(unittest.IsolatedAsyncioTestCase):
         with self.store._connect() as db:
             operations = [row[0] for row in db.execute('SELECT operation FROM audit_events')]
         self.assertIn('task.completed',operations); self.assertIn('action.completed',operations)
+
+    async def test_non_ascii_signature_and_duplicate_headers_are_rejected(self):
+        timestamp=str(int(time.time())).encode()
+        response=await self.client.post('/n8n/events',content=b'{}',headers=[
+            (b'x-uaip-timestamp',timestamp),(b'x-uaip-signature',b'\xe9'*64)])
+        self.assertEqual(response.status_code,401)
+        response=await self.client.post('/n8n/events',content=b'{}',headers=[
+            (b'x-uaip-timestamp',timestamp),(b'x-uaip-timestamp',timestamp),(b'x-uaip-signature',b'0'*64)])
+        self.assertEqual(response.status_code,401)
