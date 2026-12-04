@@ -92,3 +92,17 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.client.calls, 1)
                 record = self.tasks.get(self.principal, 'project', claims['task_id'])
                 self.assertEqual(record['result']['text'], 'local plan')
+
+    async def test_review_graph_pauses_for_child_approval_and_reentry_does_not_repeat_parent(self):
+        from platform_core.orchestration import LangGraphReviewCoordinator
+        self.tasks.agents.provision('tenant','project','reviewer','local',['review'])
+        claims = self.queued()
+        coordinator = LangGraphReviewCoordinator(self.coordinator.runner)
+        result = await coordinator.run(self.principal,'project',claims['task_id'],'reviewer',expected_revision=2)
+        self.assertEqual(result['status'],'approval')
+        self.assertEqual(result['parent_task_id'],claims['task_id'])
+        self.assertEqual(self.client.calls,1)
+        repeated = await coordinator.run(self.principal,'project',claims['task_id'],'reviewer',expected_revision=2)
+        self.assertEqual(repeated,result); self.assertEqual(self.client.calls,1)
+        with self.assertRaises(Conflict):
+            await self.coordinator.runner.run(self.principal,'project',result['task_id'],expected_revision=1)

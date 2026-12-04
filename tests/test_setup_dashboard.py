@@ -66,6 +66,12 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(complete.await_count,1)
             cost = (await client.get(path+"/cost", headers=headers)).json()
             self.assertEqual((cost["state"],cost["completion_tokens"]), ("settled",1))
+            parent_id = created.json()["envelope"]["task_id"]
+            child = await client.post(path+"/delegate",headers=headers,json={"agent_id":"local-reviewer",
+                "objective":"Review READY", "idempotency_key":"demo-review", "capabilities":["review"], "context_refs":[]})
+            self.assertEqual(child.status_code,201)
+            self.assertEqual(child.json()["envelope"]["parent_task_id"],parent_id)
+            self.assertEqual(child.json()["envelope"]["status"],"approval")
 
     async def test_approved_coding_api_does_not_execute_before_approval(self):
         from unittest.mock import AsyncMock, patch

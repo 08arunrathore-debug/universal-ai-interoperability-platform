@@ -95,7 +95,7 @@ class TaskStore:
         self._store._audit(db, principal, project_id, "task." + status, task_id, revision)
 
     def submit(self, principal, project_id, agent_id, objective, idempotency_key, capabilities, context_refs,
-               *, max_tokens=256, max_runtime_seconds=60):
+               *, max_tokens=256, max_runtime_seconds=60, _parent_task_id=None):
         _identifier(idempotency_key, "idempotency_key"); _identifier(agent_id, "agent_id")
         _text(objective, "objective", 16384)
         requested = _capabilities(capabilities)
@@ -117,7 +117,11 @@ class TaskStore:
         if len(set(refs)) != len(refs):
             raise ValueError("duplicate context reference")
         refs.sort()
-        digest = hashlib.sha256(json.dumps([agent_id, objective, requested, refs, max_tokens, max_runtime_seconds],
+        request_parts = [agent_id, objective, requested, refs, max_tokens, max_runtime_seconds]
+        if _parent_task_id is not None:
+            _identifier(_parent_task_id, "parent_task_id")
+            request_parts.append(_parent_task_id)
+        digest = hashlib.sha256(json.dumps(request_parts,
                                          ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -139,11 +143,25 @@ class TaskStore:
                     AND context_id=? AND version=?""", (principal.tenant_id, project_id, context_id, version)).fetchone():
                     raise NotFound("context revision not found")
             task_id, trace_id = str(uuid4()), str(uuid4())
-            envelope = {"task_id":task_id, "trace_id":trace_id, "parent_task_id":None,
+            hop_count = 0
+            if _parent_task_id is not None:
+                parent = self._row(db, principal, project_id, _parent_task_id)
+                if parent['requested_by'] != principal.user_id:
+                    raise AccessDenied("only the requester may delegate this local task")
+                if parent['status'] != 'completed':
+                    raise Conflict("parent task must be completed before delegation")
+                parent_envelope = json.loads(parent['envelope'])
+                trace_id = parent_envelope['trace_id']; hop_count = parent_envelope['hop_count'] + 1
+                totals = db.execute("""SELECT COUNT(*), SUM(json_extract(envelope,'$.budget.max_tokens')) FROM tasks
+                    WHERE tenant_id=? AND project_id=? AND json_extract(envelope,'$.trace_id')=?""",
+                    (principal.tenant_id, project_id, trace_id)).fetchone()
+                if hop_count > 8 or totals[0] >= 32 or totals[1] + max_tokens > 4096:
+                    raise Conflict("delegation trace budget exhausted")
+            envelope = {"task_id":task_id, "trace_id":trace_id, "parent_task_id":_parent_task_id,
                 "tenant_id":principal.tenant_id, "project_id":project_id, "requested_by":principal.user_id,
                 "source_agent":"unattributed-client", "target_agent":agent_id, "objective":objective,
                 "context_refs":[f"{identifier}@{version}" for identifier, version in refs],
-                "allowed_capabilities":requested, "hop_count":0, "idempotency_key":idempotency_key,
+                "allowed_capabilities":requested, "hop_count":hop_count, "idempotency_key":idempotency_key,
                 "policy_version":"local-text-v1", "authorization_ref":str(uuid4()),
                 "budget":{"max_tokens":max_tokens,"max_cost_usd":0,"max_runtime_seconds":max_runtime_seconds}}
             now = _timestamp()
@@ -160,6 +178,13 @@ class TaskStore:
             self.costs.reserve(db, principal, project_id, task_id, 0, max_tokens)
             self._event(db, principal, project_id, task_id, 1, "approval")
             return self._record(self._row(db, principal, project_id, task_id))
+
+    def delegate(self, principal, project_id, parent_task_id, agent_id, objective, idempotency_key,
+                 capabilities, context_refs, *, max_tokens=256, max_runtime_seconds=60):
+        """Explicit requester-authorized delegation. Every child needs fresh approval."""
+        _identifier(parent_task_id, "parent_task_id")
+        return self.submit(principal, project_id, agent_id, objective, idempotency_key, capabilities, context_refs,
+            max_tokens=max_tokens, max_runtime_seconds=max_runtime_seconds, _parent_task_id=parent_task_id)
 
     def get(self, principal, project_id, task_id):
         _identifier(task_id, "task_id")

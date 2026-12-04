@@ -167,3 +167,29 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         with self.store._connect() as db:
             self.assertEqual(db.execute("SELECT delivered FROM task_outbox WHERE event_id=?",(new_event["event_id"],)).fetchone()[0],0)
         self.assertTrue(publisher._finish(new_event["event_id"],new_token,True))
+
+    async def test_delegation_links_trace_requires_completion_and_fresh_approval(self):
+        self.agents.provision('tenant','project','reviewer','local',['review'])
+        parent = self.submit(); parent_id = parent['envelope']['task_id']
+        args = (self.writer,'project',parent_id,'reviewer','Review the proposed plan','review-request',['review'],[])
+        with self.assertRaises(Conflict): self.tasks.delegate(*args,max_tokens=16)
+        self.approve(parent)
+        await self.runner.run(self.writer,'project',parent_id,expected_revision=2)
+        child = self.tasks.delegate(*args,max_tokens=16)
+        envelope = child['envelope']
+        self.assertEqual((envelope['parent_task_id'],envelope['trace_id'],envelope['hop_count']),
+                         (parent_id,parent['envelope']['trace_id'],1))
+        self.assertEqual(envelope['status'],'approval')
+        self.assertEqual(self.tasks.delegate(*args,max_tokens=16),child)
+        with self.assertRaises(Conflict):
+            await self.runner.run(self.writer,'project',envelope['task_id'],expected_revision=1)
+        with self.assertRaises(AccessDenied):
+            self.tasks.delegate(self.reader,'project',parent_id,'reviewer','Review','reader-request',['review'],[])
+
+    async def test_delegation_trace_budget_is_enforced_atomically(self):
+        parent = self.submit(max_tokens=512); parent_id = parent['envelope']['task_id']
+        self.approve(parent); await self.runner.run(self.writer,'project',parent_id,expected_revision=2)
+        for index in range(7):
+            self.tasks.delegate(self.writer,'project',parent_id,'planner','Follow-up',str(index),['plan'],[],max_tokens=512)
+        with self.assertRaises(Conflict):
+            self.tasks.delegate(self.writer,'project',parent_id,'planner','Over budget','over',['plan'],[],max_tokens=1)

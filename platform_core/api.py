@@ -561,6 +561,17 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         except (AccessDenied, NotFound, Conflict, ValueError) as exc:
             raise task_error(exc) from None
 
+    @app.post("/v1/projects/{project_id}/tasks/{parent_task_id}/delegate", status_code=201)
+    async def task_delegate(project_id: str, parent_task_id: str, body: TaskWrite,
+                            authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.delegate")
+        try:
+            return await asyncio.to_thread(tasks.delegate, principal, project_id, parent_task_id, body.agent_id,
+                body.objective, body.idempotency_key, body.capabilities, [ref.model_dump() for ref in body.context_refs],
+                max_tokens=body.max_tokens,max_runtime_seconds=body.max_runtime_seconds)
+        except (AccessDenied,NotFound,Conflict,ValueError) as exc:
+            raise task_error(exc) from None
+
     @app.get("/v1/projects/{project_id}/tasks")
     async def task_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
                          after: str | None = None, authorization: list[str] | None = Header(default=None)):
