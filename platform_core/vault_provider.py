@@ -1,0 +1,61 @@
+"""Bounded read-only Vault KV v2 token provider; no plaintext credential storage."""
+import asyncio
+import json
+import re
+
+import httpx
+
+from .credential_broker import CredentialMaterial,CredentialUnavailable
+from .enterprise_sso import _https,_pairs
+
+
+def _segment(value):
+    if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',value) or value in ('.','..'):
+        raise ValueError('invalid Vault path segment')
+    return value
+
+
+class VaultKVProvider:
+    def __init__(self,origin,mount,token,*,prefix='uaip',transport=None):
+        _https(origin,origin=True); _segment(mount)
+        if not isinstance(prefix,str) or not prefix: raise ValueError('fixed Vault prefix required')
+        for segment in prefix.split('/'): _segment(segment)
+        self._origin,self._mount,self._prefix=origin.rstrip('/'),mount,prefix+'/'
+        self._transport=transport; self._generation=0
+        self.replace_token(token)
+
+    def replace_token(self,token):
+        """Trusted operator token reload; no token value is returned or persisted."""
+        if not isinstance(token,str) or not 16<=len(token)<=8192 or any(ord(c)<33 or ord(c)>126 for c in token):
+            raise ValueError('explicit private Vault token required')
+        self._token=token; self._generation+=1
+
+    def validate_reference(self,reference):
+        if not isinstance(reference,str) or not reference.startswith(self._prefix):
+            raise ValueError('credential reference outside configured Vault prefix')
+        for segment in reference.split('/'): _segment(segment)
+
+    async def read(self,reference):
+        if not isinstance(reference,str) or not reference.startswith(self._prefix):
+            raise CredentialUnavailable('credential reference outside configured Vault prefix')
+        try:
+            self.validate_reference(reference)
+            generation=self._generation
+            async with asyncio.timeout(5), httpx.AsyncClient(transport=self._transport,trust_env=False,follow_redirects=False,timeout=5) as client:
+                async with client.stream('GET',self._origin+'/v1/'+self._mount+'/data/'+reference,
+                                         headers={'X-Vault-Token':self._token,'Accept-Encoding':'identity'}) as response:
+                    if response.headers.get('content-encoding','identity').lower()!='identity':
+                        raise CredentialUnavailable('encoded Vault response rejected')
+                    raw=bytearray()
+                    async for chunk in response.aiter_bytes():
+                        raw.extend(chunk)
+                        if len(raw)>65536: raise CredentialUnavailable('Vault response exceeds limit')
+                    if response.status_code!=200: raise CredentialUnavailable('Vault secret unavailable')
+                    value=json.loads(raw,object_pairs_hook=_pairs)
+            if generation!=self._generation: raise CredentialUnavailable('Vault authorization rotated during read')
+            data=value['data']; metadata=data['metadata']
+            if metadata.get('destroyed') is not False or metadata.get('deletion_time') not in ('',None):
+                raise CredentialUnavailable('Vault secret version is unavailable')
+            return CredentialMaterial(data['data']['token'],metadata['version'])
+        except (httpx.HTTPError,ValueError,TypeError,KeyError,TimeoutError,UnicodeError):
+            raise CredentialUnavailable('Vault secret unavailable') from None
