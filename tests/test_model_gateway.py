@@ -82,7 +82,8 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls, [])
 
     async def test_invalid_or_secret_responses_do_not_emit_success_events(self):
-        for result in ({"text":""}, {"text":"ghp_" + "A" * 36}, {"text":"ok", "usage":{"prompt_tokens":True, "completion_tokens":1}}):
+        for result in ({"text":""}, {"text":"ghp_" + "A" * 36}, {"text":"\x00" * 100000},
+                       {"text":"ok", "usage":{"prompt_tokens":True, "completion_tokens":1}}):
             self.client.result = result
             with self.assertRaises(GatewayUnavailable):
                 await self.gateway.complete(self.writer, "project", "local-model", self.messages)

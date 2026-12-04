@@ -195,6 +195,9 @@ class ModelGateway:
                 or any(type(value) is not int or not 0 <= value <= 10**9 for value in usage.values())):
             raise GatewayUnavailable("Invalid model usage")
         completion_id = str(uuid4())
+        response = {"completion_id":completion_id, "model_id":model_id, "text":text, "usage":usage,
+                    "billing_status":"not_accounted", "trust_level":"untrusted"}
+        if len(json.dumps(response, ensure_ascii=False).encode()) > 512 * 1024:
+            raise GatewayUnavailable("Serialized model response exceeds limit")
         await asyncio.to_thread(self._finish, principal, project_id, model_id, target, completion_id)
-        return {"completion_id":completion_id, "model_id":model_id, "text":text, "usage":usage,
-                "billing_status":"not_accounted", "trust_level":"untrusted"}
+        return response

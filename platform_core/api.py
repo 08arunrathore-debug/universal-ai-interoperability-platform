@@ -28,6 +28,8 @@ from .semantic_memory import EmbeddingUnavailable, SemanticMemory
 from .project_admin import ProjectAdministration
 from .model_gateway import GatewayUnavailable, ModelGateway
 from .agent_registry import AgentRegistry
+from .task_store import TaskStore
+from .task_runner import LocalTaskRunner
 
 
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
@@ -76,16 +78,36 @@ class CompletionWrite(BaseModel):
     max_tokens: Annotated[int, Strict()] = 256
 
 
-class ArtifactWrite(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    title: str
-    content_base64: str
-
-
 class ContextReference(BaseModel):
     model_config = ConfigDict(extra="forbid")
     context_id: str
     version: Annotated[int, Strict()]
+
+
+class TaskWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_id: str
+    objective: str
+    idempotency_key: str
+    capabilities: list[str]
+    context_refs: list[ContextReference]
+    max_tokens: Annotated[int, Strict()] = 256
+    max_runtime_seconds: Annotated[int, Strict()] = 60
+
+
+class TaskRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: Annotated[int, Strict()]
+
+
+class TaskDecision(TaskRevision):
+    approved: Annotated[bool, Strict()]
+
+
+class ArtifactWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str
+    content_base64: str
 
 
 class HandoffWrite(BaseModel):
@@ -115,6 +137,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     if gateway is not None and (not isinstance(gateway, ModelGateway) or gateway._store is not store):
         raise ValueError("model gateway must use this context store")
     agents = AgentRegistry(gateway.registry) if gateway is not None else None
+    tasks = TaskStore(agents) if agents is not None else None
+    runner = LocalTaskRunner(tasks, gateway) if tasks is not None else None
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
 
@@ -446,5 +470,93 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid agent request") from None
+
+    async def task_principal(authorization, required_scope):
+        principal = await principal_for(authorization, required_scope)
+        if tasks is None:
+            raise HTTPException(503, "Task execution is not configured")
+        return principal
+
+    def task_error(exc):
+        if isinstance(exc, (AccessDenied, NotFound)):
+            return HTTPException(404, "Not found")
+        if isinstance(exc, Conflict):
+            return HTTPException(409, "Task state changed or idempotency conflict")
+        return HTTPException(422, "Invalid task request")
+
+    @app.post("/v1/projects/{project_id}/tasks", status_code=201)
+    async def task_submit(project_id: str, body: TaskWrite, authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.submit")
+        try:
+            return await asyncio.to_thread(tasks.submit, principal, project_id, body.agent_id, body.objective,
+                body.idempotency_key, body.capabilities, [ref.model_dump() for ref in body.context_refs],
+                max_tokens=body.max_tokens, max_runtime_seconds=body.max_runtime_seconds)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.get("/v1/projects/{project_id}/tasks")
+    async def task_list(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                         after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.read")
+        try:
+            return await asyncio.to_thread(tasks.list, principal, project_id, limit=limit, after=after)
+        except (AccessDenied, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.get("/v1/projects/{project_id}/task-events")
+    async def task_events(project_id: str, limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                           after: str | None = None, authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.read")
+        try:
+            return await asyncio.to_thread(tasks.events, principal, project_id, limit=limit, after=after)
+        except (AccessDenied, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.get("/v1/projects/{project_id}/tasks/{task_id}")
+    async def task_get(project_id: str, task_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.read")
+        try:
+            return await asyncio.to_thread(tasks.get, principal, project_id, task_id)
+        except (AccessDenied, NotFound, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/tasks/{task_id}/decision")
+    async def task_decide(project_id: str, task_id: str, body: TaskDecision,
+                           authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.approve")
+        try:
+            return await asyncio.to_thread(tasks.decide, principal, project_id, task_id, body.approved,
+                                           expected_revision=body.expected_revision)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/tasks/{task_id}/cancel")
+    async def task_cancel(project_id: str, task_id: str, body: TaskRevision,
+                           authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.cancel")
+        try:
+            return await asyncio.to_thread(tasks.cancel, principal, project_id, task_id,
+                                           expected_revision=body.expected_revision)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/tasks/{task_id}/recover")
+    async def task_recover(project_id: str, task_id: str, body: TaskRevision,
+                            authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.manage")
+        try:
+            return await asyncio.to_thread(tasks.recover_expired, principal, project_id, task_id,
+                                           expected_revision=body.expected_revision)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
+    @app.post("/v1/projects/{project_id}/tasks/{task_id}/run")
+    async def task_run(project_id: str, task_id: str, body: TaskRevision,
+                        authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.execute")
+        try:
+            return await runner.run(principal, project_id, task_id, expected_revision=body.expected_revision)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
 
     return app

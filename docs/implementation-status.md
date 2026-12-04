@@ -1,6 +1,6 @@
 # Implementation status
 
-Status reviewed on 2026-12-03 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
+Status reviewed on 2026-12-04 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
 
 ## Phase 0 — Architecture validation and proof of concept
 
@@ -54,11 +54,16 @@ Phase 2 has begun under the documented transition decision.
 |---|---|
 | P2.01–P2.02 | Partial: [local LiteLLM gateway and project model registry](phase2-model-gateway.md), optional authenticated API, pinned local deployments, bounded credential-free worker and a real local inference smoke test. Paid providers, billing and production gateway controls are not implemented. |
 | P2.03 | Partial: trusted [agent descriptors](phase2-model-gateway.md#agent-capability-registry) bind project-scoped IDs to registered local models and explicit text-generation capabilities, with paginated authenticated inventory and current enablement checks. Workload authentication and executable capabilities remain outside this registry. |
-| P2.04–P2.07 | Temporal orchestration, LangGraph coordinator, durable TaskEnvelope lifecycle, event bus and transactional outbox |
-| P2.08–P2.13 | Agent delegation API, A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
-| P2.14–P2.18 | Human approvals, isolated coding runtime, cancellation and retries, cost reservation and reconciliation, execution dashboard |
+| P2.04–P2.05 | Not implemented: Temporal orchestration and LangGraph coordinator. The local task store below is a prerequisite, not a substitute. |
+| P2.06–P2.07 | Partial: [durable local text tasks and transactional outbox](phase2-tasks.md) with schema-compatible envelopes, scoped idempotency, pinned references, current authorization, claim fencing and at-least-once publication. No distributed broker or Temporal integration yet. |
+| P2.08 | Partial: authenticated [local text-task API](phase2-tasks.md#api) with submission, approval, execution, cancellation, retrieval and events. No autonomous delegation/fan-out. |
+| P2.09–P2.13 | Not implemented: A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
+| P2.14 | Partial: explicit authenticated approval decisions and recorded approver; not human-presence attestation or separation-of-duties policy. |
+| P2.15 | Not implemented: isolated coding runtime. The local SDK child is not an OS sandbox. |
+| P2.16 | Partial: revision-checked cancellation, claim fencing, runtime limits and explicit expired/unknown-outcome recovery. No automatic inference retries. |
+| P2.17–P2.18 | Not implemented: cost reservation/reconciliation and agent execution dashboard |
 
-The [TaskEnvelope schema](../contracts/task-envelope.schema.json) is a contract only; it is not a durable execution engine. **Exit criterion not met:** no complete multi-agent coding workflow and business automation workflow have been demonstrated with auditable identities, approvals and failure recovery. Real integrations also depend on provider access, permissions and terms.
+The [TaskEnvelope schema](../contracts/task-envelope.schema.json) is now exercised by a bounded local text-task implementation; it is not a complete multi-agent execution engine. **Exit criterion not met:** no complete multi-agent coding workflow and business automation workflow have been demonstrated with auditable identities, approvals and failure recovery. Real integrations also depend on provider access, permissions and terms.
 
 ## Phase 3 — Production hardening
 
