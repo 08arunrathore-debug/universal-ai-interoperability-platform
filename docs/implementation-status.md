@@ -59,7 +59,7 @@ Phase 2 has begun under the documented transition decision.
 | P2.08 | Partial: authenticated [local text-task API](phase2-tasks.md#api) with submission, approval, execution, cancellation, retrieval and events. No autonomous delegation/fan-out. |
 | P2.09–P2.13 | Not implemented: A2A adapter, Codex and Claude execution adapters, GitHub connector, bidirectional n8n integration |
 | P2.14 | Partial: explicit authenticated approval decisions and recorded approver; not human-presence attestation or separation-of-duties policy. |
-| P2.15 | Not implemented: isolated coding runtime. The local SDK child is not an OS sandbox. |
+| P2.15 | Partial: [Linux Bubblewrap coding runtime](phase2-coding-runtime.md) with network/PID/user namespaces, bounded temporary filesystems, scrubbed environment, process/CPU/file limits, output validation and cancellation cleanup. Real containment tests passed. Coding-task approval integration, provider execution adapters and production hardening remain outstanding. |
 | P2.16 | Partial: revision-checked cancellation, claim fencing, runtime limits and explicit expired/unknown-outcome recovery. No automatic inference retries. |
 | P2.17 | Partial: [transactional cost ledger](phase2-costs.md) reserves before execution, records local usage at zero provider cost, releases unstarted tasks and retains unknown outcomes for trusted reconciliation. Paid-provider pricing and billing verification remain deferred. |
 | P2.18 | Local text-task [execution dashboard](phase2-dashboard.md): scoped agent inventory, submission, approval/rejection, run/cancel, durable status/result and accounting inspection. Real browser-to-Ollama workflow passed. Distributed execution controls and coding/connector workflows remain outstanding. |
