@@ -525,6 +525,14 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         except (AccessDenied, NotFound, ValueError) as exc:
             raise task_error(exc) from None
 
+    @app.get("/v1/projects/{project_id}/tasks/{task_id}/cost")
+    async def task_cost(project_id: str, task_id: str, authorization: list[str] | None = Header(default=None)):
+        principal = await task_principal(authorization, "task.read")
+        try:
+            return await asyncio.to_thread(tasks.costs.get, principal, project_id, task_id)
+        except (AccessDenied, NotFound, Conflict, ValueError) as exc:
+            raise task_error(exc) from None
+
     @app.post("/v1/projects/{project_id}/tasks/{task_id}/decision")
     async def task_decide(project_id: str, task_id: str, body: TaskDecision,
                            authorization: list[str] | None = Header(default=None)):
