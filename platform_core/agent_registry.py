@@ -16,10 +16,13 @@ def _capabilities(values):
 
 
 class AgentRegistry:
-    def __init__(self, models):
+    def __init__(self, models, *, provenance=None):
         if not isinstance(models, ModelRegistry):
             raise TypeError("models must be a ModelRegistry")
         self.models, self._store = models, models._store
+        if provenance is not None and provenance._store is not self._store:
+            raise ValueError("provenance registry must share the agent store")
+        self.provenance = provenance
         with self._store._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS agents (
                 tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, agent_id TEXT NOT NULL,
@@ -65,8 +68,11 @@ class AgentRegistry:
         granted = _capabilities(json.loads(entry["capabilities"]))
         if not set(required).issubset(granted):
             raise AccessDenied("agent lacks requested capability")
-        self.models.resolve(db, principal, project_id, entry["model_id"], write=write)
+        target = self.models.resolve(db, principal, project_id, entry["model_id"], write=write)
         entry["capabilities"] = granted
+        if self.provenance is not None:
+            from .provenance import agent_descriptor
+            self.provenance.require(db,principal.tenant_id,project_id,"agent",agent_id,agent_descriptor(entry,target))
         return entry
 
     def list(self, principal, project_id, *, limit=100, after=None):

@@ -1,0 +1,2 @@
+# Ed25519 descriptor verification and local release signatures.
+cryptography>=46,<51
