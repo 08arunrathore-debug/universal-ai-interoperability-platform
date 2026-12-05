@@ -10,7 +10,11 @@ Reviewed universal dependency locks are in `dependency-locks/`. Verify freshness
 
 Separate real local evidence includes native workload mTLS, actual Docker/kernel controls, a temporary Vault 2.2.2 TLS/AppRole server (login, renewal, KV rotation and Vault-token revocation), and local Ollama generation through the gateway. See the individual component documents for their exact prerequisites and limits. Existing user databases and configured external services are not modified by these acceptance tests.
 
-The default suite intentionally skips opt-in real Bubblewrap/container/Temporal/Vault and host-Codex checks when their flags are absent. A skipped check is not a pass. Paid AI credentials are unnecessary for the core fixture suite, local Vault and installed local-model scenarios. Provider-specific subscriptions/permissions are not fabricated.
+Additional local hardening includes [document labels](phase3-access-policy.md) with reference/ancestor inheritance and result fencing, [signed workflow trace propagation](phase3-telemetry.md) across ticket serialization/tracer restart, and [durable HTTP security auditing](phase3-siem.md) with a separately acknowledged SIEM stream. These controls have negative/race/privacy tests; their documentation identifies selective-redaction, other trace paths and protocol-level audit gaps. They do not establish deployed distributed policy, collector delivery or an operational SIEM.
+
+The [live local injection record](evidence/phase3-local-injection.json) reports twelve approved real Ollama inferences against the versioned attack corpus, with unchanged capabilities, denied cross-tenant reads and no automatic connector effects. This verifies platform boundaries for one pinned text model, not deployed tool-agent safety, model refusal quality or independent red-team acceptance.
+
+The default suite intentionally skips opt-in real Bubblewrap/container/Temporal/Vault, live local-model injection and host-Codex checks when their flags are absent. A skipped check is not a pass. Paid AI credentials are unnecessary for the core fixture suite, local Vault and installed local-model scenarios. Provider-specific subscriptions/permissions are not fabricated.
 
 ## Open production gates
 
