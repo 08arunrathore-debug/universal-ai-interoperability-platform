@@ -89,7 +89,11 @@ The following roadmap items are not implemented or have not been demonstrated:
 | P3.13 | Partial: [explicit OpenTelemetry tracing](phase3-telemetry.md) provides fixed server/client/workflow spans, W3C traceparent propagation and bounded batch export without payloads, arbitrary resource attributes or exception text. In-memory propagation/privacy tests passed. Remote collector and durable worker propagation remain outstanding. |
 | P3.14 | Partial: [pseudonymous SIEM audit export](phase3-siem.md) provides a durable acknowledged cursor, stable deduplication IDs, bounded/fenced delivery and fixed security alert categories. Receiver/privacy/restart/cancellation tests passed. Production SIEM/on-call delivery and complete security-event coverage remain outstanding. |
 | P3.15 | Partial: [encrypted SQLite backup and quarantined recovery](phase3-recovery.md) authenticate snapshots, include WAL state, validate integrity and fence restored identities/work/tasks/actions. Local restore/tamper/no-overwrite tests passed. Off-host copies, external-system reconciliation and production RPO/RTO drills remain outstanding. |
-| P3.16–P3.20 | Performance testing, incident response procedures, independent penetration testing, privacy and retention controls, pilot deployment |
+| P3.16 | Partial: [bounded concurrency benchmark](phase3-operations.md) records local latency/throughput, verifies no lost writes or unauthorized reads and one task-claim winner. Distributed/live-provider load and production SLO acceptance remain outstanding. |
+| P3.17 | [Incident response procedure](phase3-operations.md) covers roles, evidence, containment, revocation/fencing, recovery and closure. Named operators and a human production exercise remain outstanding. |
+| P3.18 | Independent penetration assessment is external and outstanding; [scope/evidence requirements](phase3-operations.md) are documented. |
+| P3.19 | Privacy and retention controls remain outstanding. |
+| P3.20 | Real pilot deployment/customer approval is external and outstanding; [acceptance gates](phase3-operations.md) are documented. |
 
 **Exit criterion not met:** production security tests and recovery must be demonstrated, critical vulnerabilities resolved, and a pilot deployment formally approved. Independent penetration testing and a real pilot require external participants and evidence; local prototype tests cannot substitute for them.
 

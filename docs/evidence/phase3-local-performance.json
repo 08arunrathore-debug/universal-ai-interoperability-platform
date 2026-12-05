@@ -1,0 +1,19 @@
+{
+  "checks": {
+    "claim_winners": 1,
+    "lost_writes": 0,
+    "unauthorized_reads": 0
+  },
+  "elapsed_seconds": 1.051,
+  "latency_ms": {
+    "mean": 16.132,
+    "p50": 4.547,
+    "p95": 58.275,
+    "p99": 232.362
+  },
+  "operations": 500,
+  "operations_per_second": 475.7,
+  "python": "3.14.4",
+  "schema": "uaip.benchmark.v1",
+  "workers": 8
+}
