@@ -5,7 +5,7 @@ from functools import wraps
 import inspect
 
 _provider=None
-_OPERATIONS=frozenset({'http.request','task.run','model.complete','action.run','connector.request','vault.read','oauth.introspect'})
+_OPERATIONS=frozenset({'http.request','task.run','model.complete','action.run','connector.request','vault.read','oauth.introspect','oauth.exchange'})
 
 
 def configure(exporter,*,batch=True):
@@ -35,7 +35,7 @@ def span(operation,*,parent=None):
         yield None; return
     from opentelemetry.trace import SpanKind,Status,StatusCode
     tracer=_provider.get_tracer('platform_core')
-    kind=SpanKind.SERVER if operation=='http.request' else SpanKind.CLIENT if operation in ('connector.request','vault.read','oauth.introspect') else SpanKind.INTERNAL
+    kind=SpanKind.SERVER if operation=='http.request' else SpanKind.CLIENT if operation in ('connector.request','vault.read','oauth.introspect','oauth.exchange') else SpanKind.INTERNAL
     with tracer.start_as_current_span(operation,context=parent,kind=kind,record_exception=False,set_status_on_exception=False) as current:
         try:
             yield current

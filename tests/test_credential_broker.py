@@ -99,3 +99,16 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         with patch('platform_core.credential_broker.time',SimpleNamespace(monotonic=clock)):
             with self.assertRaises(AccessDenied): await self.broker.revalidate(execution,lease)
         self.assertEqual(clock.call_count,2)
+
+    async def test_json_escaped_credential_echo_is_rejected_before_persistence(self):
+        from unittest.mock import AsyncMock
+        from platform_core.credential_broker import CredentialMaterial
+        secret='fixture-private-"quoted\\credential'
+        self.provider.read=AsyncMock(return_value=CredentialMaterial(secret,1))
+        class Echo:
+            def validate(self,payload): pass
+            async def execute(self,payload): return {'text':secret}
+        self.handler.factory=lambda token:Echo()
+        with self.assertRaises(CredentialUnavailable): await self.run_action('escaped-echo')
+        self.assertNotIn(secret.encode(),Path(self.store.path).read_bytes())
+        self.assertNotIn(json.dumps(secret)[1:-1].encode(),Path(self.store.path).read_bytes())

@@ -116,7 +116,9 @@ class CredentialBroker:
         provider=self.providers.get(binding['provider_id'])
         if provider is None: raise CredentialUnavailable('credential provider unavailable')
         try:
-            async with asyncio.timeout(10): material=await provider.read(binding['reference'])
+            async with asyncio.timeout(10):
+                authorized=getattr(provider,'read_authorized',None)
+                material=await authorized(binding['reference'],execution) if callable(authorized) else await provider.read(binding['reference'])
         except Exception:
             raise CredentialUnavailable('credential provider unavailable') from None
         if not isinstance(material,CredentialMaterial): raise CredentialUnavailable('invalid credential provider response')
@@ -157,7 +159,9 @@ class BrokeredConnector:
         await self.broker.revalidate(execution,lease)
         try:
             result=await connector.execute(payload)
-            if lease.material.secret in json.dumps(result,ensure_ascii=False):
+            serialized=json.dumps(result,ensure_ascii=False,allow_nan=False)
+            escaped=json.dumps(lease.material.secret,ensure_ascii=False)[1:-1]
+            if lease.material.secret in serialized or escaped in serialized:
                 raise CredentialUnavailable('connector returned credential material')
             return result
         except Exception:
