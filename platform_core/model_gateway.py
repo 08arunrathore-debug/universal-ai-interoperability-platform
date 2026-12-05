@@ -155,12 +155,19 @@ class ModelGateway:
             db.execute("BEGIN")
             return self.registry.resolve(db, principal, project_id, model_id, write=True)
 
-    def _finish(self, principal, project_id, model_id, target, completion_id):
+    def _check_inputs(self,principal,project_id,*values):
+        with self._store._connect() as db:
+            db.execute("BEGIN")
+            self._store._authorize(db,principal,project_id,write=True,operation="model.execute")
+            self._store._check_content(db,principal,project_id,*values)
+
+    def _finish(self, principal, project_id, model_id, target, completion_id, text):
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = self.registry.resolve(db, principal, project_id, model_id, write=True)
             if current != target:
                 raise GatewayUnavailable("Model deployment changed")
+            self._store._check_content(db,principal,project_id,text)
             self._store._audit(db, principal, project_id, "model.complete", completion_id)
 
     async def complete(self, principal, project_id, model_id, messages, *, max_tokens=256):
@@ -178,7 +185,7 @@ class ModelGateway:
         target = await asyncio.to_thread(self._target, principal, project_id, model_id)
         if max_tokens > target.max_tokens:
             raise ValueError("requested output exceeds deployment limit")
-        check_content(*(message["content"] for message in validated))
+        await asyncio.to_thread(self._check_inputs,principal,project_id,*(message["content"] for message in validated))
         if self._slots.locked():
             raise GatewayUnavailable("Local model gateway is busy")
         async with self._slots:
@@ -199,5 +206,5 @@ class ModelGateway:
                     "billing_status":"not_accounted", "trust_level":"untrusted"}
         if len(json.dumps(response, ensure_ascii=False).encode()) > 512 * 1024:
             raise GatewayUnavailable("Serialized model response exceeds limit")
-        await asyncio.to_thread(self._finish, principal, project_id, model_id, target, completion_id)
+        await asyncio.to_thread(self._finish, principal, project_id, model_id, target, completion_id, text)
         return response

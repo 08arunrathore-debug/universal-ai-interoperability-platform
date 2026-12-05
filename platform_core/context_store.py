@@ -106,6 +106,11 @@ class ContextStore:
                     permissions TEXT NOT NULL,subject_types TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
                     PRIMARY KEY(tenant_id,project_id),FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
                 );
+                CREATE TABLE IF NOT EXISTS project_dlp_policies (
+                    tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,personal_data INTEGER NOT NULL CHECK(personal_data IN (0,1)),
+                    revision INTEGER NOT NULL CHECK(revision>0),PRIMARY KEY(tenant_id,project_id),
+                    FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
+                );
                 CREATE TABLE IF NOT EXISTS contexts (
                     tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, context_id TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, project_id, context_id),
@@ -230,6 +235,12 @@ class ContextStore:
         enforce_project_policy(db,principal,project_id,operation or ("write" if write else "read"),row['role'])
 
     @staticmethod
+    def _check_content(db,principal,project_id,*values):
+        row=db.execute('SELECT personal_data FROM project_dlp_policies WHERE tenant_id=? AND project_id=?',
+                       (principal.tenant_id,project_id)).fetchone()
+        check_content(*values,personal_data=bool(row and row['personal_data']))
+
+    @staticmethod
     def _audit(db, principal, project_id, operation, resource_id=None, resource_version=None):
         """Write fixed-operation metadata to the caller's transaction, never payloads."""
         db.execute("""INSERT INTO audit_events
@@ -284,7 +295,7 @@ class ContextStore:
             db.execute("BEGIN IMMEDIATE")
             self._authorize(db, principal, project_id, write=True,operation='context.write')
             tenant = principal.tenant_id
-            check_content(summary, content)
+            self._check_content(db,principal,project_id,summary,content)
             if context_id is None:
                 context_id = str(uuid4())
                 db.execute("INSERT INTO contexts VALUES (?, ?, ?)", (tenant, project_id, context_id))

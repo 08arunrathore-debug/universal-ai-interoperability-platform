@@ -126,7 +126,7 @@ class TaskStore:
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._store._authorize(db, principal, project_id, write=True,operation='task.submit')
-            check_content(objective, idempotency_key)
+            self._store._check_content(db,principal,project_id,objective,idempotency_key)
             existing = db.execute("""SELECT * FROM tasks WHERE tenant_id=? AND project_id=?
                 AND requested_by=? AND idempotency_key=?""",
                 (principal.tenant_id, project_id, principal.user_id, idempotency_key)).fetchone()
@@ -298,6 +298,9 @@ class TaskStore:
                 self.agents.resolve(db, principal, project_id, envelope["target_agent"], envelope["allowed_capabilities"], write=True)
             except (AccessDenied, NotFound):
                 result, error_code = None, "authorization_revoked"
+            if result is not None:
+                try: self._store._check_content(db,principal,project_id,json.dumps(result,ensure_ascii=False))
+                except ValueError: result,error_code=None,'execution_failed'
             if result is not None and time.time() > row["deadline"]:
                 result, error_code = None, "runtime_expired"
             status = "completed" if result is not None and error_code is None else "failed"

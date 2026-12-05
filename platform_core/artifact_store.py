@@ -50,7 +50,7 @@ class ArtifactStore:
         with self._contexts._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._contexts._authorize(db, principal, project_id, write=True,operation='artifact.write')
-            check_content(title, content)
+            self._contexts._check_content(db,principal,project_id,title,content)
             artifact = {
                 "tenant_id": principal.tenant_id,
                 "project_id": project_id,
