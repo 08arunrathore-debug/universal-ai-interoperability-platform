@@ -92,7 +92,7 @@ The following roadmap items are not implemented or have not been demonstrated:
 | P3.16 | Partial: [bounded concurrency benchmark](phase3-operations.md) records local latency/throughput, verifies no lost writes or unauthorized reads and one task-claim winner. Distributed/live-provider load and production SLO acceptance remain outstanding. |
 | P3.17 | [Incident response procedure](phase3-operations.md) covers roles, evidence, containment, revocation/fencing, recovery and closure. Named operators and a human production exercise remain outstanding. |
 | P3.18 | Independent penetration assessment is external and outstanding; [scope/evidence requirements](phase3-operations.md) are documented. |
-| P3.19 | Privacy and retention controls remain outstanding. |
+| P3.19 | Partial: [archived-project retention](phase3-retention.md) enforces quiescence, archival access denial, CAS/age/hold gates, dry-run and atomic project-scoped logical purge with retained audit/tombstone metadata. Isolation/rollback/FK tests passed. Global identities/audits, backups/physical erasure and organization-specific acceptance remain outstanding. |
 | P3.20 | Real pilot deployment/customer approval is external and outstanding; [acceptance gates](phase3-operations.md) are documented. |
 
 **Exit criterion not met:** production security tests and recovery must be demonstrated, critical vulnerabilities resolved, and a pilot deployment formally approved. Independent penetration testing and a real pilot require external participants and evidence; local prototype tests cannot substitute for them.

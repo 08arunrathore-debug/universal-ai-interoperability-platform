@@ -116,3 +116,11 @@ For a real local planner → reviewer → approved sandbox coding scenario with 
 ```
 
 See [delegation](docs/phase2-delegation.md), [coding runtime](docs/phase2-coding-runtime.md), [approvals](docs/phase2-approved-actions.md), [connectors](docs/phase2-connectors.md), [A2A](docs/phase2-a2a.md) and the [remaining Phase 2 work](docs/implementation-status.md). Codex/Claude provider workers and live business integrations are not operationally verified; local scenarios do not establish production readiness.
+
+### Phase 3 security and operations
+
+Implemented local controls and their deployment limits are tracked in the [Phase 3 status](docs/implementation-status.md). Start with [enterprise serving](docs/phase3-enterprise-sso.md), [deprovisioning](docs/phase3-deprovisioning.md), [credential/Vault composition](docs/phase3-credential-broker.md), [RBAC/ABAC](docs/phase3-access-policy.md) and [workload mTLS](docs/phase3-workload-identities.md).
+
+Worker and data controls include [container isolation](docs/phase3-container-isolation.md), [egress](docs/phase3-egress.md), [signed descriptors](docs/phase3-provenance.md), [dependency/source attestations](docs/phase3-supply-chain.md), [DLP](docs/phase3-dlp.md) and [injection evaluation](docs/phase3-injection-evaluation.md). Operators can configure [tracing](docs/phase3-telemetry.md), [SIEM delivery](docs/phase3-siem.md), [encrypted recovery](docs/phase3-recovery.md) and [archived-project retention](docs/phase3-retention.md).
+
+Run the key-free local concurrency check with `.venv/bin/python scripts/benchmark_platform.py`. Follow the [incident, independent assessment and pilot acceptance procedures](docs/phase3-operations.md) before production. Local tests and successful CI do not complete those external acceptance gates.
