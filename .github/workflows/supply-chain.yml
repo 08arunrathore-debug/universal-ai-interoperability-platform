@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install --upgrade pip==26.2
-      - run: python -m pip install -r requirements-dev.txt -r requirements-gateway.txt -r requirements-orchestration.txt -r requirements-workloads.txt pip-audit==2.10.1
+      - run: python -m pip install -r requirements-dev.txt -r requirements-gateway.txt -r requirements-orchestration.txt -r requirements-workloads.txt -r requirements-telemetry.txt pip-audit==2.10.1
       - run: python -m pip_audit --local --strict --format cyclonedx-json --output dependency-sbom.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

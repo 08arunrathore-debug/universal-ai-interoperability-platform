@@ -3,6 +3,8 @@
 An action is claimed once. Ambiguous/interrupted effects are never auto-retried.
 Handlers are trusted operator configuration, never supplied by request payloads.
 """
+from .telemetry import observed, trace_headers
+
 import asyncio
 import hashlib
 import json
@@ -100,6 +102,7 @@ class ApprovedActions:
                     _timestamp(),principal.tenant_id,project,row['action_id']))
         self._store._audit(db,principal,project,'action.'+status,row['action_id'],row['revision']+1)
 
+    @observed('action.run')
     async def run(self, principal, project_id, action_id, *, expected_revision):
         _revision(expected_revision)
         # SQLite work is small and serial; no lock is held across an external call.
