@@ -165,6 +165,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     if workloads is not None:
         from .workload_identity import WorkloadMiddleware
         app.add_middleware(WorkloadMiddleware,registry=workloads)
+    from .http_audit import HTTPAuditMiddleware
+    app.add_middleware(HTTPAuditMiddleware, store=store)
 
     setup_files = Path(__file__).with_name("static")
     setup_headers = {
@@ -220,6 +222,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             from .workload_identity import workload_required,require_matching_workload
             if workloads is not None or await asyncio.to_thread(workload_required,store,principal):
                 require_matching_workload(principal)
+            from .http_audit import verified_actor
+            verified_actor(principal)
             return principal
         except (IdentityNotMapped, ValueError, AccessDenied):
             raise HTTPException(403, "Access denied") from None
