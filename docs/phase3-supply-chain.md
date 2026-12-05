@@ -1,0 +1,20 @@
+# Phase 3 dependency audit and source attestations
+
+The dependency-audit workflow installs the base/dev and optional workload, gateway and orchestration requirements into a fresh Python environment, then runs pinned `pip-audit` with strict collection. Known vulnerabilities fail the job; no advisory IDs are ignored. A CycloneDX dependency SBOM/report is retained even when the audit fails. All referenced GitHub actions are pinned to full upstream commit IDs.
+
+The main-branch source-bundle workflow first runs that audit, builds a deterministic gzip/tar from the committed Git tree and generates a release manifest containing the commit and SHA-256. The bundle excludes untracked files, dirty edits and Git metadata. Committed files still require secret review. The workflow uses GitHub OIDC and the upstream build-provenance attestation action, with signing permissions limited to the main-branch release job. PR jobs receive no signing permission. No signing private key or AI credential is required.
+
+Download the bundle from the successful **Attested source bundle** workflow run, then verify its GitHub attestation before use:
+
+```sh
+gh attestation verify uaip-source.tar.gz \
+  --repo 08arunrathore-debug/universal-ai-interoperability-platform
+```
+
+Check the verified source repository, commit and workflow identity against the intended reviewed release. Compare the manifest digest locally; a standalone checksum is not proof of authenticity. The manifest itself is not separately attested: the signed subject is the source archive. Treat any failed/missing audit or attestation as a release failure.
+
+Local bundle tests verify byte-for-byte reproducibility, committed-source selection, runtime-file exclusion and refusal to overwrite an existing artifact. The audit tool is installed in an isolated temporary environment; it does not modify the project runtime environment.
+
+P3.10 remains partial until a successful main-branch attestation is observed. This delivers an attested source artifact, not a packaged production application/container. Dependency versions remain partly ranged, advisory databases change, and Python dependency scanning does not inspect OS/container packages or prove absence of vulnerabilities. Production image scanning, reproducible dependency locks, deployment policy verification and independent acceptance remain outstanding.
+
+Upstream mechanisms: [pip-audit](https://github.com/pypa/pip-audit), [GitHub build provenance action](https://github.com/actions/attest-build-provenance), [GitHub artifact attestation verification](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds).
