@@ -12,15 +12,22 @@ from .context_store import Conflict,_identifier
 from .egress import EgressTransport,networks
 
 _ALERTS={'identity.suspended':('high','identity'),'provenance.key_revoked':('high','supply-chain'),
-         'action.unknown':('high','ambiguous-effect'),'task.failed':('medium','workflow-failure')}
+         'action.unknown':('high','ambiguous-effect'),'task.failed':('medium','workflow-failure'),
+         'http.authentication_failed':('medium','authentication'),'http.access_denied':('medium','authorization'),
+         'http.service_failed':('medium','service-failure')}
 
 
 class DeliveryUnavailable(Exception): pass
 
 
 class AuditSIEM:
-    def __init__(self,store,exporter_id,endpoint,token,pseudonym_key,*,allowed_networks=(),transport=None):
+    def __init__(self,store,exporter_id,endpoint,token,pseudonym_key,*,allowed_networks=(),transport=None,stream='audit'):
         _identifier(exporter_id,'exporter_id')
+        if stream not in ('audit','security'): raise ValueError('fixed audit or security stream required')
+        self._table='audit_events' if stream=='audit' else 'security_events'
+        if stream=='security':
+            from .http_audit import SecurityEvents
+            SecurityEvents(store)
         if (not isinstance(token,str) or not 16<=len(token)<=8192 or any(ord(c)<33 or ord(c)>126 for c in token)
                 or not isinstance(pseudonym_key,bytes) or len(pseudonym_key)!=32):
             raise ValueError('explicit private SIEM credential and 32-byte pseudonym key required')
@@ -37,7 +44,9 @@ class AuditSIEM:
         with store._connect() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS siem_delivery (
                 exporter_id TEXT PRIMARY KEY,seq INTEGER NOT NULL,claim TEXT,expires REAL,binding TEXT NOT NULL)''')
-            binding=hashlib.sha256(json.dumps([endpoint,hashlib.sha256(pseudonym_key).hexdigest(),self._networks],sort_keys=True).encode()).hexdigest()
+            binding_parts=[endpoint,hashlib.sha256(pseudonym_key).hexdigest(),self._networks]
+            if stream=='security': binding_parts.append('security')
+            binding=hashlib.sha256(json.dumps(binding_parts,sort_keys=True).encode()).hexdigest()
             db.execute('INSERT OR IGNORE INTO siem_delivery VALUES (?,0,NULL,NULL,?)',(exporter_id,binding))
             if db.execute('SELECT binding FROM siem_delivery WHERE exporter_id=?',(exporter_id,)).fetchone()[0]!=binding:
                 raise ValueError('SIEM identity is bound to its destination and pseudonym key')
@@ -49,10 +58,13 @@ class AuditSIEM:
     def _event(self,row):
         event={'schema':'uaip.siem.v1','event_id':self._id('event',row['event_id']),
                'tenant':self._id('tenant',row['tenant_id']),
-               'project':self._id('project',row['tenant_id']+'\0'+row['project_id']),
-               'actor':self._id('actor',row['tenant_id']+'\0'+row['actor_id']),
+               'project':self._id('project',row['tenant_id']+'\0'+row['project_id']) if row['project_id'] is not None else None,
+               'actor':self._id('actor',row['tenant_id']+'\0'+row['actor_id']) if row['actor_id'] is not None else None,
                'resource':self._id('resource',row['tenant_id']+'\0'+row['project_id']+'\0'+row['resource_id']) if row['resource_id'] is not None else None,
                'operation':row['operation'],'outcome':row['outcome'],'created_at':row['created_at']}
+        if self._table=='security_events':
+            event.update(schema='uaip.siem.security.v1',request_id=self._id('request',row['request_id']),
+                         method=row['method'],status=row['status'])
         if row['operation'] in _ALERTS:
             severity,category=_ALERTS[row['operation']]; event['alert']={'severity':severity,'category':category}
         return event
@@ -64,7 +76,7 @@ class AuditSIEM:
             db.execute('BEGIN IMMEDIATE')
             state=db.execute('SELECT * FROM siem_delivery WHERE exporter_id=?',(self.exporter,)).fetchone()
             if state['claim'] is not None and state['expires']>time.time(): raise Conflict('SIEM exporter busy')
-            rows=db.execute('SELECT * FROM audit_events WHERE seq>? ORDER BY seq LIMIT ?',(state['seq'],limit)).fetchall()
+            rows=db.execute('SELECT * FROM '+self._table+' WHERE seq>? ORDER BY seq LIMIT ?',(state['seq'],limit)).fetchall()
             if not rows: return 0
             db.execute('UPDATE siem_delivery SET claim=?,expires=? WHERE exporter_id=?',(claim,time.time()+60,self.exporter))
             previous,last=state['seq'],rows[-1]['seq']
