@@ -8,10 +8,12 @@ import hmac
 import json
 import time
 from .context_store import _identifier
+from .telemetry import valid_traceparent
 
 class InvalidExecutionGrant(Exception):
     """The dispatch grant is malformed, forged or expired."""
 _FIELDS = {'tenant_id', 'project_id', 'user_id', 'task_id', 'revision', 'runtime_seconds'}
+_OPTIONAL = {'traceparent'}
 
 class ExecutionGrants:
 
@@ -22,8 +24,10 @@ class ExecutionGrants:
 
     @staticmethod
     def _validate(claims):
-        if not isinstance(claims, dict) or set(claims) != _FIELDS:
+        if not isinstance(claims, dict) or not _FIELDS <= set(claims) <= _FIELDS | _OPTIONAL:
             raise ValueError('invalid dispatch fields')
+        if 'traceparent' in claims and not valid_traceparent(claims['traceparent']):
+            raise ValueError('invalid dispatch trace parent')
         for name in ('tenant_id', 'project_id', 'user_id', 'task_id'):
             _identifier(claims[name], name)
         if type(claims['revision']) is not int or not 1 <= claims['revision'] < 2 ** 63 - 1:
@@ -45,9 +49,10 @@ class ExecutionGrants:
             if not isinstance(ticket, dict) or set(ticket) != {'claims', 'signature'}:
                 raise ValueError()
             signed = ticket['claims']
-            if not isinstance(signed, dict) or set(signed) != _FIELDS | {'issued_at', 'version'}:
+            required = _FIELDS | {'issued_at', 'version'}
+            if not isinstance(signed, dict) or not required <= set(signed) <= required | _OPTIONAL:
                 raise ValueError()
-            claims = {name: signed[name] for name in _FIELDS}
+            claims = {name: signed[name] for name in _FIELDS | _OPTIONAL if name in signed}
             self._validate(claims)
             signature = ticket['signature']
             if not isinstance(signature, str) or len(signature) != 64 or (not signature.isascii()):

@@ -36,3 +36,16 @@ class ExecutionGrantTests(unittest.TestCase):
                 self.grants.verify(malformed)
         with self.assertRaises(ValueError):
             ExecutionGrants(b'short')
+
+    def test_optional_trace_context_is_strict_bounded_and_signed(self):
+        parent = '00-' + 'a' * 32 + '-' + '2' * 16 + '-01'
+        claims = {**self.claims, 'traceparent': parent}
+        ticket = self.grants.issue(claims)
+        self.assertEqual(self.grants.verify(ticket), claims)
+        ticket['claims']['traceparent'] = parent.replace('a', '3')
+        with self.assertRaises(InvalidExecutionGrant): self.grants.verify(ticket)
+        for value in (None, '', parent.upper(), parent + 'x', parent.replace('00-', '01-', 1),
+                      parent.replace('a' * 32, '0' * 32), parent.replace('2' * 16, '0' * 16)):
+            with self.assertRaises(ValueError): self.grants.issue({**self.claims, 'traceparent': value})
+        for field in ('baggage', 'tracestate', 'authorization'):
+            with self.assertRaises(ValueError): self.grants.issue({**claims, field: 'private'})
