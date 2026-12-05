@@ -67,7 +67,9 @@ class HandoffStore:
             self.context_store._authorize(db, principal, project_id, write=True,operation='handoff.write')
             self.context_store._check_content(db,principal,project_id,summary,instructions)
             tenant = principal.tenant_id
+            from .document_policy import enforce
             for context_id, version in refs:
+                enforce(db, principal, project_id, 'context', context_id)
                 exists = db.execute("""SELECT 1 FROM context_revisions
                     WHERE tenant_id=? AND project_id=? AND context_id=? AND version=?""",
                     (tenant, project_id, context_id, version)).fetchone()
@@ -93,6 +95,8 @@ class HandoffStore:
         with self.context_store._connect() as db:
             db.execute("BEGIN")
             self.context_store._authorize(db, principal, project_id,operation='handoff.read')
+            from .document_policy import enforce
+            enforce(db, principal, project_id, 'handoff', handoff_id)
             row = db.execute("""SELECT * FROM handoffs
                 WHERE tenant_id=? AND project_id=? AND handoff_id=?""",
                 (principal.tenant_id, project_id, handoff_id)).fetchone()
@@ -124,7 +128,7 @@ class HandoffStore:
             predicate = ""
             if cursor is not None:
                 anchor = db.execute("""SELECT created_at FROM handoffs
-                    WHERE tenant_id=? AND project_id=? AND handoff_id=?""",
+                    WHERE tenant_id=? AND project_id=? AND handoff_id=? AND document_visible('handoff',tenant_id,project_id,handoff_id)""",
                     (*args, cursor)).fetchone()
                 if anchor is None:
                     raise ValueError("invalid cursor")
@@ -132,7 +136,7 @@ class HandoffStore:
                 args.extend((anchor["created_at"], anchor["created_at"], cursor))
             args.append(limit + 1)
             rows = db.execute("""SELECT tenant_id, project_id, handoff_id, author, summary,
-                    created_at FROM handoffs WHERE tenant_id=? AND project_id=?"""
+                    created_at FROM handoffs WHERE tenant_id=? AND project_id=? AND document_visible('handoff',tenant_id,project_id,handoff_id)"""
                 + predicate + " ORDER BY created_at DESC, handoff_id DESC LIMIT ?", args).fetchall()
             items = [dict(row) for row in rows[:limit]]
             return {"items": items, "next_cursor": items[-1]["handoff_id"] if len(rows) > limit else None}

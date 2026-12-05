@@ -5,7 +5,7 @@ attributes and defaults to deny; exact operation rules override the wildcard.
 """
 import json
 
-from .context_store import AccessDenied,Conflict,Principal,_identifier
+from .context_store import AccessDenied,Conflict,NotFound,Principal,_identifier
 
 _LEVELS={'public':0,'internal':1,'confidential':2,'restricted':3}
 
@@ -76,11 +76,14 @@ def main():
     from .enterprise_sso import _pairs
     from .identity_cli import AdminError,_existing_private_path,_require_schema
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['set-subject','set-project'])
+    parser.add_argument('command',choices=['set-subject','set-project','set-document'])
     parser.add_argument('--db',required=True); parser.add_argument('--tenant',required=True)
     parser.add_argument('--user'); parser.add_argument('--clearance',choices=list(_LEVELS))
     parser.add_argument('--subject-type',choices=['human','service'])
     parser.add_argument('--project'); parser.add_argument('--policy-file')
+    parser.add_argument('--kind',choices=['context','artifact','handoff'])
+    parser.add_argument('--resource'); parser.add_argument('--classification',choices=list(_LEVELS))
+    parser.add_argument('--expected-revision',type=int)
     args=parser.parse_args()
     try:
         path=_existing_private_path(args.db)
@@ -89,6 +92,10 @@ def main():
         policy=AccessPolicy(ContextStore(path))
         if args.command=='set-subject':
             policy.set_subject(args.tenant,args.user,clearance=args.clearance,subject_type=args.subject_type)
+        elif args.command=='set-document':
+            from .document_policy import DocumentPolicy
+            DocumentPolicy(policy._store).set_label(args.tenant,args.project,args.kind,args.resource,
+                classification=args.classification,expected_revision=args.expected_revision)
         else:
             source=_existing_private_path(args.policy_file)
             with open(source,'rb') as stream: raw=stream.read(65537)
@@ -97,7 +104,7 @@ def main():
             if not isinstance(value,dict) or set(value)!={'classification','permissions','subject_types','expected_revision'}:
                 raise ValueError('invalid policy fields')
             policy.set_project(args.tenant,args.project,**value)
-    except (AdminError,ValueError,TypeError,Conflict,sqlite3.Error,OSError):
+    except (AdminError,ValueError,TypeError,Conflict,NotFound,sqlite3.Error,OSError):
         parser.exit(2,'Unable to update private access policy safely; check inputs and expected revision\n')
     print('Access policy updated; existing membership and suspension rules remain authoritative.')
 

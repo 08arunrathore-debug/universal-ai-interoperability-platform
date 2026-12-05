@@ -140,6 +140,8 @@ class SemanticMemory:
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._store._authorize(db, principal, project_id, write=True,operation='context.write')
+            from .document_policy import enforce
+            enforce(db, principal, project_id, 'context', context_id)
             latest = db.execute("""SELECT MAX(version) FROM context_revisions
                 WHERE tenant_id=? AND project_id=? AND context_id=?""",
                 (principal.tenant_id, project_id, context_id)).fetchone()[0]
@@ -171,6 +173,7 @@ class SemanticMemory:
                 JOIN context_revisions r ON r.tenant_id=s.tenant_id AND r.project_id=s.project_id
                     AND r.context_id=s.context_id AND r.version=s.version
                 WHERE s.tenant_id=? AND s.project_id=? AND s.fingerprint=?
+                AND document_visible('context',s.tenant_id,s.project_id,s.context_id)
                 AND s.version=(SELECT MAX(v.version) FROM context_revisions v WHERE v.tenant_id=s.tenant_id
                     AND v.project_id=s.project_id AND v.context_id=s.context_id)
                 LIMIT 10001""", (principal.tenant_id, project_id, self.fingerprint)).fetchall()

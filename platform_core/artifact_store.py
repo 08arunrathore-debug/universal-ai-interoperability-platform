@@ -74,6 +74,8 @@ class ArtifactStore:
         with self._contexts._connect() as db:
             db.execute("BEGIN")
             self._contexts._authorize(db, principal, project_id,operation='artifact.read')
+            from .document_policy import enforce
+            enforce(db, principal, project_id, 'artifact', artifact_id)
             row = db.execute("""SELECT * FROM artifacts
                 WHERE tenant_id=? AND project_id=? AND artifact_id=?""",
                 (principal.tenant_id, project_id, artifact_id)).fetchone()
@@ -102,7 +104,7 @@ class ArtifactStore:
             predicate = ""
             if cursor is not None:
                 anchor = db.execute("""SELECT created_at FROM artifacts
-                    WHERE tenant_id=? AND project_id=? AND artifact_id=?""",
+                    WHERE tenant_id=? AND project_id=? AND artifact_id=? AND document_visible('artifact',tenant_id,project_id,artifact_id)""",
                     (*args, cursor)).fetchone()
                 if anchor is None:
                     raise ValueError("invalid cursor")
@@ -110,7 +112,7 @@ class ArtifactStore:
                 args.extend((anchor["created_at"], anchor["created_at"], cursor))
             args.append(limit + 1)
             rows = db.execute("""SELECT tenant_id, project_id, artifact_id, author, title,
-                    content_hash, created_at FROM artifacts WHERE tenant_id=? AND project_id=?"""
+                    content_hash, created_at FROM artifacts WHERE tenant_id=? AND project_id=? AND document_visible('artifact',tenant_id,project_id,artifact_id)"""
                 + predicate + " ORDER BY created_at DESC, artifact_id DESC LIMIT ?", args).fetchall()
             items = [dict(row) for row in rows[:limit]]
             return {"items": items, "next_cursor": items[-1]["artifact_id"] if len(rows) > limit else None}
