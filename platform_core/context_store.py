@@ -111,6 +111,11 @@ class ContextStore:
                     revision INTEGER NOT NULL CHECK(revision>0),PRIMARY KEY(tenant_id,project_id),
                     FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
                 );
+                CREATE TABLE IF NOT EXISTS project_retention (
+                    tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,retention_days INTEGER NOT NULL CHECK(retention_days BETWEEN 1 AND 3650),
+                    hold INTEGER NOT NULL CHECK(hold IN (0,1)),archived_at REAL,revision INTEGER NOT NULL CHECK(revision>0),
+                    PRIMARY KEY(tenant_id,project_id),FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
+                );
                 CREATE TABLE IF NOT EXISTS contexts (
                     tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, context_id TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, project_id, context_id),
@@ -231,6 +236,9 @@ class ContextStore:
                          (principal.tenant_id, project_id, principal.user_id)).fetchone()
         if row is None or (write and row["role"] != "writer"):
             raise AccessDenied("access denied")
+        if db.execute('SELECT 1 FROM project_retention WHERE tenant_id=? AND project_id=? AND archived_at IS NOT NULL',
+                      (principal.tenant_id,project_id)).fetchone():
+            raise AccessDenied('project archived')
         from .access_policy import enforce_project_policy
         enforce_project_policy(db,principal,project_id,operation or ("write" if write else "read"),row['role'])
 
