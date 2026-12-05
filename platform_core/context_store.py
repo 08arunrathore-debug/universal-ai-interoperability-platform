@@ -106,6 +106,12 @@ class ContextStore:
                     permissions TEXT NOT NULL,subject_types TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
                     PRIMARY KEY(tenant_id,project_id),FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
                 );
+                CREATE TABLE IF NOT EXISTS document_labels (
+                    tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('context','artifact','handoff')),
+                    resource_id TEXT NOT NULL,classification INTEGER NOT NULL CHECK(classification BETWEEN 0 AND 3),
+                    revision INTEGER NOT NULL CHECK(revision>0),PRIMARY KEY(tenant_id,project_id,kind,resource_id),
+                    FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id)
+                );
                 CREATE TABLE IF NOT EXISTS project_dlp_policies (
                     tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,personal_data INTEGER NOT NULL CHECK(personal_data IN (0,1)),
                     revision INTEGER NOT NULL CHECK(revision>0),PRIMARY KEY(tenant_id,project_id),
@@ -241,6 +247,8 @@ class ContextStore:
             raise AccessDenied('project archived')
         from .access_policy import enforce_project_policy
         enforce_project_policy(db,principal,project_id,operation or ("write" if write else "read"),row['role'])
+        from .document_policy import install_filter
+        install_filter(db, principal)
 
     @staticmethod
     def _check_content(db,principal,project_id,*values):
@@ -309,6 +317,8 @@ class ContextStore:
                 db.execute("INSERT INTO contexts VALUES (?, ?, ?)", (tenant, project_id, context_id))
                 current = 0
             else:
+                from .document_policy import enforce
+                enforce(db, principal, project_id, 'context', context_id)
                 exists = db.execute("SELECT 1 FROM contexts WHERE tenant_id=? AND project_id=? AND context_id=?",
                                     (tenant, project_id, context_id)).fetchone()
                 if not exists:
@@ -336,6 +346,8 @@ class ContextStore:
         with self._connect() as db:
             db.execute("BEGIN")
             self._authorize(db, principal, project_id,operation='context.read')
+            from .document_policy import enforce
+            enforce(db, principal, project_id, 'context', context_id)
             query = """SELECT * FROM context_revisions
                        WHERE tenant_id=? AND project_id=? AND context_id=?"""
             args = [principal.tenant_id, project_id, context_id]
@@ -360,7 +372,7 @@ class ContextStore:
             self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                        r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
-                WHERE r.tenant_id=? AND r.project_id=? AND r.version=(
+                WHERE r.tenant_id=? AND r.project_id=? AND document_visible('context',r.tenant_id,r.project_id,r.context_id) AND r.version=(
                     SELECT MAX(r2.version) FROM context_revisions r2
                     WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
                 ORDER BY r.created_at DESC, r.context_id LIMIT ?""",
@@ -380,7 +392,7 @@ class ContextStore:
             self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                     r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
-                WHERE r.tenant_id=? AND r.project_id=? AND (? IS NULL OR r.context_id>?)
+                WHERE r.tenant_id=? AND r.project_id=? AND document_visible('context',r.tenant_id,r.project_id,r.context_id) AND (? IS NULL OR r.context_id>?)
                   AND r.version=(SELECT MAX(r2.version) FROM context_revisions r2
                     WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
                 ORDER BY r.context_id LIMIT ?""",
@@ -404,7 +416,7 @@ class ContextStore:
             self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                        r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
-                WHERE r.tenant_id=? AND r.project_id=? AND r.version=(
+                WHERE r.tenant_id=? AND r.project_id=? AND document_visible('context',r.tenant_id,r.project_id,r.context_id) AND r.version=(
                     SELECT MAX(r2.version) FROM context_revisions r2
                     WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
                   AND (instr(lower(r.summary), lower(?)) > 0 OR instr(lower(r.content), lower(?)) > 0)
@@ -421,7 +433,7 @@ class ContextStore:
             self._authorize(db, principal, project_id,operation='context.read')
             rows = db.execute("""SELECT r.tenant_id, r.project_id, r.context_id, r.version,
                        r.author, r.summary, r.content_hash, r.created_at FROM context_revisions r
-                WHERE r.tenant_id=? AND r.project_id=? AND (? IS NULL OR r.context_id>?)
+                WHERE r.tenant_id=? AND r.project_id=? AND document_visible('context',r.tenant_id,r.project_id,r.context_id) AND (? IS NULL OR r.context_id>?)
                   AND r.version=(SELECT MAX(r2.version) FROM context_revisions r2
                     WHERE r2.tenant_id=r.tenant_id AND r2.project_id=r.project_id AND r2.context_id=r.context_id)
                   AND (instr(lower(r.summary), lower(?)) > 0 OR instr(lower(r.content), lower(?)) > 0)

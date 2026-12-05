@@ -80,11 +80,14 @@ class TaskStore:
                 "approval_by":row["approval_by"], "result":json.loads(row["result"]) if row["result"] else None}
 
     @staticmethod
-    def _row(db, principal, project_id, task_id):
+    def _row(db, principal, project_id, task_id, *, check_documents=True):
         row = db.execute("SELECT * FROM tasks WHERE tenant_id=? AND project_id=? AND task_id=?",
                          (principal.tenant_id, project_id, task_id)).fetchone()
         if row is None:
             raise NotFound("task not found")
+        if check_documents:
+            from .document_policy import enforce
+            enforce(db, principal, project_id, 'task', task_id)
         return row
 
     def _event(self, db, principal, project_id, task_id, revision, status):
@@ -133,12 +136,16 @@ class TaskStore:
             if existing:
                 if existing["request_hash"] != digest:
                     raise Conflict("idempotency key already used for a different request")
+                from .document_policy import enforce
+                enforce(db, principal, project_id, 'task', existing['task_id'])
                 return self._record(existing)
             agent = self.agents.resolve(db, principal, project_id, agent_id, requested, write=True)
             target = self.agents.models.resolve(db, principal, project_id, agent["model_id"], write=True)
             if max_tokens > target.max_tokens:
                 raise ValueError("task exceeds deployment token limit")
+            from .document_policy import enforce
             for context_id, version in refs:
+                enforce(db, principal, project_id, 'context', context_id)
                 if not db.execute("""SELECT 1 FROM context_revisions WHERE tenant_id=? AND project_id=?
                     AND context_id=? AND version=?""", (principal.tenant_id, project_id, context_id, version)).fetchone():
                     raise NotFound("context revision not found")
@@ -200,7 +207,7 @@ class TaskStore:
             db.execute("BEGIN")
             self._store._authorize(db, principal, project_id,operation='task.read')
             rows = db.execute("""SELECT task_id, status, revision, requested_by, created_at, updated_at FROM tasks
-                WHERE tenant_id=? AND project_id=? AND task_id>? ORDER BY task_id LIMIT ?""",
+                WHERE tenant_id=? AND project_id=? AND task_id>? AND document_visible('task',tenant_id,project_id,task_id) ORDER BY task_id LIMIT ?""",
                 (principal.tenant_id, project_id, after or "", limit + 1)).fetchall()
             return self._store._page(rows, limit, "task_id")
 
@@ -287,7 +294,7 @@ class TaskStore:
             raise ValueError("invalid task result")
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = self._row(db, principal, project_id, task_id)
+            row = self._row(db, principal, project_id, task_id, check_documents=False)
             if (row["status"] != "running" or row["claim_token"] != claim_token
                     or row["requested_by"] != principal.user_id):
                 return False
@@ -295,6 +302,8 @@ class TaskStore:
             measured_result = result
             try:
                 self._store._authorize(db,principal,project_id,write=True,operation='task.execute')
+                from .document_policy import enforce
+                enforce(db, principal, project_id, 'task', task_id)
                 self.agents.resolve(db, principal, project_id, envelope["target_agent"], envelope["allowed_capabilities"], write=True)
             except (AccessDenied, NotFound):
                 result, error_code = None, "authorization_revoked"
@@ -344,6 +353,6 @@ class TaskStore:
                     raise ValueError("invalid event cursor")
                 sequence = anchor["seq"]
             rows = db.execute("""SELECT event_id, task_id, revision, status, actor_id, created_at
-                FROM task_outbox WHERE tenant_id=? AND project_id=? AND seq>? ORDER BY seq LIMIT ?""",
+                FROM task_outbox WHERE tenant_id=? AND project_id=? AND seq>? AND document_visible('task',tenant_id,project_id,task_id) ORDER BY seq LIMIT ?""",
                 (principal.tenant_id, project_id, sequence, limit + 1)).fetchall()
             return self._store._page(rows, limit, "event_id")
