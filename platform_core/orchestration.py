@@ -21,6 +21,7 @@ from .model_gateway import GatewayUnavailable
 from .task_runner import LocalTaskRunner
 from .task_store import TaskStore
 from .temporal_workflow import ApprovedLocalTaskWorkflow
+from .telemetry import observed, span, trace_headers, trace_parent
 
 class GraphState(TypedDict, total=False):
     request: dict
@@ -74,7 +75,10 @@ class TemporalTaskActivities:
             claims = self.grants.verify(ticket)
         except InvalidExecutionGrant:
             raise ApplicationError('Invalid execution authorization', non_retryable=True) from None
-        execution = asyncio.create_task(self.coordinator.run(claims))
+        async def run():
+            with span('workflow.execute', parent=trace_parent(claims.get('traceparent'))):
+                return await self.coordinator.run(claims)
+        execution = asyncio.create_task(run())
         try:
             while True:
                 activity.heartbeat({'task_id': claims['task_id']})
@@ -109,9 +113,11 @@ class TemporalTaskDispatcher:
         self.tasks, self.client, self.grants, self.task_queue = (tasks, client, grants, task_queue)
         self._store = tasks._store
 
+    @observed('workflow.dispatch')
     async def start(self, principal, project_id, task_id, *, expected_revision):
         record = await asyncio.to_thread(self.tasks.prepare, principal, project_id, task_id, expected_revision=expected_revision)
         claims = {'tenant_id': principal.tenant_id, 'project_id': project_id, 'user_id': principal.user_id, 'task_id': task_id, 'revision': expected_revision, 'runtime_seconds': record['envelope']['budget']['max_runtime_seconds']}
+        claims.update(trace_headers())
         workflow_id = 'approved-local-task-' + task_id
         state = 'accepted'
         try:
