@@ -4,6 +4,8 @@ Only trusted operators configure deployments. Client requests select registered
 IDs, never provider names, endpoints, credentials or arbitrary model parameters.
 This phase supports local Ollama text generation only, with no paid API fallback.
 """
+from .telemetry import observed, trace_headers
+
 import asyncio
 from dataclasses import dataclass
 import json
@@ -170,6 +172,7 @@ class ModelGateway:
             self._store._check_content(db,principal,project_id,text)
             self._store._audit(db, principal, project_id, "model.complete", completion_id)
 
+    @observed('model.complete')
     async def complete(self, principal, project_id, model_id, messages, *, max_tokens=256):
         if not isinstance(messages, list) or not 1 <= len(messages) <= 32:
             raise ValueError("messages must contain 1 to 32 text messages")

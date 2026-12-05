@@ -9,6 +9,8 @@ other token types are rejected. Configuration is trusted, never derived from tok
 claims or requests. No token or client secret is logged by this module.
 """
 
+from .telemetry import observed, trace_headers
+
 import asyncio
 import ipaddress
 import json
@@ -122,6 +124,7 @@ class TokenVerifier:
         self.config = config
         self._transport = transport
 
+    @observed('oauth.introspect')
     async def verify(self, token: str) -> TokenClaims:
         """Introspect one access token. Reject invalid tokens and fail closed on outages."""
         if (not isinstance(token, str) or not token or len(token) > 8192 or not token.isascii()
@@ -137,7 +140,7 @@ class TokenVerifier:
                                                  allow_loopback_http=config.allow_insecure_loopback)) as client:
                     async with client.stream("POST", config.endpoint, auth=auth,
                                              data={"token": token, "token_type_hint": "access_token"},
-                                             headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+                                             headers={**trace_headers(),"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
                         if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
                             raise IntrospectionUnavailable("introspection service unavailable")
                         body = bytearray()

@@ -1,4 +1,6 @@
 """Trusted project-bound connector handlers; no credential or URL from a job."""
+from .telemetry import observed, trace_headers
+
 import json
 import asyncio
 import re
@@ -14,12 +16,13 @@ class ConnectorUnavailable(Exception):
     pass
 
 
+@observed('connector.request')
 async def _request(method, url, *, headers, payload=None, transport=None, allowed_networks=()):
     # No inherited proxies, redirects or automatic retries. A lost response may
     # represent a committed side effect; ApprovedActions retains unknown state.
     try:
         async with asyncio.timeout(20), httpx.AsyncClient(transport=transport or EgressTransport(url, allowed_networks=allowed_networks, allow_loopback_http=True), trust_env=False, follow_redirects=False, timeout=15) as client:
-            async with client.stream(method,url,headers={**headers,'Accept-Encoding':'identity'},json=payload) as response:
+            async with client.stream(method,url,headers={**headers,**trace_headers(),'Accept-Encoding':'identity'},json=payload) as response:
                 if response.headers.get('content-encoding','identity').lower() != 'identity':
                     raise ConnectorUnavailable('encoded connector response rejected')
                 data = bytearray()

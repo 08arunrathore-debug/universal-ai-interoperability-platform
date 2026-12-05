@@ -159,6 +159,8 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
                                      or not callable(getattr(orchestrator, "status", None))):
         raise ValueError("orchestrator must use this store and provide explicit dispatch/status methods")
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
+    from .telemetry import TelemetryMiddleware
+    app.add_middleware(TelemetryMiddleware)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
     if workloads is not None:
         from .workload_identity import WorkloadMiddleware

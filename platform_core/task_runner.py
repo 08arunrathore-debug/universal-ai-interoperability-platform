@@ -1,4 +1,6 @@
 """Explicit local text-task runner; no code execution, autonomous tools or fan-out."""
+from .telemetry import observed, trace_headers
+
 import asyncio
 
 from .context_store import AccessDenied, NotFound
@@ -13,6 +15,7 @@ class LocalTaskRunner:
             raise ValueError("task store and gateway must share one context store")
         self.tasks, self.gateway = tasks, gateway
 
+    @observed('task.run')
     async def run(self, principal, project_id, task_id, *, expected_revision):
         claim = await asyncio.to_thread(self.tasks.claim, principal, project_id, task_id,
                                          expected_revision=expected_revision)

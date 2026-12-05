@@ -1,4 +1,6 @@
 """Bounded read-only Vault KV v2 token provider; no plaintext credential storage."""
+from .telemetry import observed, trace_headers
+
 import asyncio
 import json
 import re
@@ -37,6 +39,7 @@ class VaultKVProvider:
             raise ValueError('credential reference outside configured Vault prefix')
         for segment in reference.split('/'): _segment(segment)
 
+    @observed('vault.read')
     async def read(self,reference):
         if not isinstance(reference,str) or not reference.startswith(self._prefix):
             raise CredentialUnavailable('credential reference outside configured Vault prefix')
@@ -46,7 +49,7 @@ class VaultKVProvider:
             url=self._origin+'/v1/'+self._mount+'/data/'+reference
             async with asyncio.timeout(5), httpx.AsyncClient(transport=self._transport or EgressTransport(url,allowed_networks=self._networks),trust_env=False,follow_redirects=False,timeout=5) as client:
                 async with client.stream('GET',url,
-                                         headers={'X-Vault-Token':self._token,'Accept-Encoding':'identity'}) as response:
+                                         headers={**trace_headers(),'X-Vault-Token':self._token,'Accept-Encoding':'identity'}) as response:
                     if response.headers.get('content-encoding','identity').lower()!='identity':
                         raise CredentialUnavailable('encoded Vault response rejected')
                     raw=bytearray()
