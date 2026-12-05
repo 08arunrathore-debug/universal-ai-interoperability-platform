@@ -20,6 +20,8 @@ from urllib.parse import quote_plus, urlsplit
 
 import httpx
 
+from .egress import EgressTransport, networks
+
 _SCOPE_TOKEN = r"[\x21\x23-\x5b\x5d-\x7e]+"
 _SCOPE = re.compile(_SCOPE_TOKEN + r"(?: " + _SCOPE_TOKEN + r")*\Z")
 
@@ -61,8 +63,10 @@ class IntrospectionConfig:
     required_scope: str
     timeout_seconds: float = 5.0
     allow_insecure_loopback: bool = False
+    allowed_networks: tuple[str, ...] = ()
 
     def __post_init__(self):
+        networks(self.allowed_networks)
         for name in ("endpoint", "client_id", "client_secret", "issuer", "audience", "required_scope"):
             _configured_text(getattr(self, name), name)
         if not re.fullmatch(_SCOPE_TOKEN, self.required_scope):
@@ -128,7 +132,9 @@ class TokenVerifier:
             auth = httpx.BasicAuth(quote_plus(config.client_id), quote_plus(config.client_secret))
             async with asyncio.timeout(config.timeout_seconds):
                 async with httpx.AsyncClient(timeout=config.timeout_seconds, follow_redirects=False,
-                                             trust_env=False, transport=self._transport) as client:
+                                             trust_env=False, transport=self._transport or EgressTransport(config.endpoint,
+                                                 allowed_networks=config.allowed_networks,
+                                                 allow_loopback_http=config.allow_insecure_loopback)) as client:
                     async with client.stream("POST", config.endpoint, auth=auth,
                                              data={"token": token, "token_type_hint": "access_token"},
                                              headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
