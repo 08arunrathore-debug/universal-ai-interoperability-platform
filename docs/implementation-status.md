@@ -71,7 +71,7 @@ The [TaskEnvelope schema](../contracts/task-envelope.schema.json) is now exercis
 
 ## Phase 3 — Production hardening
 
-The following roadmap items are not implemented or have not been demonstrated:
+Current implementation and evidence are recorded below. The [local acceptance record](phase3-local-acceptance.md) distinguishes local checks from the production exit gate.
 
 | IDs | Planned capabilities or verification |
 |---|---|
@@ -83,7 +83,7 @@ The following roadmap items are not implemented or have not been demonstrated:
 | P3.07 | Partial: [optional digest-pinned container runtime](phase3-container-isolation.md) enforces aggregate cgroup limits, unprivileged offline execution, read-only root and cleanup. Real local Docker tests passed. Production worker isolation and independent escape assessment remain outstanding. |
 | P3.08 | Partial: [exact-destination HTTP egress](phase3-egress.md) validates all DNS answers, pins the selected IP while preserving TLS identity, rejects metadata/embedded addresses and scopes private service networks. Real TLS and negative tests passed. Host firewall/gateway enforcement remains outstanding. |
 | P3.09 | Partial: [opt-in signed tool/agent provenance](phase3-provenance.md) verifies Ed25519 descriptor admission, live expiry/key revocation, module/model/configuration changes and task completion fencing. Local negative/integration tests passed. Production enablement, signer/key management, complete dependency provenance and independent acceptance remain outstanding. |
-| P3.10 | Partial: [dependency audit and source attestation workflows](phase3-supply-chain.md) scan base/optional Python dependencies, produce an SBOM and gate main-branch OIDC source attestations on the audit. Deterministic bundle tests passed. Main-branch audit/signing succeeded and the isolated audit reported no known vulnerabilities. Production image scanning and dependency locks remain outstanding. |
+| P3.10 | Partial: [dependency audit and source attestation workflows](phase3-supply-chain.md) scan base/optional Python dependencies, produce an SBOM and gate main-branch OIDC source attestations on the audit. Deterministic bundle tests passed. Main-branch audit/signing succeeded and the isolated audit reported no known vulnerabilities. Reviewed hash locks now freeze CI inputs and disable source builds; production image scanning/admission remains outstanding. |
 | P3.11 | Partial: [bounded encoded secret scanning and project DLP](phase3-dlp.md) add provider/Bearer rules, two decoding layers and optional SSN/payment-card blocking across publications, inference and results. Tenant/CAS/rollback and live-output tests passed. Broader classification, archives/OCR and independent acceptance remain outstanding. |
 | P3.12 | Partial: [twelve-case injection boundary evaluation](phase3-injection-evaluation.md) exercises hostile objectives/context through real approval/task/gateway paths with adversarial fixture output. Cases passed with no automatic effects, capability grants or cross-tenant reads. Live-model/tool benchmarking and independent red-team work remain outstanding. |
 | P3.13 | Partial: [explicit OpenTelemetry tracing](phase3-telemetry.md) provides fixed server/client/workflow spans, W3C traceparent propagation and bounded batch export without payloads, arbitrary resource attributes or exception text. In-memory propagation/privacy tests passed. Remote collector and durable worker propagation remain outstanding. |

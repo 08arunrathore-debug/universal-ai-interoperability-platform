@@ -1,0 +1,6 @@
+-r ../requirements-dev.txt
+-r ../requirements-gateway.txt
+-r ../requirements-orchestration.txt
+-r ../requirements-workloads.txt
+pip-audit==2.10.1
+pip==26.2
