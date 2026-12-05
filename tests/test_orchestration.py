@@ -71,6 +71,42 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
             await environment.run(handler.execute, self.grants.issue(claims))
         self.assertEqual(self.client.calls, 0)
 
+    async def test_signed_dispatch_trace_survives_serialization_and_tracer_restart(self):
+        import json
+        from copy import deepcopy
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from platform_core.telemetry import configure, shutdown, span
+        self.addCleanup(shutdown)
+        claims = self.queued(); tickets = []
+        class WorkflowClient:
+            async def start_workflow(self, function, ticket, **kwargs):
+                tickets.append(json.loads(json.dumps(ticket)))
+        first = InMemorySpanExporter(); configure(first, batch=False)
+        with span('http.request'):
+            dispatcher = TemporalTaskDispatcher(self.tasks, WorkflowClient(), self.grants)
+            await dispatcher.start(self.principal, 'project', claims['task_id'], expected_revision=2)
+        dispatch = next(item for item in first.get_finished_spans() if item.name == 'workflow.dispatch')
+        self.assertEqual(set(tickets[0]['claims']), set(claims) | {'traceparent', 'issued_at', 'version'})
+        serialized = json.dumps(tickets[0])
+        for forbidden in ('Plan a task', 'local plan', 'baggage', 'tracestate', 'Bearer'):
+            self.assertNotIn(forbidden, serialized)
+        shutdown()
+        second = InMemorySpanExporter(); configure(second, batch=False)
+        handler = TemporalTaskActivities(self.coordinator, self.grants); environment = ActivityEnvironment()
+        tampered = deepcopy(tickets[0]); tampered['claims']['traceparent'] = '00-' + '3' * 32 + '-' + '4' * 16 + '-01'
+        with self.assertRaises(ApplicationError): await environment.run(handler.execute, tampered)
+        self.assertEqual(second.get_finished_spans(), ())
+        result = await environment.run(handler.execute, tickets[0])
+        self.assertEqual(result['status'], 'completed')
+        spans = second.get_finished_spans()
+        self.assertTrue({'workflow.execute', 'task.run', 'model.complete'} <= {item.name for item in spans})
+        self.assertTrue(all(item.context.trace_id == dispatch.context.trace_id for item in spans))
+        worker = next(item for item in spans if item.name == 'workflow.execute')
+        self.assertEqual(worker.parent.span_id, dispatch.context.span_id)
+        for item in spans:
+            self.assertEqual(set(item.attributes), {'uaip.outcome'})
+            self.assertEqual(item.events, ())
+
     def test_temporal_addresses_are_literal_loopback_only(self):
         self.assertEqual(local_temporal_address('127.0.0.1:7233'), '127.0.0.1:7233')
         for address in ('example.com:7233', 'localhost:7233', '127.0.0.1:7233/path', 'user:pass@127.0.0.1:7233'):

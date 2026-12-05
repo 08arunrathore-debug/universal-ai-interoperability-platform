@@ -3,9 +3,22 @@ import asyncio
 from contextlib import contextmanager
 from functools import wraps
 import inspect
+import re
 
 _provider=None
-_OPERATIONS=frozenset({'http.request','task.run','model.complete','action.run','connector.request','vault.read','oauth.introspect','oauth.exchange'})
+_OPERATIONS=frozenset({'http.request','task.run','model.complete','action.run','connector.request','vault.read','oauth.introspect','oauth.exchange','workflow.dispatch','workflow.execute'})
+
+
+def valid_traceparent(value):
+    """Restricted W3C version-00 profile; never accepts baggage or tracestate."""
+    return (isinstance(value,str) and re.fullmatch(r'00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}',value) is not None
+            and value[3:35]!='0'*32 and value[36:52]!='0'*16)
+
+
+def trace_parent(value):
+    if not valid_traceparent(value): return None
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+    return TraceContextTextMapPropagator().extract({'traceparent':value})
 
 
 def configure(exporter,*,batch=True):
