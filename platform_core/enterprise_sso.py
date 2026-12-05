@@ -58,7 +58,7 @@ def load_settings(path, *, environ=None):
         if len(raw)>65536: raise ValueError('configuration exceeds limit')
         value = json.loads(raw,object_pairs_hook=_pairs)
         required = {'database_path','resource_origin','issuer','audience','introspection_endpoint','client_id','client_secret_env'}
-        if not isinstance(value,dict) or not required.issubset(value) or set(value)-required-{'port','enable_local_models','required_scope','deprovision_tenant','deprovision_secret_env'}:
+        if not isinstance(value,dict) or not required.issubset(value) or set(value)-required-{'port','enable_local_models','required_scope','deprovision_tenant','deprovision_secret_env','introspection_networks'}:
             raise ValueError('invalid configuration fields')
         if not isinstance(value['database_path'],str) or not Path(value['database_path']).is_absolute():
             raise ValueError('absolute database path required')
@@ -75,8 +75,11 @@ def load_settings(path, *, environ=None):
         port = value.get('port',8765); models = value.get('enable_local_models',False)
         if type(port) is not int or not 1<=port<=65535 or type(models) is not bool:
             raise ValueError('invalid server settings')
+        if 'introspection_networks' in value and not isinstance(value['introspection_networks'],list):
+            raise ValueError('introspection_networks must be a list')
         config = IntrospectionConfig(endpoint=value['introspection_endpoint'],client_id=value['client_id'],client_secret=secret,
-            issuer=value['issuer'],audience=value['audience'],required_scope=value.get('required_scope','platform.access'))
+            issuer=value['issuer'],audience=value['audience'],required_scope=value.get('required_scope','platform.access'),
+            allowed_networks=tuple(value.get('introspection_networks',())))
         tenant=value.get('deprovision_tenant'); integration=None
         if ('deprovision_tenant' in value) != ('deprovision_secret_env' in value):
             raise ValueError('both lifecycle tenant and secret reference required')

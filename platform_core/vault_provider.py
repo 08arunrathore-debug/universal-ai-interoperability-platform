@@ -7,6 +7,7 @@ import httpx
 
 from .credential_broker import CredentialMaterial,CredentialUnavailable
 from .enterprise_sso import _https,_pairs
+from .egress import EgressTransport, networks
 
 
 def _segment(value):
@@ -16,12 +17,13 @@ def _segment(value):
 
 
 class VaultKVProvider:
-    def __init__(self,origin,mount,token,*,prefix='uaip',transport=None):
+    def __init__(self,origin,mount,token,*,prefix='uaip',transport=None,allowed_networks=()):
         _https(origin,origin=True); _segment(mount)
         if not isinstance(prefix,str) or not prefix: raise ValueError('fixed Vault prefix required')
         for segment in prefix.split('/'): _segment(segment)
         self._origin,self._mount,self._prefix=origin.rstrip('/'),mount,prefix+'/'
         self._transport=transport; self._generation=0
+        self._networks=tuple(str(value) for value in networks(allowed_networks))
         self.replace_token(token)
 
     def replace_token(self,token):
@@ -41,8 +43,9 @@ class VaultKVProvider:
         try:
             self.validate_reference(reference)
             generation=self._generation
-            async with asyncio.timeout(5), httpx.AsyncClient(transport=self._transport,trust_env=False,follow_redirects=False,timeout=5) as client:
-                async with client.stream('GET',self._origin+'/v1/'+self._mount+'/data/'+reference,
+            url=self._origin+'/v1/'+self._mount+'/data/'+reference
+            async with asyncio.timeout(5), httpx.AsyncClient(transport=self._transport or EgressTransport(url,allowed_networks=self._networks),trust_env=False,follow_redirects=False,timeout=5) as client:
+                async with client.stream('GET',url,
                                          headers={'X-Vault-Token':self._token,'Accept-Encoding':'identity'}) as response:
                     if response.headers.get('content-encoding','identity').lower()!='identity':
                         raise CredentialUnavailable('encoded Vault response rejected')
