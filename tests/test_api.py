@@ -66,6 +66,20 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(f"/v1/projects/project/contexts/{context_id}", headers=self.headers)).status_code, 404)
         self.assertEqual(self.calls, 3)
 
+    async def test_http_security_events_only_attribute_verified_principals(self):
+        path = '/v1/projects/project/contexts'
+        self.assertEqual((await self.client.get(path, headers={'X-User': 'spoofed'})).status_code, 401)
+        self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 200)
+        with self.store._connect() as db:
+            rows = [dict(row) for row in db.execute('SELECT * FROM security_events ORDER BY seq')]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[1]['operation'], 'http.authentication_failed')
+        self.assertIsNone(rows[1]['actor_id'])
+        self.assertEqual(rows[3]['operation'], 'http.read')
+        self.assertEqual((rows[3]['tenant_id'], rows[3]['actor_id']), ('tenant-a', 'alice'))
+        for forbidden in ('test-token', 'spoofed', 'alice-sub', 'issuer.example', path):
+            self.assertNotIn(forbidden, json.dumps(rows))
+
     async def test_corrupt_content_returns_sanitized_error_after_authorization(self):
         principal = Principal("tenant-a", "alice")
         context = self.store.publish(principal, "project", "summary", "original")

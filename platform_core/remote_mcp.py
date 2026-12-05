@@ -180,6 +180,8 @@ class _Authentication:
         except (IdentityNotMapped, ValueError):
             await PlainTextResponse("Access denied", 403)(scope, receive, send)
             return
+        from .http_audit import verified_actor
+        verified_actor(principal)
         # Inspect exactly the bounded body the SDK will consume, so an operation
         # missing its OAuth scope gets a transport-level step-up challenge.
         if scope.get("method") == "POST" and scope.get("path") in ("/mcp", "/mcp/"):
@@ -487,4 +489,6 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
     app.add_middleware(_Authentication, verifier=verifier, identities=identities,
                        metadata_path=metadata_path, metadata_url=metadata_url, hosts=hosts, origins=origins)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
+    from .http_audit import HTTPAuditMiddleware
+    app.add_middleware(HTTPAuditMiddleware, store=store)
     return app
