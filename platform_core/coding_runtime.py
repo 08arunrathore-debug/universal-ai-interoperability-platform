@@ -130,7 +130,7 @@ class IsolatedCodingRuntime:
         except (OSError, UnicodeError):
             raise RuntimeUnavailable('isolated runtime unavailable') from None
         finally:
-            if process is not None:
+            if process is not None and process.returncode is None:
                 # Kill the namespace launcher and any descendants sharing its group.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
