@@ -37,7 +37,7 @@ class ApplicationRegistry:
         with self._store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._store._authorize(db, principal, project_id, write=True,operation='application.write')
-            check_content(name)
+            self._store._check_content(db,principal,project_id,name)
             entry = dict(tenant_id=principal.tenant_id, project_id=project_id,
                          application_id=str(uuid4()), name=name, client_kind=client_kind,
                          transport=transport, status="enabled", registered_by=principal.user_id,

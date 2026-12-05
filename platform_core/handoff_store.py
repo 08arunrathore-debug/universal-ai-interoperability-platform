@@ -65,7 +65,7 @@ class HandoffStore:
         with self.context_store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self.context_store._authorize(db, principal, project_id, write=True,operation='handoff.write')
-            check_content(summary, instructions)
+            self.context_store._check_content(db,principal,project_id,summary,instructions)
             tenant = principal.tenant_id
             for context_id, version in refs:
                 exists = db.execute("""SELECT 1 FROM context_revisions

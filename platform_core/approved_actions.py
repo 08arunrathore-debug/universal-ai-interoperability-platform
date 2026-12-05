@@ -62,7 +62,7 @@ class ApprovedActions:
         with self._store._connect() as db:
             db.execute('BEGIN IMMEDIATE')
             self._store._authorize(db, principal, project_id, write=True,operation='action.submit')
-            check_content(raw, idempotency_key)
+            self._store._check_content(db,principal,project_id,raw,idempotency_key)
             handler.validate(json.loads(raw))
             row = db.execute('SELECT * FROM approved_actions WHERE tenant_id=? AND project_id=? AND requested_by=? AND idempotency_key=?',
                              (principal.tenant_id, project_id, principal.user_id, idempotency_key)).fetchone()
@@ -140,7 +140,8 @@ class ApprovedActions:
                 row = self._row(db,principal,project_id,action_id)
                 try:
                     self._store._authorize(db,principal,project_id,write=True,operation='action.execute')
-                except AccessDenied:
+                    if status=='completed': self._store._check_content(db,principal,project_id,serialized)
+                except (AccessDenied,ValueError):
                     status, result = 'unknown', None
                 if row['status'] == 'running' and row['revision'] == expected_revision + 1:
                     self._change(db,principal,project_id,row,status,result=result if status=='completed' else None)
