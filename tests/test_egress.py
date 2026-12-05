@@ -71,11 +71,12 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
             port=server.sockets[0].getsockname()[1]
             try:
                 context=ssl.create_default_context(cafile=str(root/'cert.pem'))
+                context.minimum_version=ssl.TLSVersion.TLSv1_2
                 for host,accepted in [('sink.example',True),('wrong.example',False)]:
                     url=f'https://{host}:{port}/only'
                     transport=EgressTransport(url,allowed_networks=['127.0.0.1/32'],
                         resolver=AsyncMock(return_value=('127.0.0.1',)),
-                        inner=httpx.AsyncHTTPTransport(verify=context,trust_env=False,retries=0))
+                        ssl_context=context)
                     with patch.dict('os.environ',{'HTTPS_PROXY':'http://127.0.0.1:1'}):
                         async with httpx.AsyncClient(transport=transport,trust_env=False,timeout=3) as client:
                             if accepted: self.assertEqual((await client.get(url)).text,'OK')

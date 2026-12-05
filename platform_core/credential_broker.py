@@ -6,6 +6,7 @@ model prompt or durable action payload. This is not an OAuth exchange endpoint.
 import asyncio
 from dataclasses import dataclass,field
 import time
+import math
 import json
 
 from .content_policy import check_content
@@ -30,12 +31,15 @@ class ActionExecution:
 class CredentialMaterial:
     secret: str = field(repr=False)
     version: int
+    expires_at: float | None = field(default=None,repr=False)
 
     def __post_init__(self):
         if (not isinstance(self.secret,str) or not 16<=len(self.secret)<=8192
                 or any(ord(c)<33 or ord(c)>126 for c in self.secret)
                 or type(self.version) is not int or self.version<1):
             raise ValueError('invalid credential material')
+        if self.expires_at is not None and (type(self.expires_at) not in (int,float) or not math.isfinite(self.expires_at)):
+            raise ValueError('invalid credential expiry')
 
 
 @dataclass(frozen=True)
@@ -116,7 +120,8 @@ class CredentialBroker:
         except Exception:
             raise CredentialUnavailable('credential provider unavailable') from None
         if not isinstance(material,CredentialMaterial): raise CredentialUnavailable('invalid credential provider response')
-        lease=CredentialLease(material,binding_id,binding['revision'],time.monotonic()+30)
+        deadline=min(time.monotonic()+30,material.expires_at) if material.expires_at is not None else time.monotonic()+30
+        lease=CredentialLease(material,binding_id,binding['revision'],deadline)
         await self.revalidate(execution,lease)
         return lease
 
@@ -125,7 +130,9 @@ class CredentialBroker:
             raise AccessDenied('credential authorization expired')
         def inspect():
             with self._store._connect() as db:
-                db.execute('BEGIN IMMEDIATE'); binding=self._binding(db,execution,lease.binding_id)
+                db.execute('BEGIN IMMEDIATE')
+                if time.monotonic()>=lease.expires_at: raise AccessDenied('credential authorization expired')
+                binding=self._binding(db,execution,lease.binding_id)
                 if binding['revision']!=lease.binding_revision: raise AccessDenied('credential binding rotated')
                 self._store._audit(db,execution.principal,execution.project_id,'credential.authorized',lease.binding_id,binding['revision'])
         await asyncio.to_thread(inspect)

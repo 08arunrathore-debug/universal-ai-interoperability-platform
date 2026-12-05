@@ -6,6 +6,7 @@ still required to constrain third-party libraries and a compromised worker.
 import asyncio
 import ipaddress
 import socket
+import ssl
 
 import httpx
 
@@ -30,7 +31,7 @@ async def _resolve(host, port):
 
 class EgressTransport(httpx.AsyncBaseTransport):
     def __init__(self, destination, *, allowed_networks=(), allow_loopback_http=False,
-                 resolver=None, inner=None):
+                 resolver=None, inner=None, ssl_context=None):
         url = httpx.URL(destination)
         if (url.scheme not in ('https', 'http') or not url.host or url.userinfo or url.query or url.fragment
                 or url.scheme == 'http' and not allow_loopback_http):
@@ -40,11 +41,18 @@ class EgressTransport(httpx.AsyncBaseTransport):
                 if not ipaddress.ip_address(url.host).is_loopback: raise ValueError()
             except ValueError:
                 raise ValueError('HTTP requires a literal loopback destination') from None
+        if ssl_context is not None and (not isinstance(ssl_context,ssl.SSLContext)
+                or ssl_context.verify_mode!=ssl.CERT_REQUIRED or not ssl_context.check_hostname
+                or ssl_context.minimum_version<ssl.TLSVersion.TLSv1_2):
+            raise ValueError('verified TLS 1.2+ context required')
+        if ssl_context is None:
+            ssl_context=ssl.create_default_context()
+            ssl_context.minimum_version=ssl.TLSVersion.TLSv1_2
         self.destination = url
         self.allowed_networks = networks(allowed_networks)
         self.loopback = allow_loopback_http and url.scheme == 'http'
         self.resolve = resolver or _resolve
-        self.inner = inner or httpx.AsyncHTTPTransport(retries=0, trust_env=False)
+        self.inner = inner or httpx.AsyncHTTPTransport(retries=0, trust_env=False,verify=ssl_context or True)
 
     def _allowed(self, value):
         ip = ipaddress.ip_address(value)
