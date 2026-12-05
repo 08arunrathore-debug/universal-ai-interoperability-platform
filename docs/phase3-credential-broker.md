@@ -1,6 +1,6 @@
 # Approved-action credential broker and Vault KV v2
 
-The trusted worker now has a centralized credential-reference broker. It does not expose a public token vending/exchange API and is not a complete OAuth delegated-token broker.
+The trusted worker now has a centralized credential-reference broker. It does not expose a public token vending/exchange API. A [restricted approved-action OAuth exchange provider](phase3-oauth-exchange.md) now complements Vault-backed acquisition; this is not a general delegated-token service.
 
 ## Authority and data flow
 
