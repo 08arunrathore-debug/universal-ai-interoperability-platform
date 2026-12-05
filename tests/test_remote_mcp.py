@@ -81,6 +81,13 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
         return httpx.AsyncClient(transport=self.transport, base_url="https://mcp.example",
                                  headers={"Authorization": f"Bearer {token}"})
 
+    async def test_registered_workload_cannot_downgrade_to_bearer_only_remote_mcp(self):
+        from platform_core.workload_identity import WorkloadRegistry
+        WorkloadRegistry(self.store).provision('a'*64,'spiffe://test.example/workload/alice','tenant-a','alice')
+        async with self.client('token-alice') as client:
+            response=await client.get('/mcp')
+        self.assertEqual(response.status_code,403)
+
     async def test_optional_semantic_tools_use_request_identity_and_current_roles(self):
         from platform_core.semantic_memory import SemanticMemory
         class Embedder:

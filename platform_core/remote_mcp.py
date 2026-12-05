@@ -162,6 +162,9 @@ class _Authentication:
         try:
             claims = await self.verifier.verify(match.group(1))
             principal = await asyncio.to_thread(self.identities.resolve, claims.issuer, claims.subject)
+            from .workload_identity import workload_required
+            if await asyncio.to_thread(workload_required,self.identities._store,principal):
+                raise IdentityNotMapped('workload requires its mutually authenticated listener')
         except InsufficientScope:
             response = PlainTextResponse("Insufficient scope", 403, headers={"WWW-Authenticate":
                 self.scope_challenge(self.verifier.config.required_scope)})

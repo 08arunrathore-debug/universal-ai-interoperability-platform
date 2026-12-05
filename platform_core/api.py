@@ -126,7 +126,7 @@ class HandoffWrite(BaseModel):
 
 
 def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None,
-               orchestrator=None, actions=None) -> FastAPI:
+               orchestrator=None, actions=None, workloads=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -139,6 +139,10 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         raise ValueError("identity map must use this store and verifier must be configured")
     if actions is not None and (not isinstance(actions, ApprovedActions) or actions._store is not store):
         raise ValueError("approved actions must use this context store")
+    if workloads is not None:
+        from .workload_identity import WorkloadRegistry
+        if not isinstance(workloads,WorkloadRegistry) or workloads._store is not store:
+            raise ValueError('workload registry must use this context store')
     artifacts = ArtifactStore(store)
     handoffs = HandoffStore(store)
     applications = ApplicationRegistry(store)
@@ -156,6 +160,9 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         raise ValueError("orchestrator must use this store and provide explicit dispatch/status methods")
     app = FastAPI(title="Local context API prototype", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=2 * 1024 * 1024)
+    if workloads is not None:
+        from .workload_identity import WorkloadMiddleware
+        app.add_middleware(WorkloadMiddleware,registry=workloads)
 
     setup_files = Path(__file__).with_name("static")
     setup_headers = {
@@ -207,8 +214,12 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(403, "Insufficient scope", headers={"WWW-Authenticate":
                 f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'})
         try:
-            return await asyncio.to_thread(identities.resolve, claims.issuer, claims.subject)
-        except (IdentityNotMapped, ValueError):
+            principal=await asyncio.to_thread(identities.resolve, claims.issuer, claims.subject)
+            from .workload_identity import workload_required,require_matching_workload
+            if workloads is not None or await asyncio.to_thread(workload_required,store,principal):
+                require_matching_workload(principal)
+            return principal
+        except (IdentityNotMapped, ValueError, AccessDenied):
             raise HTTPException(403, "Access denied") from None
 
     @app.get("/healthz")

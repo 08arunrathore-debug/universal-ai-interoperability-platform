@@ -106,7 +106,7 @@ def validate_schema(settings):
     return database
 
 
-def build_app(settings, *, transport=None):
+def build_app(settings, *, transport=None, require_workloads=False):
     """No schema/bootstrap identities or network calls inferred from token claims."""
     database=validate_schema(settings)
     from .api import create_app
@@ -116,7 +116,12 @@ def build_app(settings, *, transport=None):
     if settings.enable_local_models:
         from .model_gateway import ModelGateway, ModelRegistry
         gateway = ModelGateway(ModelRegistry(store))
-    app = create_app(store,identities,TokenVerifier(settings.verifier_config,transport=transport),gateway=gateway)
+    workloads=None
+    if type(require_workloads) is not bool: raise ValueError('explicit workload mode required')
+    if require_workloads:
+        from .workload_identity import WorkloadRegistry
+        workloads=WorkloadRegistry(store)
+    app = create_app(store,identities,TokenVerifier(settings.verifier_config,transport=transport),gateway=gateway,workloads=workloads)
     if settings.deprovision_tenant is not None:
         from .deprovisioning import Deprovisioner
         from .scim_deprovisioning import create_scim_deprovisioning_app
