@@ -1,0 +1,21 @@
+{
+  "generator": "uv 0.13.13 (x86_64-unknown-linux-gnu)",
+  "inputs": {
+    "dependency-locks/audit.in": "506daff1f933be71d1592871738962ca06b9ecb03d535b549d0fa2562184d9f0",
+    "requirements-api.txt": "f0c68b606d68c6816d2b1d072963b9431ee88b9073a4145d15fbfe38fcf6f828",
+    "requirements-dev.txt": "1f29ce1e0b072177bb34a69124443538fbffd0e6739994751f659de47a9ae8b9",
+    "requirements-gateway.txt": "6ac16812d7ecbdfe15915d451e0294c6c82d5c92f3cf71378f00c3a55d1c321b",
+    "requirements-mcp.txt": "eb57419dee9fb710436d37202d01883ab5411226625c303f8e91044338028d57",
+    "requirements-orchestration.txt": "48c8af5130c682d966ad313d068794aef371092e2ebe0fd45f6d47b3f4fb5415",
+    "requirements-provenance.txt": "6c2bd1d23d54b8e99280b51b8cd8acc02988f1ac7e20470a4ba89eb74337071e",
+    "requirements-telemetry.txt": "d1d7a2ced62a4e076887e00ec7dff354b88665e7b1a822e708d637b5095b3194",
+    "requirements-workloads.txt": "2eafe6abd8a34178db94d1eed68ab13c072dceb8cb9aaa48ef72ebb4778afe1d",
+    "scripts/refresh_dependency_locks.py": "592eebbcd13aa2a9f026f9c78558c4e8b69c946bdc753baa02c1d3f2432be2cd"
+  },
+  "outputs": {
+    "audit.txt": "7a88a6a0fdc75ccdd8549123dbc47fb268446a9df463e5acd33fee5b3cad0ade",
+    "dev.txt": "56a9960a2afcc37b9b32ec32b0e76f0920c6c6d7ea9aac4aeac34eb809257b34",
+    "orchestration.txt": "bf4d20ed40d3be1892466ab7324a8ac8f39f59a1f5d090bc1d3c6b56dde777c1"
+  },
+  "schema": "uaip.dependency-locks.v1"
+}

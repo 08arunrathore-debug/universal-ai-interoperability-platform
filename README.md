@@ -119,7 +119,7 @@ See [delegation](docs/phase2-delegation.md), [coding runtime](docs/phase2-coding
 
 ### Phase 3 security and operations
 
-Implemented local controls and their deployment limits are tracked in the [Phase 3 status](docs/implementation-status.md). Start with [enterprise serving](docs/phase3-enterprise-sso.md), [deprovisioning](docs/phase3-deprovisioning.md), [credential/Vault composition](docs/phase3-credential-broker.md), [RBAC/ABAC](docs/phase3-access-policy.md) and [workload mTLS](docs/phase3-workload-identities.md).
+Implemented local controls and their deployment limits are tracked in the [Phase 3 status](docs/implementation-status.md) and [local acceptance record](docs/phase3-local-acceptance.md). Start with [enterprise serving](docs/phase3-enterprise-sso.md), [deprovisioning](docs/phase3-deprovisioning.md), [credential/Vault composition](docs/phase3-credential-broker.md), [RBAC/ABAC](docs/phase3-access-policy.md) and [workload mTLS](docs/phase3-workload-identities.md).
 
 Worker and data controls include [container isolation](docs/phase3-container-isolation.md), [egress](docs/phase3-egress.md), [signed descriptors](docs/phase3-provenance.md), [dependency/source attestations](docs/phase3-supply-chain.md), [DLP](docs/phase3-dlp.md) and [injection evaluation](docs/phase3-injection-evaluation.md). Operators can configure [tracing](docs/phase3-telemetry.md), [SIEM delivery](docs/phase3-siem.md), [encrypted recovery](docs/phase3-recovery.md) and [archived-project retention](docs/phase3-retention.md).
 
