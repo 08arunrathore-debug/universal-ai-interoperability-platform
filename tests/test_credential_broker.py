@@ -81,3 +81,21 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises((CredentialUnavailable,ValueError)): await self.provider.read(reference)
         self.callback=lambda:self.provider.replace_token('rotated-vault-access-token')
         with self.assertRaises(CredentialUnavailable): await self.provider.read('uaip/github')
+
+    async def test_underlying_credential_expiry_and_delayed_revalidation_are_denied(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock,Mock
+        from platform_core.credential_broker import CredentialMaterial,CredentialLease
+        self.provider.read=AsyncMock(return_value=CredentialMaterial('fixture-expired-connector-token',1,time.monotonic()-1))
+        with self.assertRaises(AccessDenied): await self.run_action()
+        self.assertEqual(self.effects,[])
+        for deadline in (True,float('inf'),float('nan')):
+            with self.assertRaises(ValueError): CredentialMaterial('fixture-connector-token',1,deadline)
+        material=CredentialMaterial('fixture-connector-token',1)
+        lease=CredentialLease(material,'github',1,20)
+        execution=ActionExecution(self.user,'project','delayed',3,'a'*64)
+        clock=Mock(side_effect=[10,40])
+        with patch('platform_core.credential_broker.time',SimpleNamespace(monotonic=clock)):
+            with self.assertRaises(AccessDenied): await self.broker.revalidate(execution,lease)
+        self.assertEqual(clock.call_count,2)

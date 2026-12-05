@@ -32,8 +32,37 @@ handler = BrokeredConnector(
 actions = ApprovedActions(store, {("tenant", "project", "github.create"): handler})
 ```
 
-Use a least-privilege Vault policy and connector credential for each project. The broker never writes Vault secrets or rotates a GitHub/n8n token at its upstream issuer. Configure those rotation jobs separately, publish the new KV version, and revoke the old provider token after handling in-flight work. Vault dynamic-secret leases, automatic Vault authentication/renewal, hardware-backed storage and remote authenticated broker workloads remain outstanding.
+Use a least-privilege Vault policy and connector credential for each project. The broker never writes Vault secrets or rotates a GitHub/n8n token at its upstream issuer. Configure those rotation jobs separately, publish the new KV version, and revoke the old provider token after handling in-flight work. Vault dynamic-secret leases, hardware-backed storage and remote authenticated broker workloads remain outstanding. AppRole login/renewal is implemented below.
 
 ## Evidence
 
-Four fixture integration tests cover approval-before-secret-resolution, real broker/connector wiring, fresh KV versions across actions, no plaintext token persistence, binding rotation during fetch, stale/forged execution contexts, current membership, invalid/deleted secret versions, path confinement and Vault authorization reload races. Existing connector/action suites also pass. A real Vault deployment and provider-side revocation/rotation are not verified; fixture tests do not establish those external controls.
+Four fixture integration tests cover approval-before-secret-resolution, real broker/connector wiring, fresh KV versions across actions, no plaintext token persistence, binding rotation during fetch, stale/forged execution contexts, current membership, invalid/deleted secret versions, path confinement and Vault authorization reload races. Existing connector/action suites also pass. The original fixture checks do not establish external controls; the real temporary Vault evidence below now covers local AppRole renewal, Vault-token revocation and KV rotation. Production and connector-issuer deployments remain unverified.
+
+## AppRole authentication lifecycle
+
+`VaultAppRoleSession` supplies lazy AppRole login and self-renewal to `VaultKVProvider`. Configure one HTTPS origin, auth mount, role ID and SecretID through trusted process startup. The session serializes concurrent logins, reuses only an unexpired local authorization, and renews on demand after 75% of its conservative lifetime. No background schedule is installed. Nonrenewable or expired authorizations require a fresh AppRole login. Failed/ambiguous renewal invalidates local cached state and fails the current request; no hidden fallback or retry occurs in that request.
+
+```python
+from platform_core.vault_session import VaultAppRoleSession
+session = VaultAppRoleSession("https://vault.example", role_id, secret_id)
+provider = VaultKVProvider("https://vault.example", "secret", session=session, prefix="uaip")
+# Explicit operator rotation; old local/in-flight authorizations become invalid:
+session.replace_credentials(new_role_id, new_secret_id)
+```
+
+Keep AppRole credentials outside SQLite, model inputs, job payloads and command arguments. Configure SecretID use limits/expiry and the Vault policy to match the deployment's bootstrap/re-authentication process. Local credential replacement does not revoke an already issued Vault token at its issuer; revoke compromised tokens/SecretIDs in Vault separately.
+
+Private CAs can be supplied with an explicit `ssl_context` to both session and provider, together with narrowly scoped `allowed_networks`. That context must require certificate and hostname verification and an explicit TLS 1.2+ minimum. The default egress transport now explicitly enforces TLS 1.2+ too. No verification-disable switch is provided.
+
+`CredentialMaterial` may additionally specify a monotonic `expires_at` when a provider knows the actual connector credential deadline. Broker authorization is capped by both that deadline and 30 seconds, and expiry is rechecked inside the database transaction after worker-thread scheduling. KV secrets do not declare a connector-token expiry; the Vault login lifetime is not substituted for the connector token lifetime.
+
+Real local evidence: Vault 2.2.2 was run temporarily with its development TLS CA and an AppRole policy restricted to the test KV prefix. The opt-in integration passed login, actual self-renewal, latest KV version after rotation, issuer-side Vault token revocation, credential replacement/re-authentication and missing-secret denial. The binary archive checksum was checked against HashiCorp's HTTPS-published SHA256SUMS; this was an isolated development server, not a production deployment or independent assessment.
+
+To repeat using an operator-provided local Vault binary:
+
+```sh
+UAIP_RUN_VAULT_TESTS=1 UAIP_VAULT_BINARY=/absolute/path/to/vault \
+.venv/bin/python -m unittest discover -s tests -p test_vault_live.py -v
+```
+
+The test starts its own loopback TLS server, synthetic root/AppRole credentials and temporary data, then terminates it. It never connects to an existing user Vault. Implementation follows the [AppRole login API](https://developer.hashicorp.com/vault/api-docs/auth/approle#login-with-approle) and [token self-renewal API](https://developer.hashicorp.com/vault/api-docs/auth/token#renew-a-token-self). Production SecretID delivery, dynamic secret leases, remote broker workloads and upstream connector-token rotation still require deployment-specific work.

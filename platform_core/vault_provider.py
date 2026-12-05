@@ -19,17 +19,24 @@ def _segment(value):
 
 
 class VaultKVProvider:
-    def __init__(self,origin,mount,token,*,prefix='uaip',transport=None,allowed_networks=()):
+    def __init__(self,origin,mount,token=None,*,prefix='uaip',transport=None,allowed_networks=(),session=None,ssl_context=None):
         _https(origin,origin=True); _segment(mount)
         if not isinstance(prefix,str) or not prefix: raise ValueError('fixed Vault prefix required')
         for segment in prefix.split('/'): _segment(segment)
         self._origin,self._mount,self._prefix=origin.rstrip('/'),mount,prefix+'/'
         self._transport=transport; self._generation=0
         self._networks=tuple(str(value) for value in networks(allowed_networks))
-        self.replace_token(token)
+        self._session,self._ssl_context=session,ssl_context
+        if session is not None:
+            from .vault_session import VaultAppRoleSession
+            if not isinstance(session,VaultAppRoleSession) or session.origin!=self._origin or token is not None:
+                raise ValueError('matching-origin AppRole session or static token required')
+            self._token=None
+        else: self.replace_token(token)
 
     def replace_token(self,token):
         """Trusted operator token reload; no token value is returned or persisted."""
+        if self._session is not None: raise ValueError('rotate AppRole credentials through the session')
         if not isinstance(token,str) or not 16<=len(token)<=8192 or any(ord(c)<33 or ord(c)>126 for c in token):
             raise ValueError('explicit private Vault token required')
         self._token=token; self._generation+=1
@@ -46,10 +53,12 @@ class VaultKVProvider:
         try:
             self.validate_reference(reference)
             generation=self._generation
+            grant=await self._session.acquire() if self._session is not None else None
+            token=grant.token if grant is not None else self._token
             url=self._origin+'/v1/'+self._mount+'/data/'+reference
-            async with asyncio.timeout(5), httpx.AsyncClient(transport=self._transport or EgressTransport(url,allowed_networks=self._networks),trust_env=False,follow_redirects=False,timeout=5) as client:
+            async with asyncio.timeout(5), httpx.AsyncClient(transport=self._transport or EgressTransport(url,allowed_networks=self._networks,ssl_context=self._ssl_context),trust_env=False,follow_redirects=False,timeout=5) as client:
                 async with client.stream('GET',url,
-                                         headers={**trace_headers(),'X-Vault-Token':self._token,'Accept-Encoding':'identity'}) as response:
+                                         headers={**trace_headers(),'X-Vault-Token':token,'Accept-Encoding':'identity'}) as response:
                     if response.headers.get('content-encoding','identity').lower()!='identity':
                         raise CredentialUnavailable('encoded Vault response rejected')
                     raw=bytearray()
@@ -58,6 +67,8 @@ class VaultKVProvider:
                         if len(raw)>65536: raise CredentialUnavailable('Vault response exceeds limit')
                     if response.status_code!=200: raise CredentialUnavailable('Vault secret unavailable')
                     value=json.loads(raw,object_pairs_hook=_pairs)
+            if self._session is not None and not self._session.valid(grant):
+                raise CredentialUnavailable('Vault authorization expired or rotated during read')
             if generation!=self._generation: raise CredentialUnavailable('Vault authorization rotated during read')
             data=value['data']; metadata=data['metadata']
             if metadata.get('destroyed') is not False or metadata.get('deletion_time') not in ('',None):
