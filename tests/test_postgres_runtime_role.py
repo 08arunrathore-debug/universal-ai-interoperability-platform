@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
-    ContextRuntimeRole, KnowledgeRuntimeRole, RuntimeRoleError,
-    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES,
+    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, RuntimeRoleError,
+    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES,
 )
 
 
@@ -153,3 +153,21 @@ class RuntimeRoleTests(unittest.TestCase):
         grants.add(("TABLE", "uai_persistence.knowledge_revisions", "UPDATE"))
         with self.assertRaises(RuntimeRoleError):
             knowledge.configure()
+
+    def test_version_four_profiles_separate_promotion_privileges(self):
+        self.ledger.return_value = 4
+        self.fixture.extra = [(name,"r",99) for name in _KNOWLEDGE_TABLES + _PROMOTION_TABLES]
+        for role in (self.role,KnowledgeRuntimeRole(self.db,"runtime")):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            self.assertFalse(any("promotion" in resource or "approvers" in resource
+                                 for _,resource,_ in self.fixture.grants))
+        self.fixture.grants.clear()
+        promotion = PromotionRuntimeRole(self.db,"runtime")
+        self.assertTrue(promotion.configure(execute=True)["verified"])
+        self.assertIn(("TABLE","uai_persistence.knowledge_promotion_events","INSERT"),self.fixture.grants)
+        self.assertNotIn(("TABLE","uai_persistence.knowledge_revisions","INSERT"),self.fixture.grants)
+        self.assertNotIn(("TABLE","uai_persistence.knowledge_approvers","INSERT"),self.fixture.grants)
+        self.fixture.grants.add(("TABLE","uai_persistence.knowledge_promotion_events","UPDATE"))
+        with self.assertRaises(RuntimeRoleError):
+            promotion.configure()

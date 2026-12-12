@@ -1,0 +1,139 @@
+"""SQL-shaped promotion workflow fixtures; not real PostgreSQL evidence."""
+import unittest
+from unittest.mock import patch
+
+from platform_core.context_store import AccessDenied, Conflict, NotFound, Principal
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, PersistenceError
+from platform_core.postgres_knowledge_store import PostgresKnowledgeStore
+from platform_core.postgres_knowledge_promotion import PromotionAdmin, PostgresKnowledgePromotion
+from test_postgres_knowledge_store import StorageFixture
+
+
+class PromotionTests(unittest.TestCase):
+    def setUp(self):
+        self.f=StorageFixture()
+        self.addCleanup(self.f.db.close)
+        self.f.db.executescript("""
+            CREATE TABLE uai_persistence.knowledge_approvers(tenant_id,project_id,target_namespace,
+                principal_id,enabled,revision,PRIMARY KEY(tenant_id,project_id,target_namespace,principal_id));
+            CREATE TABLE uai_persistence.knowledge_promotions(tenant_id,project_id,target_namespace,
+                promotion_id,source_namespace,source_id,source_version,binding_hash,requester,request_key,
+                classification,created_at,PRIMARY KEY(tenant_id,project_id,target_namespace,promotion_id),
+                UNIQUE(tenant_id,project_id,requester,request_key));
+            CREATE TABLE uai_persistence.knowledge_promotion_events(tenant_id,project_id,target_namespace,
+                promotion_id,revision,status,actor_id,created_at,
+                PRIMARY KEY(tenant_id,project_id,target_namespace,promotion_id,revision));
+            UPDATE uai_persistence.memberships SET role='writer' WHERE user_id='human';
+        """)
+        owner=PostgresDatabase(PostgresTarget("db","owner"),lambda:None)
+        runtime=PostgresDatabase(PostgresTarget("db","runtime"),lambda:None)
+        owner.transaction=runtime.transaction=self.f.transaction
+        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=4)
+        p.start()
+        self.addCleanup(p.stop)
+        self.admin=PromotionAdmin(owner)
+        self.store=PostgresKnowledgeStore(runtime)
+        self.prom=PostgresKnowledgePromotion(runtime)
+        self.a,self.b,self.human=Principal("t","a"),Principal("t","b"),Principal("t","human")
+        self.private=self.admin.provision("t","p",classification="internal",application_id="app-a",service_principal="a")
+        self.shared=self.admin.provision("t","p",classification="internal")
+        for user,role in (("a","writer"),("b","viewer"),("human","writer")):
+            self.admin.set_grant("t","p",self.shared,user,role,expected_revision=0)
+        self.admin.set_approver("t","p",self.shared,"human",True,expected_revision=0)
+        self.record=self.store.publish(self.a,"p",self.private,"Original","pinned text","record")
+
+    def request(self,key="promote",version=1):
+        return self.prom.request_promotion(self.a,"p",self.private,self.record["knowledge_id"],version,self.shared,key)
+
+    def decide(self,r,approved=True):
+        return self.prom.decide_promotion(self.human,"p",self.shared,r["promotion_id"],approved,
+            expected_revision=r["revision"],binding_hash=r["binding_hash"])
+
+    def get(self,r,principal=None):
+        return self.prom.get_approved(principal or self.b,"p",self.shared,r["promotion_id"])
+
+    def test_pinned_review_and_approved_reference(self):
+        r=self.request()
+        self.assertEqual(self.request(),r)
+        with self.assertRaises(NotFound):
+            self.get(r)
+        preview=self.prom.review_promotion(self.human,"p",self.shared,r["promotion_id"])
+        self.assertEqual(preview["content"],"pinned text")
+        self.assertNotIn("source_id",preview)
+        self.assertNotIn("source_namespace",preview)
+        self.store.publish(self.a,"p",self.private,"Updated","new text","v2",knowledge_id=self.record["knowledge_id"],expected_version=1)
+        with self.assertRaises(Conflict):
+            self.request(version=2)
+        approved=self.decide(r)
+        self.assertEqual(approved["revision"],2)
+        self.assertEqual(self.get(r)["content"],"pinned text")
+        self.assertEqual(self.get(r)["source_version"],1)
+        with self.assertRaises(AccessDenied):
+            self.store.get(self.b,"p",self.private,self.record["knowledge_id"])
+        self.assertEqual(self.request(),approved)
+
+    def test_independent_review_and_binding_cas(self):
+        r=self.request()
+        with self.assertRaises(AccessDenied):
+            self.admin.set_approver("t","p",self.shared,"a",True,expected_revision=0)
+        for actor in (self.a,self.b,Principal("other","a")):
+            with self.assertRaises(AccessDenied):
+                self.prom.review_promotion(actor,"p",self.shared,r["promotion_id"])
+        with self.assertRaises(Conflict):
+            self.prom.decide_promotion(self.human,"p",self.shared,r["promotion_id"],True,expected_revision=1,binding_hash="bad")
+        self.decide(r,False)
+        with self.assertRaises(Conflict):
+            self.decide(r)
+        with self.assertRaises(NotFound):
+            self.get(r)
+
+    def test_revocation_and_current_authority(self):
+        r=self.request()
+        self.decide(r)
+        self.admin.set_approver("t","p",self.shared,"human",False,expected_revision=1)
+        with self.assertRaises(NotFound):
+            self.get(r)
+        self.admin.set_approver("t","p",self.shared,"human",True,expected_revision=2)
+        self.get(r)
+        self.f.db.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND application_id='app-a'")
+        with self.assertRaises(NotFound):
+            self.get(r)
+        revoked=self.prom.revoke_promotion(self.a,"p",self.shared,r["promotion_id"],expected_revision=2)
+        self.assertEqual(revoked["status"],"revoked")
+        self.f.db.execute("UPDATE uai_persistence.applications SET status='enabled' WHERE tenant_id='t' AND application_id='app-a'")
+        with self.assertRaises(NotFound):
+            self.get(r)
+        with self.assertRaises(Conflict):
+            self.prom.revoke_promotion(self.a,"p",self.shared,r["promotion_id"],expected_revision=3)
+
+    def test_classification_and_policy(self):
+        self.f.db.execute("UPDATE uai_persistence.knowledge_namespaces SET classification=2 WHERE namespace_id=?",(self.private,))
+        with self.assertRaises(AccessDenied):
+            self.request()
+        self.f.db.execute("UPDATE uai_persistence.knowledge_namespaces SET classification=1 WHERE namespace_id=?",(self.private,))
+        self.f.db.execute("INSERT INTO uai_persistence.project_access_policies VALUES ('t','p',0,?,?)",
+            ('{"*":["writer","viewer"],"knowledge.share":[]}','["human","service"]'))
+        with self.assertRaises(AccessDenied):
+            self.request()
+
+    def test_atomic_audit_failure(self):
+        self.f.fail_audit=True
+        with self.assertRaises(PersistenceError):
+            self.request()
+        self.f.fail_audit=False
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_promotions").fetchone()[0],0)
+        r=self.request()
+        self.f.fail_audit=True
+        with self.assertRaises(PersistenceError):
+            self.decide(r)
+        self.f.fail_audit=False
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_promotion_events").fetchone()[0],0)
+        self.decide(r)
+        self.get(r)
+
+    def test_dlp_and_source_integrity_hide_approved_reference(self):
+        r=self.request()
+        self.decide(r)
+        self.f.db.execute("UPDATE uai_persistence.knowledge_revisions SET content='tampered'")
+        with self.assertRaises(NotFound):
+            self.get(r)
