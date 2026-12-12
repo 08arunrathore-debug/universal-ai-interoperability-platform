@@ -172,3 +172,5 @@ Remaining live integration gates: [hosted integration checks](phase3-required-li
 PostgreSQL execution admission (partial): [version-12 admission and claim foundation](phase3-postgresql-execution-admission.md) adds explicit configuration-bound consent, immutable cumulative output-token allowance, separate service identity and single-use durable claims. Dispatch remains disabled; attempts, accounting, recovery and outbox are pending.
 
 PostgreSQL attempt/outcome persistence (partial): [version-13 local action records and expiry quarantine](phase3-postgresql-execution-attempts.md) adds claim-bound single attempts, bounded results, deadline checks, terminal recovery fencing and dedicated privileges. Actual dispatch, external action handlers, usage accounting, recovery sweeps and outbox delivery remain pending.
+
+PostgreSQL transactional outbox (partial): [version-14 capture and delivery leases](phase3-postgresql-execution-outbox.md) adds transactional metadata events, append-only claims/receipts, expiry redelivery, bounded retry and service authorization. External broker/consumer integration, operational monitoring and dispatch remain pending.
