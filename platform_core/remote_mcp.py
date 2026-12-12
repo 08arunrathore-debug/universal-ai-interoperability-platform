@@ -38,7 +38,7 @@ _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
 _STATE_KEY = "uai_verified_identity"
 _TOOL_SCOPES = {
     "project_list": "project.read",
-    "context_get": "context.read", "context_list_page": "context.read", "context_search_page": "context.read",
+    "context_get": "context.read", "context_list_page": "context.read", "context_search": "context.read", "context_search_page": "context.read",
     "context_publish": "context.write", "context_semantic_index": "context.write", "context_semantic_search": "context.read",
     "artifact_get": "artifact.read", "artifact_list": "artifact.read", "artifact_publish": "artifact.write",
     "handoff_get": "handoff.read", "handoff_list": "handoff.read", "handoff_create": "handoff.write",
@@ -357,6 +357,18 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
         principal = identity(ctx, "context.read")
         try:
             return await asyncio.to_thread(store.list_latest_page, principal, project_id, limit=limit, after=after)
+        except AccessDenied:
+            raise ValueError("Access denied") from None
+        except ValueError:
+            raise ValueError("Invalid context request") from None
+
+    @server.tool(structured_output=True)
+    async def context_search(project_id: str, query: str, ctx: Context,
+                             limit: Annotated[int, Strict()] = 100) -> list[dict[str, Any]]:
+        """Search latest revisions literally; return bounded metadata, not semantic matches."""
+        principal = identity(ctx, "context.read")
+        try:
+            return await asyncio.to_thread(store.search, principal, project_id, query, limit=limit)
         except AccessDenied:
             raise ValueError("Access denied") from None
         except ValueError:
