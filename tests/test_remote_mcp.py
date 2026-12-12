@@ -268,6 +268,51 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue((await carol.call_tool(name, args)).isError)
 
     @with_lifespan
+    async def test_literal_search_contract_scope_isolation_and_revocation(self):
+        async with self.client("token-alice") as a_http, self.client("token-carol") as c_http, self.client("token-bob") as b_http:
+            async with streamable_http_client("https://mcp.example/mcp", http_client=a_http) as (ar, aw, _), \
+                       streamable_http_client("https://mcp.example/mcp", http_client=c_http) as (cr, cw, _), \
+                       streamable_http_client("https://mcp.example/mcp", http_client=b_http) as (br, bw, _):
+                async with ClientSession(ar, aw) as alice, ClientSession(cr, cw) as carol, ClientSession(br, bw) as bob:
+                    await asyncio.gather(alice.initialize(), carol.initialize(), bob.initialize())
+                    tools = {tool.name: tool for tool in (await carol.list_tools()).tools}
+                    self.assertIn("context_search", tools)
+                    self.assertEqual(set(tools["context_search"].inputSchema["required"]), {"project_id", "query"})
+                    published = await alice.call_tool("context_publish", {"project_id": "shared", "summary": "Decision", "content": "unique blue-green"})
+                    self.assertFalse(published.isError, published)
+                    context_id = published.structuredContent["context_id"]
+                    args = {"project_id": "shared", "query": "BLUE-GREEN", "limit": 1}
+                    found = await carol.call_tool("context_search", args)
+                    self.assertFalse(found.isError, found)
+                    rows = found.structuredContent["result"]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["context_id"], context_id)
+                    self.assertNotIn("content", rows[0])
+                    page = await carol.call_tool("context_search_page", args)
+                    self.assertFalse(page.isError, page)
+                    self.assertEqual(rows, page.structuredContent["items"])
+                    isolated = await bob.call_tool("context_search", args)
+                    self.assertFalse(isolated.isError, isolated)
+                    self.assertEqual(isolated.structuredContent["result"], [])
+                    for limit in (0, 101, True, "1"):
+                        invalid = await carol.call_tool("context_search", {**args, "limit": limit})
+                        self.assertTrue(invalid.isError, invalid)
+                    revised = await alice.call_tool("context_publish", {"project_id": "shared", "summary": "Decision", "content": "replacement", "context_id": context_id, "expected_version": 1})
+                    self.assertFalse(revised.isError, revised)
+                    stale = await carol.call_tool("context_search", args)
+                    self.assertFalse(stale.isError, stale)
+                    self.assertEqual(stale.structuredContent["result"], [])
+                    self.store.set_membership("tenant-a", "shared", "carol", None)
+                    self.assertTrue((await carol.call_tool("context_search", args)).isError)
+        self.tokens["mcp-only"] = ("alice", "mcp")
+        async with self.client("mcp-only") as client:
+            response = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "context_search", "arguments": args}},
+                headers={"Accept": "application/json, text/event-stream"})
+            self.assertEqual(response.status_code, 403)
+            self.assertIn('scope="mcp context.read"', response.headers["www-authenticate"])
+
+    @with_lifespan
     async def test_remote_tool_scopes_references_and_bounded_artifacts(self):
         async with self.client("token-alice") as http:
             async with streamable_http_client("https://mcp.example/mcp", http_client=http) as (read, write, _):

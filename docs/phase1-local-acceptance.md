@@ -21,6 +21,19 @@ demo ranked account recovery correctly and denied retrieval after revocation.
 Before the Phase 2 gateway work, the full suite ran 118 tests with 117 passing and
 one optional host test skipped; GitHub CI passed on Python 3.11–3.14.
 
+## Literal-search transport compatibility
+
+Both stdio and authenticated Streamable HTTP expose `context_search` and
+`context_search_page`. The local host binds the project at startup; remote
+calls require an explicit `project_id` and the `context.read` scope.
+Both accept a literal `query` and an optional integer `limit` (1–100,
+default 100). The non-paginated tool returns metadata in the SDK's structured
+`result` array, ordered by revision creation time descending then context ID.
+The paginated tool returns `items` and `next_cursor`, ordered by context ID;
+it also accepts `after`. Neither returns raw context content or old revisions.
+Both delegate to the same store authorization and document-visibility policy.
+This addresses a tool-name mismatch, not independent AI host acceptance.
+
 ## Deferred verification and deployment
 
 The original exit criterion requires permission-aware sharing across three
