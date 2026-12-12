@@ -1,6 +1,6 @@
 # Federated knowledge bases — proposed extension
 
-Status: design only. User-requested extension to P1.08–P1.10, P1.07, P3.19
+Status: KB.01 local namespace foundation implemented; subsequent slices remain planned. User-requested extension to P1.08–P1.10, P1.07, P3.19
 and the enterprise governance roadmap. This does not add completed tasks or
 claim live provider integration. The existing context, artifact and semantic
 memory stores remain authoritative until the new authorization design is tested.
@@ -108,3 +108,7 @@ Do not expose any private namespace until the identity and access tests pass.
 Existing evidence: [semantic memory](semantic-memory.md),
 [implementation status](implementation-status.md),
 [retention](phase3-retention.md), [provenance](phase3-provenance.md).
+
+## Implementation evidence
+
+KB.01: [local namespace foundation](kb01-namespace-foundation.md) adds dedicated service-principal bindings, explicit shared grants, immutable revisions and scoped audit. Transport integration, native provider memory, promotion and semantic indexing remain pending.
