@@ -320,13 +320,13 @@ class ExecutionAdmissionRuntimeRole(ContextRuntimeRole):
         return tables, sequence
 
 
-class ExecutionAttemptRuntimeRole(ContextRuntimeRole):
+class ExecutionAttemptRuntimeRole(ExecutionAdmissionRuntimeRole):
     """Version-13 attempt/outcome service; never issues admissions or claims."""
 
     def _profile(self, version):
         if version != 13:
             raise RuntimeRoleError("version-13 migration ledger required")
-        tables, sequence = ExecutionAdmissionRuntimeRole._profile(self, version)
+        tables, sequence = super()._profile(version)
         tables.update({name: ("SELECT",) for name in _EXECUTION_TABLES})
         tables.update({name: ("SELECT", "INSERT") for name in _ATTEMPT_TABLES})
         return tables, sequence
