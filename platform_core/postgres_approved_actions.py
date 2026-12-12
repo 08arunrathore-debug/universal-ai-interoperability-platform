@@ -1,6 +1,6 @@
 """Explicitly approved external actions; trusted operator handlers only.
 
-No model-generated automatic dispatch, credential broker bridge, or replay.
+No model-generated automatic dispatch or replay.
 An uncertain effect stays unknown, even after an operator records a finding.
 """
 import asyncio
@@ -111,6 +111,12 @@ class PostgresApprovedActions:
             raise Conflict("approved handler configuration unavailable")
         return binding
 
+    def _check_handler(self,conn,key,kind,handler):
+        """Trusted service specialization may impose additional current policy."""
+
+    async def _invoke(self,handler,payload,worker,project,action,binding,ident):
+        return await handler.execute(payload)
+
     def _load(self,conn,principal,project,action):
         authorize_project(conn,principal,project,operation="action.read")
         key=(principal.tenant_id,project)
@@ -139,6 +145,7 @@ class PostgresApprovedActions:
             authorize_project(conn,principal,project,operation="action.read")
             key=(principal.tenant_id,project)
             handler=self._handler(key,kind)
+            self._check_handler(conn,key,kind,handler)
             raw,canonical=_scan(conn,key,payload)
             _dlp(conn,key,kind,request_key,handler.destination)
             handler.handler.validate(json.loads(raw))
@@ -176,6 +183,7 @@ class PostgresApprovedActions:
             raise AccessDenied("service worker required")
         self._load(conn,principal,project,action)
         handler=self._handler(key,item["kind"],item["destination"],item["config_digest"])
+        self._check_handler(conn,key,item["kind"],handler)
         handler.handler.validate(json.loads(_json(item["payload"])[0]))
         return key,item,handler,_hash([*key,action,item["binding"],reviewer.user_id,worker,"external-action-v1"])
 
@@ -316,7 +324,7 @@ class PostgresApprovedActions:
                 raise Conflict("claim expired")
             try:
                 async with asyncio.timeout(min(30,remaining)):
-                    result=await handler.execute(payload)
+                    result=await self._invoke(handler,payload,worker,project,action,approval_binding,ident)
                 raw,canonical=_json(result)
             except Exception:
                 raise ExternalActionUnavailable("External outcome uncertain; inspect claim, do not retry") from None

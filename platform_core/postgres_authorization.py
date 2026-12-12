@@ -26,6 +26,7 @@ _OPERATIONS = {
     "task.local_dispatch.approve": True, "task.local_dispatch.run": True,
     "action.read": False, "action.submit": True, "action.approve": True,
     "action.execute": True, "action.manage": True,
+    "action.credential.use": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")
