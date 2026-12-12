@@ -30,6 +30,8 @@ _REGISTRY_TABLES = ("model_deployments", "agents")
 _EXECUTION_TABLES = ("execution_budgets", "execution_admissions", "execution_claims")
 _ATTEMPT_TABLES = ("execution_attempts", "execution_outcomes")
 _OUTBOX_TABLES = ("execution_outbox", "outbox_leases", "outbox_receipts")
+_EXTERNAL_ACTION_TABLES = ("external_action_requests", "external_action_decisions", "external_action_claims",
+    "external_action_outcomes", "external_action_reconciliations")
 
 
 class RuntimeRoleError(PersistenceError):
@@ -37,7 +39,7 @@ class RuntimeRoleError(PersistenceError):
 
 
 class ContextRuntimeRole:
-    """Dry-run or grant context privileges on schema versions 2 through 15."""
+    """Dry-run or grant context privileges on schema versions 2 through 16."""
 
     def __init__(self, database, role):
         if not isinstance(database, PostgresDatabase):
@@ -58,8 +60,8 @@ class ContextRuntimeRole:
         return row[0]
 
     def _profile(self, version):
-        if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-2 through version-15 migration ledger required")
+        if version not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-2 through version-16 migration ledger required")
         tables = dict(_TABLES)
         if version >= 3:
             tables.update({name: () for name in _KNOWLEDGE_TABLES})
@@ -85,8 +87,10 @@ class ContextRuntimeRole:
             tables.update({name: () for name in _ATTEMPT_TABLES})
         if version >= 14:
             tables.update({name: () for name in _OUTBOX_TABLES})
-        if version == 15:
+        if version >= 15:
             tables["local_dispatch_consents"] = ()
+        if version == 16:
+            tables.update({name: () for name in _EXTERNAL_ACTION_TABLES})
         return tables, ("USAGE",)
 
     def _inspect(self, conn):
@@ -192,11 +196,11 @@ class ContextRuntimeRole:
 
 
 class KnowledgeRuntimeRole(ContextRuntimeRole):
-    """Version-3 through 15 authored knowledge-only service role; never a tenant-specific credential."""
+    """Version-3 through 16 authored knowledge-only service role; never a tenant-specific credential."""
 
     def _profile(self, version):
-        if version not in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-3 through version-15 migration ledger required")
+        if version not in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-3 through version-16 migration ledger required")
         tables = {name: ("SELECT",) for name in _READ + _KNOWLEDGE_READ}
         tables.update({name: ("SELECT", "INSERT") for name in _KNOWLEDGE_APPEND})
         tables.update({name: () for name in _APPEND + ("schema_migrations",)})
@@ -222,17 +226,19 @@ class KnowledgeRuntimeRole(ContextRuntimeRole):
             tables.update({name: () for name in _ATTEMPT_TABLES})
         if version >= 14:
             tables.update({name: () for name in _OUTBOX_TABLES})
-        if version == 15:
+        if version >= 15:
             tables["local_dispatch_consents"] = ()
+        if version == 16:
+            tables.update({name: () for name in _EXTERNAL_ACTION_TABLES})
         return tables, ()
 
 
 class PromotionRuntimeRole(ContextRuntimeRole):
-    """Dedicated version-4 through 15 promotion service; no authored-content mutation."""
+    """Dedicated version-4 through 16 promotion service; no authored-content mutation."""
 
     def _profile(self, version):
-        if version not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-4 through version-15 migration ledger required")
+        if version not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-4 through version-16 migration ledger required")
         tables, sequence = KnowledgeRuntimeRole._profile(self, version)
         tables.update({name: ("SELECT",) for name in ("knowledge_items", "knowledge_revisions", "knowledge_approvers")})
         tables.update({name: ("SELECT", "INSERT") for name in ("knowledge_promotions", "knowledge_promotion_events")})
@@ -243,8 +249,8 @@ class IngestionRuntimeRole(KnowledgeRuntimeRole):
     """Version-6 trusted ingestion service; append lineage, never mutate context."""
 
     def _profile(self, version):
-        if version not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-6 through version-15 migration ledger required")
+        if version not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-6 through version-16 migration ledger required")
         tables, sequence = super()._profile(version)
         tables["knowledge_sources"] = ("SELECT", "INSERT")
         return tables, sequence
@@ -254,8 +260,8 @@ class OrganizationRuntimeRole(ContextRuntimeRole):
     """Version-7 read-only organization service; no context or promotion access."""
 
     def _profile(self, version):
-        if version not in (7, 8, 9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-7 through version-15 migration ledger required")
+        if version not in (7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-7 through version-16 migration ledger required")
         tables, sequence = KnowledgeRuntimeRole._profile(self, version)
         tables.update({name: ("SELECT",) for name in _ORG_TABLES})
         tables.update({name: ("SELECT",) for name in ("knowledge_items","knowledge_revisions")})
@@ -267,8 +273,8 @@ class DocumentRuntimeRole(ContextRuntimeRole):
     """Version-8 document service; append-only artifacts/handoffs, read-only context."""
 
     def _profile(self, version):
-        if version not in (8, 9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-8 through version-15 migration ledger required")
+        if version not in (8, 9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-8 through version-16 migration ledger required")
         tables, sequence = super()._profile(version)
         tables.update({name: ("SELECT", "INSERT") for name in _DOCUMENT_TABLES})
         tables["contexts"] = ()
@@ -280,8 +286,8 @@ class SemanticRuntimeRole(ContextRuntimeRole):
     """Version-9 append-only vector indexer; read-only knowledge and promotions."""
 
     def _profile(self, version):
-        if version not in (9, 10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-9 through version-15 migration ledger required")
+        if version not in (9, 10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-9 through version-16 migration ledger required")
         tables, sequence = PromotionRuntimeRole._profile(self, version)
         tables.update({name: ("SELECT",) for name in ("knowledge_promotions","knowledge_promotion_events")})
         tables["knowledge_vectors"] = ("SELECT", "INSERT")
@@ -292,8 +298,8 @@ class TaskIntentRuntimeRole(ContextRuntimeRole):
     """Version-10 non-executable task intent service; append-only lifecycle."""
 
     def _profile(self, version):
-        if version not in (10, 11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-10 through version-15 migration ledger required")
+        if version not in (10, 11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-10 through version-16 migration ledger required")
         tables, sequence = super()._profile(version)
         tables.update({name: ("SELECT", "INSERT") for name in _TASK_INTENT_TABLES})
         if version >= 14:
@@ -307,8 +313,8 @@ class RegistryRuntimeRole(ContextRuntimeRole):
     """Version-11 deployment reader; no model execution or registry mutation."""
 
     def _profile(self, version):
-        if version not in (11, 12, 13, 14, 15):
-            raise RuntimeRoleError("version-11 through version-15 migration ledger required")
+        if version not in (11, 12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-11 through version-16 migration ledger required")
         tables, _ = super()._profile(version)
         tables.update({name: () for name in _APPEND})
         tables.update({name: ("SELECT",) for name in _REGISTRY_TABLES})
@@ -319,8 +325,8 @@ class ExecutionAdmissionRuntimeRole(ContextRuntimeRole):
     """Version-12 bounded admission/claim service, no task or registry mutation."""
 
     def _profile(self, version):
-        if version not in (12, 13, 14, 15):
-            raise RuntimeRoleError("version-12 through version-15 migration ledger required")
+        if version not in (12, 13, 14, 15, 16):
+            raise RuntimeRoleError("version-12 through version-16 migration ledger required")
         tables, sequence = super()._profile(version)
         tables.update({name: ("SELECT",) for name in _TASK_INTENT_TABLES + _REGISTRY_TABLES})
         tables["contexts"] = ()
@@ -337,8 +343,8 @@ class ExecutionAttemptRuntimeRole(ExecutionAdmissionRuntimeRole):
     """Version-13 attempt/outcome service; never issues admissions or claims."""
 
     def _profile(self, version):
-        if version not in (13, 14, 15):
-            raise RuntimeRoleError("version-13 through version-15 migration ledger required")
+        if version not in (13, 14, 15, 16):
+            raise RuntimeRoleError("version-13 through version-16 migration ledger required")
         tables, sequence = super()._profile(version)
         tables.update({name: ("SELECT",) for name in _EXECUTION_TABLES})
         tables.update({name: ("SELECT", "INSERT") for name in _ATTEMPT_TABLES})
@@ -349,8 +355,8 @@ class OutboxRuntimeRole(ContextRuntimeRole):
     """Version-14 service; metadata delivery only, not a task producer."""
 
     def _profile(self, version):
-        if version not in (14, 15):
-            raise RuntimeRoleError("version-14 or version-15 migration ledger required")
+        if version not in (14, 15, 16):
+            raise RuntimeRoleError("version-14 through version-16 migration ledger required")
         tables, _ = super()._profile(version)
         tables.update({name: () for name in _APPEND})
         tables["context_revisions"] = ("SELECT",)
@@ -365,8 +371,21 @@ class LocalDispatchRuntimeRole(ExecutionAttemptRuntimeRole):
     """Version-15 trusted local dispatch service; append consent, attempts and outcomes."""
 
     def _profile(self, version):
-        if version != 15:
-            raise RuntimeRoleError("version-15 migration ledger required")
+        if version not in (15, 16):
+            raise RuntimeRoleError("version-15 or version-16 migration ledger required")
         tables, sequence = super()._profile(version)
         tables["local_dispatch_consents"] = ("SELECT", "INSERT")
+        return tables, sequence
+
+
+class ExternalActionRuntimeRole(ContextRuntimeRole):
+    """Version-16 action service. No task, context, model or policy mutations."""
+
+    def _profile(self, version):
+        if version != 16:
+            raise RuntimeRoleError("version-16 migration ledger required")
+        tables, sequence = super()._profile(version)
+        tables["contexts"] = ()
+        tables["context_revisions"] = ()
+        tables.update({name: ("SELECT", "INSERT") for name in _EXTERNAL_ACTION_TABLES})
         return tables, sequence
