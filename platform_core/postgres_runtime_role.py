@@ -18,6 +18,9 @@ _TABLES = {name: ("SELECT",) for name in _READ} | {
     name: ("SELECT", "INSERT") for name in _APPEND
 } | {"schema_migrations": ()}
 _SEQUENCE = "audit_events_seq_seq"
+_KNOWLEDGE_READ = ("applications", "knowledge_namespaces", "knowledge_grants")
+_KNOWLEDGE_APPEND = ("knowledge_items", "knowledge_revisions", "knowledge_audit")
+_KNOWLEDGE_TABLES = _KNOWLEDGE_READ + _KNOWLEDGE_APPEND
 
 
 class RuntimeRoleError(PersistenceError):
@@ -25,7 +28,7 @@ class RuntimeRoleError(PersistenceError):
 
 
 class ContextRuntimeRole:
-    """Dry-run or grant a fixed profile on the exact version-2 schema."""
+    """Dry-run or grant context privileges on schema versions 2 and 3."""
 
     def __init__(self, database, role):
         if not isinstance(database, PostgresDatabase):
@@ -45,9 +48,16 @@ class ContextRuntimeRole:
             raise RuntimeRoleError("privilege inspection unavailable")
         return row[0]
 
+    def _profile(self, version):
+        if version not in (2, 3):
+            raise RuntimeRoleError("version-2 or version-3 migration ledger required")
+        tables = dict(_TABLES)
+        if version == 3:
+            tables.update({name: () for name in _KNOWLEDGE_TABLES})
+        return tables, ("USAGE",)
+
     def _inspect(self, conn):
-        if SchemaMigrator._ledger(conn) != 2:
-            raise RuntimeRoleError("exact version-2 migration ledger required")
+        tables, sequence_allowed = self._profile(SchemaMigrator._ledger(conn))
         row = conn.execute(
             """SELECT oid, rolsuper, rolcreaterole, rolcreatedb, rolreplication,
                       rolbypassrls, rolcanlogin
@@ -77,7 +87,7 @@ class ContextRuntimeRole:
             (SCHEMA,),
         ).fetchall()
         actual = {name: kind for name, kind, owner in relations}
-        expected = {name: "r" for name in _TABLES} | {_SEQUENCE: "S"}
+        expected = {name: "r" for name in tables} | {_SEQUENCE: "S"}
         if actual != expected or any(owner == oid for _, _, owner in relations):
             raise RuntimeRoleError("unexpected schema relations or runtime ownership")
         missing = []
@@ -92,7 +102,7 @@ class ContextRuntimeRole:
                             "REFERENCES", "TRIGGER"]
         if conn.info.server_version >= 170000:
             table_privileges.append("MAINTAIN")
-        for name, allowed in _TABLES.items():
+        for name, allowed in tables.items():
             resource = f"{SCHEMA}.{name}"
             for privilege in table_privileges:
                 present = p(conn, "has_table_privilege", resource, privilege)
@@ -113,10 +123,10 @@ class ContextRuntimeRole:
         for privilege in ("USAGE", "SELECT", "UPDATE"):
             present = p(conn, "has_sequence_privilege", resource, privilege)
             if p(conn, "has_sequence_privilege", resource, privilege + " WITH GRANT OPTION") or (
-                privilege != "USAGE" and present
+                privilege not in sequence_allowed and present
             ):
                 raise RuntimeRoleError("excessive sequence privileges")
-            if privilege == "USAGE" and not present:
+            if privilege in sequence_allowed and not present:
                 missing.append(("SEQUENCE", resource, privilege))
         return missing
 
@@ -146,3 +156,15 @@ class ContextRuntimeRole:
             raise
         except Exception:
             raise RuntimeRoleError("runtime grant inspection or commit failed; inspect status") from None
+
+
+class KnowledgeRuntimeRole(ContextRuntimeRole):
+    """Version-3 knowledge-only service role; never a tenant-specific credential."""
+
+    def _profile(self, version):
+        if version != 3:
+            raise RuntimeRoleError("exact version-3 migration ledger required")
+        tables = {name: ("SELECT",) for name in _READ + _KNOWLEDGE_READ}
+        tables.update({name: ("SELECT", "INSERT") for name in _KNOWLEDGE_APPEND})
+        tables.update({name: () for name in _APPEND + ("schema_migrations",)})
+        return tables, ()

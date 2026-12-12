@@ -4,7 +4,10 @@ import unittest
 from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
-from platform_core.postgres_runtime_role import ContextRuntimeRole, RuntimeRoleError, _TABLES, _SEQUENCE
+from platform_core.postgres_runtime_role import (
+    ContextRuntimeRole, KnowledgeRuntimeRole, RuntimeRoleError,
+    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES,
+)
 
 
 class Result:
@@ -120,3 +123,33 @@ class RuntimeRoleTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.role.configure(execute=1)
         for role in ("owner", "runtime; DROP TABLE x"):
             with self.assertRaises(ValueError): ContextRuntimeRole(self.db, role)
+
+    def test_version_three_context_role_denies_knowledge_tables(self):
+        self.ledger.return_value = 3
+        self.fixture.extra = [(name, "r", 99) for name in _KNOWLEDGE_TABLES]
+        self.assertTrue(self.role.configure(execute=True)["verified"])
+        self.assertEqual(len(self.fixture.grants), 16)
+        self.assertFalse(any("knowledge_" in resource for _,resource,_ in self.fixture.grants))
+        self.fixture.grants.add(("TABLE", "uai_persistence.knowledge_revisions", "SELECT"))
+        with self.assertRaises(RuntimeRoleError):
+            self.role.configure()
+
+    def test_knowledge_role_separation_and_idempotence(self):
+        knowledge = KnowledgeRuntimeRole(self.db, "runtime")
+        with self.assertRaises(RuntimeRoleError):
+            knowledge.configure()
+        self.ledger.return_value = 3
+        self.fixture.extra = [(name, "r", 99) for name in _KNOWLEDGE_TABLES]
+        plan = knowledge.configure()
+        self.assertFalse(plan["verified"])
+        self.assertEqual(len(plan["grants"]), 18)
+        self.assertTrue(knowledge.configure(execute=True)["verified"])
+        self.assertEqual(knowledge.configure(execute=True)["grants"], [])
+        grants = self.fixture.grants
+        self.assertIn(("TABLE", "uai_persistence.knowledge_revisions", "INSERT"), grants)
+        self.assertNotIn(("TABLE", "uai_persistence.knowledge_grants", "INSERT"), grants)
+        self.assertNotIn(("TABLE", "uai_persistence.contexts", "SELECT"), grants)
+        self.assertNotIn(("SEQUENCE", "uai_persistence.audit_events_seq_seq", "USAGE"), grants)
+        grants.add(("TABLE", "uai_persistence.knowledge_revisions", "UPDATE"))
+        with self.assertRaises(RuntimeRoleError):
+            knowledge.configure()
