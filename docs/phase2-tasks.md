@@ -121,3 +121,7 @@ multi-agent coding and business-automation exit scenarios. The separate [framewo
 ## Signed point-to-point delivery
 
 See [event delivery](phase2-event-delivery.md) for the durable receiver, signed HTTP adapter and opt-in isolated publisher. Distributed broker acceptance remains outstanding.
+
+## Automatic recovery sweeps
+
+See [task recovery](phase2-task-recovery.md) for the opt-in foreground recovery worker, shared fencing transition and bounded authorized sweeps. Unknown work is never automatically replayed.
