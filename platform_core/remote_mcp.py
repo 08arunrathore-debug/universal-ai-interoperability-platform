@@ -43,6 +43,7 @@ _TOOL_SCOPES = {
     "knowledge_get": "knowledge.read", "knowledge_history": "knowledge.read",
     "knowledge_publish": "knowledge.write", "knowledge_update": "knowledge.write",
     "knowledge_promote_request": "knowledge.share", "knowledge_revoke": "knowledge.share",
+    "knowledge_semantic_index": "knowledge.write", "knowledge_semantic_search": "knowledge.read",
     "context_get": "context.read", "context_list_page": "context.read", "context_search": "context.read", "context_search_page": "context.read",
     "context_publish": "context.write", "context_semantic_index": "context.write", "context_semantic_search": "context.read",
     "artifact_get": "artifact.read", "artifact_list": "artifact.read", "artifact_publish": "artifact.write",
@@ -270,7 +271,7 @@ def _https_url(value, name):
 
 def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *,
                       allowed_hosts: list[str], allowed_origins: list[str], resource_url: str, issuer_url: str,
-                      memory=None):
+                      memory=None, knowledge_memory=None):
     """Create a stateless ASGI app for explicit trusted dependencies and allowlists.
 
     Metadata GET and allowlisted browser preflight do not require tokens. TokenVerifier's
@@ -319,7 +320,11 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
         return bound[0]
 
     from .knowledge_transport import register_remote
-    register_remote(server, store, identity)
+    from .knowledge_semantic import KnowledgeSemantic
+    if knowledge_memory is not None and (not isinstance(knowledge_memory, KnowledgeSemantic)
+                                         or knowledge_memory.store is not store):
+        raise ValueError("knowledge semantic memory must use this context store")
+    register_remote(server, store, identity, semantic=knowledge_memory)
 
     @server.tool(structured_output=True)
     async def project_list(ctx: Context, limit: Annotated[int, Strict()] = 100,

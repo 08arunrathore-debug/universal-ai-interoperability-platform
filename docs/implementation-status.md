@@ -118,3 +118,5 @@ KB.01: [Local knowledge namespace foundation](kb01-namespace-foundation.md) adde
 KB.02: [Knowledge retrieval and transport integration](kb02-knowledge-retrieval.md) implemented with explicit knowledge scopes and current namespace authorization. SDK and ASGI fixture tests are not independent AI product acceptance.
 
 KB.03: [Revision-bound promotion](kb03-knowledge-promotion.md) adds private-to-shared references, independent explicit reviewer grants, review/decision API, request/revoke MCP and live source permission checks. No native provider acceptance or derived-artifact revocation claim.
+
+KB.04: [Namespace-aware semantic retrieval](kb04-knowledge-semantic.md) implemented with explicit local embedding configuration and live promotion checks. Actual knowledge-model quality, retention and production vector storage remain open.

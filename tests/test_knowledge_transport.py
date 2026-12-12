@@ -180,3 +180,22 @@ class KnowledgeTransportTests(unittest.IsolatedAsyncioTestCase):
                             "params":{"name":"knowledge_get","arguments":args}},
                             headers={"Accept":"application/json, text/event-stream"})
                         self.assertEqual(response.status_code,403)
+
+    async def test_semantic_http_explicit_configuration_and_scopes(self):
+        from platform_core.knowledge_semantic import KnowledgeSemantic
+        class Fixture:
+            fingerprint = "transport-test"
+            def embed(self,texts): return [[1,0] for _ in texts]
+        memory=KnowledgeSemantic(self.store,Fixture())
+        app=create_app(self.store,self.identities,self.verifier("https://api.example"),knowledge_memory=memory)
+        ns="/v1/projects/project/knowledge/"+self.private["a"]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://api.example") as c:
+            def h(token): return {"Authorization":"Bearer "+token}
+            path=ns+"/semantic-index/"+self.secret["knowledge_id"]
+            self.assertEqual((await c.post(path,headers=h("read"))).status_code,403)
+            indexed=await c.post(path,headers=h("a"))
+            self.assertEqual(indexed.status_code,200,indexed.text)
+            found=await c.post(ns+"/semantic-search",json={"query":"finding"},headers=h("a"))
+            self.assertEqual(found.status_code,200,found.text)
+            self.assertEqual(found.json()["items"][0]["knowledge_id"],self.secret["knowledge_id"])
+            self.assertEqual((await c.post(ns+"/semantic-search",json={"query":"finding"},headers=h("b"))).status_code,404)

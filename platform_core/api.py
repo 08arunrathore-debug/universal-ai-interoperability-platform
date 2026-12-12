@@ -126,7 +126,7 @@ class HandoffWrite(BaseModel):
 
 
 def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None,
-               orchestrator=None, actions=None, workloads=None) -> FastAPI:
+               orchestrator=None, actions=None, workloads=None, knowledge_memory=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -229,7 +229,11 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             raise HTTPException(403, "Access denied") from None
 
     from .knowledge_api import register_knowledge_routes
-    register_knowledge_routes(app, store, principal_for)
+    from .knowledge_semantic import KnowledgeSemantic
+    if knowledge_memory is not None and (not isinstance(knowledge_memory, KnowledgeSemantic)
+                                         or knowledge_memory.store is not store):
+        raise ValueError("knowledge semantic memory must use this context store")
+    register_knowledge_routes(app, store, principal_for, semantic=knowledge_memory)
 
     @app.get("/healthz")
     async def health():

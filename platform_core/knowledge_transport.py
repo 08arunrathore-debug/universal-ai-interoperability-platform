@@ -22,7 +22,7 @@ def _call(fn, *args, **kwargs):
         raise ValueError("Invalid knowledge request") from None
 
 
-def register_local(server, store, principal, project):
+def register_local(server, store, principal, project, *, semantic=None):
     kb = KnowledgeStore(store)
 
     @server.tool(structured_output=True)
@@ -72,8 +72,20 @@ def register_local(server, store, principal, project):
         """Withdraw a sharing request or reference; cannot recall already disclosed copies."""
         return _call(kb.revoke_promotion,principal,project,namespace_id,promotion_id,expected_revision=expected_revision)
 
+    if semantic is not None:
+        @server.tool(structured_output=True)
+        def knowledge_semantic_index(namespace_id: str, knowledge_id: str) -> dict[str, Any]:
+            """Explicitly index authorized current knowledge with the local model."""
+            return _call(semantic.index,principal,project,namespace_id,knowledge_id)
 
-def register_remote(server, store, identity):
+        @server.tool(structured_output=True)
+        def knowledge_semantic_search(namespace_id: str, query: str, limit: Annotated[int, Strict()] = 10,
+                                      mode: str = "semantic") -> dict[str, Any]:
+            """Rank indexed authorized metadata; no content or private source IDs."""
+            return _call(semantic.search,principal,project,namespace_id,query,limit=limit,mode=mode)
+
+
+def register_remote(server, store, identity, *, semantic=None):
     kb = KnowledgeStore(store)
 
     async def call(ctx, scope, fn, project_id, *args, **kwargs):
@@ -133,3 +145,16 @@ def register_remote(server, store, identity):
         """Withdraw sharing; previously disclosed copies cannot be recalled."""
         return await call(ctx,"knowledge.share",kb.revoke_promotion,project_id,namespace_id,
                           promotion_id,expected_revision=expected_revision)
+
+    if semantic is not None:
+        @server.tool(structured_output=True)
+        async def knowledge_semantic_index(project_id: str, namespace_id: str, knowledge_id: str,
+                                           ctx: Context) -> dict[str, Any]:
+            """Index authorized current knowledge with the configured local model."""
+            return await call(ctx,"knowledge.write",semantic.index,project_id,namespace_id,knowledge_id)
+
+        @server.tool(structured_output=True)
+        async def knowledge_semantic_search(project_id: str, namespace_id: str, query: str, ctx: Context,
+                limit: Annotated[int, Strict()] = 10, mode: str = "semantic") -> dict[str, Any]:
+            """Rank indexed authorized metadata; no content or private source IDs."""
+            return await call(ctx,"knowledge.read",semantic.search,project_id,namespace_id,query,limit=limit,mode=mode)
