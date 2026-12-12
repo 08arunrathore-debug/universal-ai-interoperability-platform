@@ -50,3 +50,7 @@ Sign the exact bytes sent by n8n's HTTP Request node. The endpoint verifies auth
 ## Verification
 
 Seven fixture integration tests cover signed inbound requests, replay/idempotency, expiry, key mismatch, current revocation, approved GitHub effects, outbound n8n acknowledgement, fixed destinations, redirect rejection and unknown/no-retry outcomes. A combined business workflow exercises signed inbound event → approved planner task → reviewed issue payload → approved GitHub fixture effect with durable audits. Model/GitHub/n8n responses in this scenario are explicitly test doubles. Real n8n deployment, worker credential rotation, downstream deduplication and live product integration remain unverified under the owner's no-subscription/key waiver.
+
+## Disposable round-trip acceptance
+
+See the [n8n round-trip harness](phase2-n8n-acceptance.md) for a generated local workflow, private test credentials and one-shot durable exchange verification. Fixture coverage is not a live n8n result.
