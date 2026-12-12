@@ -13,6 +13,7 @@ from .postgres_persistence import PersistenceError
 _OPERATIONS = {
     "project.read": False, "context.read": False,
     "context.write": True, "audit.read": True,
+    "knowledge.read": False, "knowledge.write": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")
@@ -87,9 +88,10 @@ def _policy_allows(policy, subject, operation, role):
 def authorize_project(conn, principal, project, *, operation):
     """Require live membership and policy in the caller's serializable snapshot.
 
-    Only the four supported operations are accepted. Discovery additionally
+    Only the explicitly supported operations are accepted. Discovery additionally
     requires a document check for every returned context, and individual
     context reads/writes must use authorize_context/authorize_publication.
+    Knowledge operations additionally require namespace authorization.
     Returned role is informational, not a reusable grant.
     """
     if not isinstance(operation, str) or operation not in _OPERATIONS:
@@ -165,3 +167,4 @@ def authorize_publication(conn, principal, project, summary, content, *, context
         _deny()
     check_content(summary, content, personal_data=bool(row and row[0]))
     return role
+
