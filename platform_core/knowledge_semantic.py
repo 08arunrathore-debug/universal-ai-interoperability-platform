@@ -36,6 +36,9 @@ class KnowledgeSemantic:
         row = db.execute("""SELECT * FROM knowledge_revisions WHERE tenant_id=? AND project_id=?
             AND namespace_id=? AND knowledge_id=? ORDER BY version DESC LIMIT 1""",(*key,ident)).fetchone()
         if row is not None:
+            from .knowledge_lifecycle import live
+            if not live(db,self.store,principal,project,key,ident,ns["classification"]):
+                return None
             return self.kb._record(row,ns)
         if ns["kind"] == "shared":
             return self.kb._promoted_record(db,principal,project,key,ident)

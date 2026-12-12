@@ -9,6 +9,7 @@ from .application_registry import ApplicationRegistry
 from .context_store import (AccessDenied, Conflict, ContextStore, NotFound,
                             Principal, IntegrityError, _identifier, _text, _verify_content)
 from .content_policy import ContentRejected
+from .knowledge_lifecycle import SCHEMA, live, key_hash
 
 
 def _revision(value):
@@ -109,6 +110,7 @@ class KnowledgeStore:
                     FOREIGN KEY(tenant_id,project_id,namespace_id) REFERENCES knowledge_namespaces(tenant_id,project_id,namespace_id)
                 );
             """)
+            db.executescript(SCHEMA)
 
     @staticmethod
     def _project(db, tenant, project):
@@ -268,17 +270,26 @@ class KnowledgeStore:
             db.execute("BEGIN IMMEDIATE")
             key, ns = self._authorize(db, principal, project, namespace, write=True)
             self.store._check_content(db, principal, project, title, content, request_key)
+            if db.execute("SELECT 1 FROM knowledge_erased_keys WHERE tenant_id=? AND project_id=? AND namespace_id=? AND key_hash=?",
+                          (*key,key_hash(principal.user_id,request_key))).fetchone():
+                raise Conflict("request key retired")
             prior = db.execute("""SELECT * FROM knowledge_revisions WHERE tenant_id=? AND project_id=?
                 AND namespace_id=? AND author=? AND request_key=?""", (*key, principal.user_id, request_key)).fetchone()
             if prior is not None:
                 if prior["request_hash"] != request_hash:
                     raise Conflict("request key already used")
+                if not live(db,self.store,principal,project,key,prior["knowledge_id"],ns["classification"]):
+                    raise NotFound("knowledge unavailable")
                 return self._record(prior, ns)
             if knowledge_id is None:
                 knowledge_id = str(uuid4())
                 db.execute("INSERT INTO knowledge_items VALUES (?,?,?,?)", (*key, knowledge_id))
                 current = 0
             else:
+                if not live(db,self.store,principal,project,key,knowledge_id,ns["classification"]):
+                    raise NotFound("knowledge unavailable")
+                if db.execute("SELECT 1 FROM knowledge_sources WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",(*key,knowledge_id)).fetchone():
+                    raise Conflict("source-bound imports cannot be edited")
                 current = db.execute("""SELECT MAX(version) FROM knowledge_revisions WHERE tenant_id=? AND project_id=?
                     AND namespace_id=? AND knowledge_id=?""", (*key, knowledge_id)).fetchone()[0]
                 if current is None:
@@ -318,7 +329,13 @@ class KnowledgeStore:
                     if promoted is not None:
                         return promoted
                 raise NotFound("knowledge unavailable")
-            return self._record(row, ns)
+            if not live(db,self.store,principal,project,key,knowledge_id,ns["classification"]):
+                raise NotFound("knowledge unavailable")
+            result=self._record(row,ns)
+            source=db.execute("SELECT kind,source_id,source_version,binding FROM knowledge_sources WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",(*key,knowledge_id)).fetchone()
+            if source:
+                result["source"]={"kind":source["kind"],"id":source["source_id"],"version":source["source_version"],"binding":source["binding"]}
+            return result
 
     def namespaces(self, principal, project):
         """Only the currently readable shared namespace and caller's private namespace."""
@@ -369,9 +386,18 @@ class KnowledgeStore:
                 AND r.version=(SELECT MAX(v.version) FROM knowledge_revisions v
                   WHERE v.tenant_id=r.tenant_id AND v.project_id=r.project_id
                   AND v.namespace_id=r.namespace_id AND v.knowledge_id=r.knowledge_id)
-                AND (instr(lower(r.title),lower(?))>0 OR instr(lower(r.content),lower(?))>0)
-                ORDER BY r.knowledge_id LIMIT ?""", (*key, after or "", query, query, limit+1)).fetchall()
-            items = [self._metadata(r, ns) for r in rows]
+                ORDER BY r.knowledge_id""", (*key, after or ""))
+            items = []
+            for r in rows:
+                if not live(db,self.store,principal,project,key,r["knowledge_id"],ns["classification"]):
+                    continue
+                match=db.execute("""SELECT 1 FROM knowledge_revisions WHERE tenant_id=? AND project_id=?
+                    AND namespace_id=? AND knowledge_id=? AND version=?
+                    AND (instr(lower(title),lower(?))>0 OR instr(lower(content),lower(?))>0)""",
+                    (*key,r["knowledge_id"],r["version"],query,query)).fetchone()
+                if match:
+                    items.append(self._metadata(r,ns))
+                    if len(items)>limit: break
             if ns["kind"] == "shared":
                 # Only inspect content after checking the current source and approval
                 # rights. Never include hidden IDs in cursors, counts or results.
@@ -409,6 +435,8 @@ class KnowledgeStore:
                     raise NotFound("knowledge unavailable")
                 return {"items": [{k:v for k,v in promoted.items() if k != "content"}] if after == 0 else [],
                         "next_cursor": None}
+            if not live(db,self.store,principal,project,key,knowledge_id,ns["classification"]):
+                raise NotFound("knowledge unavailable")
             rows = db.execute("""SELECT namespace_id,knowledge_id,version,author,title,content_hash,created_at
                 FROM knowledge_revisions WHERE tenant_id=? AND project_id=? AND namespace_id=?
                 AND knowledge_id=? AND version>? ORDER BY version LIMIT ?""",
@@ -476,6 +504,8 @@ class KnowledgeStore:
             AND namespace_id=? AND knowledge_id=? AND version=?""",(*key,ident,version)).fetchone()
         if row is None:
             raise NotFound("source unavailable")
+        if not live(db,self.store,principal,project,key,ident,ns["classification"]):
+            raise NotFound("source unavailable")
         record = self._record(row,ns)
         self.store._check_content(db,principal,project,record["title"],record["content"])
         binding = _digest(json.dumps([*key,ident,version,target,ns["classification"],dest["classification"],
@@ -524,6 +554,8 @@ class KnowledgeStore:
                 raise NotFound("pending promotion unavailable")
             source,binding,classification = self._source(db,Principal(key[0],row["requester"]),project,
                 row["source_namespace"],row["source_id"],row["source_version"],target)
+            if not live(db,self.store,principal,project,(*key[:2],row["source_namespace"]),row["source_id"],classification):
+                raise NotFound("source unavailable")
             if binding != row["binding_hash"] or classification != row["classification"]:
                 raise Conflict("promotion binding changed")
             return self._promotion_result(row) | {"title":source["title"],"content":source["content"],
@@ -544,6 +576,8 @@ class KnowledgeStore:
             if approved:
                 _,binding,classification = self._source(db,Principal(key[0],row["requester"]),project,
                     row["source_namespace"],row["source_id"],row["source_version"],target)
+                if not live(db,self.store,principal,project,(*key[:2],row["source_namespace"]),row["source_id"],classification):
+                    raise NotFound("source unavailable")
                 if binding != binding_hash or classification != row["classification"]:
                     raise Conflict("promotion binding changed")
             status = "approved" if approved else "rejected"
@@ -581,6 +615,11 @@ class KnowledgeStore:
             source,binding,classification = self._source(db,Principal(key[0],row["requester"]),project,
                 row["source_namespace"],row["source_id"],row["source_version"],key[2])
             self._reviewer(db,Principal(key[0],row["approver"]),project,key[2],row["requester"])
+            source_key=(*key[:2],row["source_namespace"])
+            if not live(db,self.store,principal,project,source_key,row["source_id"],classification):
+                return None
+            if not live(db,self.store,Principal(key[0],row["approver"]),project,source_key,row["source_id"],classification):
+                return None
             if binding != row["binding_hash"] or classification != row["classification"]:
                 return None
             return {"namespace_id":key[2],"knowledge_id":promotion_id,"version":1,

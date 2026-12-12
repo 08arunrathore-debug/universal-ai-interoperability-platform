@@ -1,6 +1,6 @@
 # Federated knowledge bases — proposed extension
 
-Status: KB.01–KB.04 local implementation; independent product acceptance and subsequent slices remain planned. User-requested extension to P1.08–P1.10, P1.07, P3.19
+Status: KB.01–KB.05 local implementation; independent product acceptance and subsequent slices remain planned. User-requested extension to P1.08–P1.10, P1.07, P3.19
 and the enterprise governance roadmap. This does not add completed tasks or
 claim live provider integration. The existing context, artifact and semantic
 memory stores remain authoritative until the new authorization design is tested.
@@ -118,3 +118,5 @@ KB.02: [knowledge retrieval and transport integration](kb02-knowledge-retrieval.
 KB.03: [revision-bound promotion](kb03-knowledge-promotion.md) adds independent operator review, pinned shared references, live source/approver policy and revocation in literal retrieval. Approval is intentionally REST/operator-only, not a model-callable MCP tool. Derived data, reviewer UI and real product acceptance remain pending.
 
 KB.04: [namespace-aware semantic retrieval](kb04-knowledge-semantic.md) adds explicit local indexing, model/revision binding, authorized semantic and hybrid metadata search, and opt-in MCP/REST adapters. Fixture retrieval tests are not live Ollama or production acceptance.
+
+KB.05: [explicit source-bound ingestion and retention](kb05-knowledge-lifecycle.md) adds private context/handoff/task imports, live dependency checks and operator-only expiry/purge with holds and vector/reference cleanup. Transport ingestion, dashboard, full derived lineage and physical erasure remain outstanding.
