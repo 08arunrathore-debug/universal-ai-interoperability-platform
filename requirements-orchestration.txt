@@ -1,3 +1,7 @@
 # Optional Phase 2 framework integration; not needed for the base hub.
 temporalio==1.37.0
 langgraph==1.2.25
+
+# Security: use releases that migrate off unpatched orjson (December 2026).
+langgraph-sdk==0.4.16
+langsmith==0.16.12
