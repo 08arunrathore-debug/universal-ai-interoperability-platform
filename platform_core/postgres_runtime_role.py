@@ -1,0 +1,148 @@
+"""Explicit operator-only grants for a dedicated trusted context runtime role.
+
+This is NOT tenant isolation, a user-facing authorization API or backend enablement.
+Existing roles are provisioned by the database operator, not by the application.
+"""
+from .postgres_persistence import (
+    LOCK_KEY, SCHEMA, PersistenceError, PostgresDatabase, PostgresTarget, SchemaMigrator,
+)
+
+# No policy mutation, ledger access, destructive writes or grant options.
+_READ = (
+    "projects", "memberships", "principal_suspensions", "principal_attributes",
+    "project_access_policies", "document_labels", "project_dlp_policies",
+    "project_retention",
+)
+_APPEND = ("contexts", "context_revisions", "audit_events")
+_TABLES = {name: ("SELECT",) for name in _READ} | {
+    name: ("SELECT", "INSERT") for name in _APPEND
+} | {"schema_migrations": ()}
+_SEQUENCE = "audit_events_seq_seq"
+
+
+class RuntimeRoleError(PersistenceError):
+    pass
+
+
+class ContextRuntimeRole:
+    """Dry-run or grant a fixed profile on the exact version-2 schema."""
+
+    def __init__(self, database, role):
+        if not isinstance(database, PostgresDatabase):
+            raise TypeError("PostgresDatabase required")
+        PostgresTarget(database.target.database, role)
+        if role == database.target.role:
+            raise ValueError("runtime role must differ from migration role")
+        self.database, self.role = database, role
+
+    def _privilege(self, conn, function, resource, privilege):
+        # All function names and resources are internal constants.
+        row = conn.execute(
+            f"SELECT pg_catalog.{function}(%s::name, %s::text, %s::text)",
+            (self.role, resource, privilege),
+        ).fetchone()
+        if row is None or type(row[0]) is not bool:
+            raise RuntimeRoleError("privilege inspection unavailable")
+        return row[0]
+
+    def _inspect(self, conn):
+        if SchemaMigrator._ledger(conn) != 2:
+            raise RuntimeRoleError("exact version-2 migration ledger required")
+        row = conn.execute(
+            """SELECT oid, rolsuper, rolcreaterole, rolcreatedb, rolreplication,
+                      rolbypassrls, rolcanlogin
+               FROM pg_catalog.pg_roles WHERE rolname = %s""",
+            (self.role,),
+        ).fetchone()
+        if not row or any(row[1:6]) or not row[6]:
+            raise RuntimeRoleError("dedicated unprivileged login role required")
+        oid = row[0]
+        if conn.execute(
+            """SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members
+               WHERE member = %s OR roleid = %s)""", (oid, oid)
+        ).fetchone()[0]:
+            raise RuntimeRoleError("runtime role must not have role memberships")
+        if conn.execute(
+            """SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database
+               WHERE datname = pg_catalog.current_database() AND datdba = %s)""",
+            (oid,),
+        ).fetchone()[0]:
+            raise RuntimeRoleError("runtime role must not own database")
+        relations = conn.execute(
+            """SELECT c.relname, c.relkind, c.relowner
+               FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n
+                 ON n.oid = c.relnamespace
+               WHERE n.nspname = %s AND c.relkind IN ('r','p','v','m','f','S')
+               ORDER BY c.relname""",
+            (SCHEMA,),
+        ).fetchall()
+        actual = {name: kind for name, kind, owner in relations}
+        expected = {name: "r" for name in _TABLES} | {_SEQUENCE: "S"}
+        if actual != expected or any(owner == oid for _, _, owner in relations):
+            raise RuntimeRoleError("unexpected schema relations or runtime ownership")
+        missing = []
+        p = self._privilege
+        if p(conn, "has_schema_privilege", SCHEMA, "CREATE") or p(
+            conn, "has_schema_privilege", SCHEMA, "USAGE WITH GRANT OPTION"
+        ):
+            raise RuntimeRoleError("excessive schema privileges")
+        if not p(conn, "has_schema_privilege", SCHEMA, "USAGE"):
+            missing.append(("SCHEMA", SCHEMA, "USAGE"))
+        table_privileges = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE",
+                            "REFERENCES", "TRIGGER"]
+        if conn.info.server_version >= 170000:
+            table_privileges.append("MAINTAIN")
+        for name, allowed in _TABLES.items():
+            resource = f"{SCHEMA}.{name}"
+            for privilege in table_privileges:
+                present = p(conn, "has_table_privilege", resource, privilege)
+                grantable = p(conn, "has_table_privilege", resource,
+                              privilege + " WITH GRANT OPTION")
+                # Also reject column-level grants that could evade table inspection.
+                if privilege in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
+                    column_present = p(conn, "has_any_column_privilege", resource, privilege)
+                    grantable = grantable or p(conn, "has_any_column_privilege", resource,
+                                               privilege + " WITH GRANT OPTION")
+                else:
+                    column_present = False
+                if grantable or (privilege not in allowed and (present or column_present)):
+                    raise RuntimeRoleError("excessive table or column privileges")
+                if privilege in allowed and not present:
+                    missing.append(("TABLE", resource, privilege))
+        resource = f"{SCHEMA}.{_SEQUENCE}"
+        for privilege in ("USAGE", "SELECT", "UPDATE"):
+            present = p(conn, "has_sequence_privilege", resource, privilege)
+            if p(conn, "has_sequence_privilege", resource, privilege + " WITH GRANT OPTION") or (
+                privilege != "USAGE" and present
+            ):
+                raise RuntimeRoleError("excessive sequence privileges")
+            if privilege == "USAGE" and not present:
+                missing.append(("SEQUENCE", resource, privilege))
+        return missing
+
+    def configure(self, *, execute=False):
+        """Inspect by default; explicit grants commit atomically or fail closed.
+
+        No role creation, revocation, credential management or automatic retry.
+        Cooperating migration/grant operations share the migration lock.
+        """
+        if type(execute) is not bool:
+            raise ValueError("explicit execute flag required")
+        try:
+            with self.database.transaction(read_only=not execute, migration=execute) as conn:
+                if execute:
+                    conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+                missing = self._inspect(conn)
+                if execute:
+                    # PostgresTarget validates the role against a strict identifier grammar.
+                    role = '"' + self.role + '"'
+                    for kind, resource, privilege in missing:
+                        conn.execute(f"GRANT {privilege} ON {kind} {resource} TO {role}")
+                    if self._inspect(conn):
+                        raise RuntimeRoleError("runtime grants incomplete")
+            return {"role": self.role, "executed": execute, "grants": missing,
+                    "verified": execute or not missing}
+        except PersistenceError:
+            raise
+        except Exception:
+            raise RuntimeRoleError("runtime grant inspection or commit failed; inspect status") from None

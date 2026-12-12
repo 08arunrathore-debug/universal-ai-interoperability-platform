@@ -130,3 +130,5 @@ KB.07 partial: [Knowledge acceptance harness](kb07-knowledge-acceptance.md) veri
 KB.08 partial: [Optional organization collections](kb08-organization-knowledge.md) implements local source-bound cross-project reads with explicit grants and revocation. No private promotion re-export, cross-tenant access, physical residency or production governance claim.
 
 PostgreSQL persistence foundation (partial): [isolated versioned PostgreSQL schema and transaction boundaries](phase3-postgresql-persistence.md) adds native project/identity/policy/context/audit DDL, locked CAS migration ledger, and extracted unchanged SQLite connection helper. No application backend switch, imported data, reviewed driver lock or live PostgreSQL acceptance yet.
+
+PostgreSQL runtime role (partial): [fixed operator-only context runtime privilege profile](phase3-postgresql-runtime-role.md) adds read-only grant planning, explicit transactional grants and fail-closed privilege inspection. No live role acceptance, tenant isolation or application backend switch.
