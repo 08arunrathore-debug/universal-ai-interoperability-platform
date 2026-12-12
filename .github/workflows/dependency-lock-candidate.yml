@@ -1,12 +1,11 @@
 name: Dependency lock candidate
 on:
-  pull_request:
-    branches: [main]
+  push:
+    branches: ['fix/p3-dependency-security']
 permissions:
   contents: read
 jobs:
   candidate:
-    if: github.head_ref == 'fix/p3-dependency-security' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
