@@ -111,6 +111,8 @@ class KnowledgeStore:
                 );
             """)
             db.executescript(SCHEMA)
+            from .knowledge_organization import SCHEMA as ORGANIZATION_SCHEMA
+            db.executescript(ORGANIZATION_SCHEMA)
 
     @staticmethod
     def _project(db, tenant, project):

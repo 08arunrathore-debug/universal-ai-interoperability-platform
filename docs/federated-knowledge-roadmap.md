@@ -124,3 +124,5 @@ KB.05: [explicit source-bound ingestion and retention](kb05-knowledge-lifecycle.
 KB.06: [knowledge workspace](kb06-knowledge-dashboard.md) integrates authorized browse, revision inspection, local indexing, explicit REST ingestion and review queue into /setup. Retention mutation and provisioning remain trusted local operator tasks; live browser and host acceptance remain pending.
 
 KB.07 (partial): [synthetic host acceptance and snapshot drill](kb07-knowledge-acceptance.md) adds separate service identities, operator-approved sharing, cross-tool SDK exchange/denial coverage and offline SQLite backup evidence. Actual AI hosts, pgvector and production recovery/load acceptance remain unverified.
+
+KB.08 (partial): [optional organization collections](kb08-organization-knowledge.md) adds trusted source and recipient opt-in, same-tenant pinned native shared exports, live source and destination policy, revocation and scoped read interfaces. Production residency, independent consent verification and governance UI remain open.

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Strict
 from .context_store import AccessDenied, Conflict, NotFound
 from .knowledge_store import KnowledgeStore
 from .knowledge_lifecycle import KnowledgeLifecycle
+from .knowledge_organization import OrganizationKnowledge
 
 
 class KnowledgeWrite(BaseModel):
@@ -70,6 +71,7 @@ class KnowledgeSemanticSearch(BaseModel):
 def register_knowledge_routes(app, store, principal_for, *, semantic=None):
     kb = KnowledgeStore(store)
     lifecycle = KnowledgeLifecycle(kb)
+    organization = OrganizationKnowledge(kb)
     root = "/v1/projects/{project_id}/knowledge"
     ns = root + "/{namespace_id}"
 
@@ -92,6 +94,22 @@ def register_knowledge_routes(app, store, principal_for, *, semantic=None):
             raise HTTPException(409, "Knowledge revision or request conflict") from None
         except (ValueError, TypeError):
             raise HTTPException(422, "Invalid knowledge request") from None
+
+    @app.get(root+"/organization")
+    async def knowledge_org_collections(project_id: str, limit: Annotated[int, Query(ge=1,le=50)]=20,
+                                       after: str | None=None, authorization: list[str] | None=Header(default=None)):
+        return await call(authorization,"knowledge.organization.read",organization.collections,project_id,limit=limit,after=after)
+
+    @app.post(root+"/organization/{collection_id}/search")
+    async def knowledge_org_search(project_id: str, collection_id: str, body: KnowledgeSearch,
+                                   authorization: list[str] | None=Header(default=None)):
+        return await call(authorization,"knowledge.organization.read",organization.search,project_id,collection_id,
+                          body.query,limit=body.limit,after=body.after)
+
+    @app.get(root+"/organization/{collection_id}/exports/{export_id}")
+    async def knowledge_org_get(project_id: str, collection_id: str, export_id: str,
+                                authorization: list[str] | None=Header(default=None)):
+        return await call(authorization,"knowledge.organization.read",organization.get,project_id,collection_id,export_id)
 
     @app.get(root)
     async def knowledge_namespaces(project_id: str, authorization: list[str] | None = Header(default=None)):

@@ -252,3 +252,41 @@ class KnowledgeTransportTests(unittest.IsolatedAsyncioTestCase):
             with patch("platform_core.knowledge_lifecycle.time.time",return_value=policy["expires_at"]+1):
                 self.assertEqual((await c.get(private+"/items/"+ident,headers=h("a"))).status_code,404)
                 self.assertNotIn(p["promotion_id"],(await c.get(shared+"/items",headers=h("b"))).text)
+
+    async def test_organization_read_rest_and_remote_mcp_scope(self):
+        from platform_core.knowledge_organization import OrganizationKnowledge
+        org=OrganizationKnowledge(self.kb)
+        self.kb.set_grant("tenant","project",self.shared,"owner","writer",expected_revision=0)
+        collection=org.provision("tenant","project",self.shared,"owner","Collection",classification="internal",consent=True)
+        item=self.shared_entry
+        preview=org.preview("tenant",collection,item["knowledge_id"],1)
+        export=org.export("tenant",collection,item["knowledge_id"],1,binding=preview["binding"],consent=True)
+        org.set_grant("tenant",collection,"project","b",True,expected_revision=0,consent=True)
+        self.tokens["org"]=("b","base knowledge.organization.read")
+        self.tokens["other-org"]=("a","base knowledge.organization.read")
+        root="/v1/projects/project/knowledge/organization"
+        app=create_app(self.store,self.identities,self.verifier("https://api.example"))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://api.example") as c:
+            def h(t):return {"Authorization":"Bearer "+t}
+            self.assertEqual((await c.get(root,headers=h("b"))).status_code,403)
+            self.assertEqual((await c.get(root,headers=h("org"))).json()["items"][0]["collection_id"],collection)
+            path=root+"/"+collection+"/exports/"+export
+            self.assertEqual((await c.get(path,headers=h("org"))).json()["content"],"Common finding")
+            self.assertEqual((await c.get(path,headers=h("other-org"))).status_code,404)
+        app=create_remote_app(self.store,self.identities,self.verifier("https://mcp.example/mcp"),
+            allowed_hosts=["mcp.example"],allowed_origins=[],resource_url="https://mcp.example/mcp",issuer_url="https://issuer.example")
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://mcp.example",
+                    headers={"Authorization":"Bearer org"}) as http:
+                async with streamable_http_client("https://mcp.example/mcp",http_client=http) as (r,w,_):
+                    async with ClientSession(r,w) as client:
+                        await client.initialize()
+                        args={"project_id":"project","collection_id":collection,"export_id":export}
+                        result=await client.call_tool("knowledge_org_get",args)
+                        self.assertFalse(result.isError,result)
+                        self.assertEqual(result.structuredContent["content"],"Common finding")
+                        http.headers["Authorization"]="Bearer other-org"
+                        self.assertTrue((await client.call_tool("knowledge_org_get",args)).isError)
+                        http.headers["Authorization"]="Bearer org"
+                        org.set_grant("tenant",collection,"project","b",False,expected_revision=1)
+                        self.assertTrue((await client.call_tool("knowledge_org_get",args)).isError)
