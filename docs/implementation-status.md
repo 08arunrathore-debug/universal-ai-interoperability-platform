@@ -128,3 +128,5 @@ KB.06: [Knowledge workspace](kb06-knowledge-dashboard.md) adds shared/private UI
 KB.07 partial: [Knowledge acceptance harness](kb07-knowledge-acceptance.md) verifies synthetic independent SDK principals, pinned sharing and revocation, and a disposable offline SQLite snapshot. No actual product or production PostgreSQL/pgvector acceptance claim.
 
 KB.08 partial: [Optional organization collections](kb08-organization-knowledge.md) implements local source-bound cross-project reads with explicit grants and revocation. No private promotion re-export, cross-tenant access, physical residency or production governance claim.
+
+PostgreSQL persistence foundation (partial): [isolated versioned PostgreSQL schema and transaction boundaries](phase3-postgresql-persistence.md) adds native project/identity/policy/context/audit DDL, locked CAS migration ledger, and extracted unchanged SQLite connection helper. No application backend switch, imported data, reviewed driver lock or live PostgreSQL acceptance yet.
