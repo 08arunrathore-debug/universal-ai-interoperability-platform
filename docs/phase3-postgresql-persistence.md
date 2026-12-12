@@ -75,3 +75,36 @@ PostgreSQL DSN. No live database or production acceptance claim.
 
 References: PostgreSQL 18 documentation, Transaction Isolation and Explicit
 Locking; Psycopg 3 documentation, Transactions management.
+
+## Hosted disposable integration gate
+
+The Python checks workflow has a dedicated `postgres-integration` job using
+a fresh PostgreSQL 16 container with pgvector 0.8.2, pinned by image digest,
+and a Psycopg 3.3.10 wheel pinned by SHA-256. The CI-only driver is separately
+locked in `dependency-locks/postgres-ci.txt`; the job runs the strict
+installed-package audit and pip check. Existing application dependency
+locks remain unchanged. The host runner supplies libpq.
+No user credentials or external database are used. A randomly generated
+password is masked; the database binds only to loopback and is removed at
+job exit. The job requires zero skips in the targeted persistence suite.
+Ordinary test runs still skip the live test without the explicit disposable
+DSN. Skip counts from other jobs are not integration failures.
+
+Migration 9 creates the pgvector extension. Standard pgvector packages
+require superuser (or an authorized managed-service extension administrator)
+for installation. A non-superuser with only database CREATE is insufficient
+for that migration. The temporary CI bootstrap role is privileged only
+inside the disposable cluster. Separate unprivileged runtime login roles
+are created and checked in the CI-only role test. Do not grant superuser
+to production application roles. Production extension bootstrap/ownership
+and managed-service compatibility remain separate deployment gates.
+
+The real test covers the entire migration ledger, concurrent migrations,
+constraints, rollback, native cosine distance, actual privilege inspection
+and grants for all nine runtime profiles, context read/write and denied
+mutations, and model registry binding/revocation. This is not complete
+native-store acceptance: no real Ollama, cross-tenant RLS proof, production
+migration or full end-to-end task execution. Other live integration
+safeguards remain opt-in. The pinned image and driver must be reviewed and
+updated periodically; dependency auditing is not a container vulnerability
+scan.

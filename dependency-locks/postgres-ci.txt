@@ -1,0 +1,4 @@
+# CI-only Psycopg wheel for Python 3.13 on the hosted Linux runner.
+# Reviewed separately from the universal application locks; uses host libpq.
+# Source: https://pypi.org/project/psycopg/3.3.10/#files
+psycopg==3.3.10 --hash=sha256:a0c6910e905c0bf28ece8a5c6374ecacdb21c32938dc376090add4b59b433440
