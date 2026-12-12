@@ -134,3 +134,5 @@ PostgreSQL persistence foundation (partial): [isolated versioned PostgreSQL sche
 PostgreSQL runtime role (partial): [fixed operator-only context runtime privilege profile](phase3-postgresql-runtime-role.md) adds read-only grant planning, explicit transactional grants and fail-closed privilege inspection. No live role acceptance, tenant isolation or application backend switch.
 
 PostgreSQL authorization (partial): [transaction-local context authorization](phase3-postgresql-authorization.md) adds current membership, suspension, archival, project RBAC/ABAC, context labels and bounded publication DLP checks using the version-2 schema. SQL-shaped fixtures only; no context CRUD, policy mutation, API switch, RLS or live server acceptance.
+
+PostgreSQL context store (partial): [native append-only context storage and retrieval](phase3-postgresql-context-store.md) adds transactional authorization, revision CAS, pinned reads, label-aware metadata discovery and literal search, and atomic successful publication audit. SQL-shaped fixtures only; no HTTP/MCP backend switch, import, production vector index or live PostgreSQL acceptance.
