@@ -60,6 +60,18 @@ def register_local(server, store, principal, project):
         return _call(kb.publish, principal, project, namespace_id, title, content, request_key,
                      knowledge_id=knowledge_id, expected_version=expected_version)
 
+    @server.tool(structured_output=True)
+    def knowledge_promote_request(source_namespace: str, knowledge_id: str, source_version: Annotated[int, Strict()],
+                                  target_namespace: str, request_key: str) -> dict[str, Any]:
+        """Request human review of exactly one private revision; does not share it yet."""
+        return _call(kb.request_promotion,principal,project,source_namespace,knowledge_id,
+                     source_version,target_namespace,request_key)
+
+    @server.tool(structured_output=True)
+    def knowledge_revoke(namespace_id: str, promotion_id: str, expected_revision: Annotated[int, Strict()]) -> dict[str, Any]:
+        """Withdraw a sharing request or reference; cannot recall already disclosed copies."""
+        return _call(kb.revoke_promotion,principal,project,namespace_id,promotion_id,expected_revision=expected_revision)
+
 
 def register_remote(server, store, identity):
     kb = KnowledgeStore(store)
@@ -107,3 +119,17 @@ def register_remote(server, store, identity):
         """Append an immutable revision; does not grant access."""
         return await call(ctx, "knowledge.write", kb.publish, project_id, namespace_id, title, content,
                           request_key, knowledge_id=knowledge_id, expected_version=expected_version)
+
+    @server.tool(structured_output=True)
+    async def knowledge_promote_request(project_id: str, source_namespace: str, knowledge_id: str,
+            source_version: Annotated[int, Strict()], target_namespace: str, request_key: str, ctx: Context) -> dict[str, Any]:
+        """Request human review of exactly one private revision; no automatic sharing."""
+        return await call(ctx,"knowledge.share",kb.request_promotion,project_id,source_namespace,
+                          knowledge_id,source_version,target_namespace,request_key)
+
+    @server.tool(structured_output=True)
+    async def knowledge_revoke(project_id: str, namespace_id: str, promotion_id: str,
+            expected_revision: Annotated[int, Strict()], ctx: Context) -> dict[str, Any]:
+        """Withdraw sharing; previously disclosed copies cannot be recalled."""
+        return await call(ctx,"knowledge.share",kb.revoke_promotion,project_id,namespace_id,
+                          promotion_id,expected_revision=expected_revision)

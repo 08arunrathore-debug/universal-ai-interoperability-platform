@@ -30,6 +30,26 @@ class KnowledgeSearch(BaseModel):
     after: str | None = None
 
 
+class PromotionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_namespace: str
+    knowledge_id: str
+    source_version: Annotated[int, Strict()]
+    request_key: str
+
+
+class PromotionDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approved: Annotated[bool, Strict()]
+    expected_revision: Annotated[int, Strict()]
+    binding_hash: str
+
+
+class PromotionRevoke(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: Annotated[int, Strict()]
+
+
 def register_knowledge_routes(app, store, principal_for):
     kb = KnowledgeStore(store)
     root = "/v1/projects/{project_id}/knowledge"
@@ -92,3 +112,26 @@ def register_knowledge_routes(app, store, principal_for):
                                 authorization: list[str] | None = Header(default=None)):
         return await call(authorization, "knowledge.read", kb.history, project_id, namespace_id,
                           knowledge_id, limit=limit, after=after)
+
+    @app.post(ns + "/promotions", status_code=201)
+    async def knowledge_promote_request(project_id: str, namespace_id: str, body: PromotionRequest,
+                                        authorization: list[str] | None = Header(default=None)):
+        return await call(authorization,"knowledge.share",kb.request_promotion,project_id,
+                          body.source_namespace,body.knowledge_id,body.source_version,namespace_id,body.request_key)
+
+    @app.get(ns + "/promotions/{promotion_id}")
+    async def knowledge_promote_review(project_id: str, namespace_id: str, promotion_id: str,
+                                       authorization: list[str] | None = Header(default=None)):
+        return await call(authorization,"knowledge.approve",kb.review_promotion,project_id,namespace_id,promotion_id)
+
+    @app.post(ns + "/promotions/{promotion_id}/decision")
+    async def knowledge_promote_approve(project_id: str, namespace_id: str, promotion_id: str,
+                                        body: PromotionDecision, authorization: list[str] | None = Header(default=None)):
+        return await call(authorization,"knowledge.approve",kb.decide_promotion,project_id,namespace_id,
+                          promotion_id,body.approved,expected_revision=body.expected_revision,binding_hash=body.binding_hash)
+
+    @app.post(ns + "/promotions/{promotion_id}/revoke")
+    async def knowledge_revoke(project_id: str, namespace_id: str, promotion_id: str,
+                               body: PromotionRevoke, authorization: list[str] | None = Header(default=None)):
+        return await call(authorization,"knowledge.share",kb.revoke_promotion,project_id,namespace_id,
+                          promotion_id,expected_revision=body.expected_revision)

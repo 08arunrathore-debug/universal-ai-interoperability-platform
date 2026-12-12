@@ -42,6 +42,7 @@ _TOOL_SCOPES = {
     "knowledge_namespaces": "knowledge.read", "knowledge_search": "knowledge.read",
     "knowledge_get": "knowledge.read", "knowledge_history": "knowledge.read",
     "knowledge_publish": "knowledge.write", "knowledge_update": "knowledge.write",
+    "knowledge_promote_request": "knowledge.share", "knowledge_revoke": "knowledge.share",
     "context_get": "context.read", "context_list_page": "context.read", "context_search": "context.read", "context_search_page": "context.read",
     "context_publish": "context.write", "context_semantic_index": "context.write", "context_semantic_search": "context.read",
     "artifact_get": "artifact.read", "artifact_list": "artifact.read", "artifact_publish": "artifact.write",
@@ -513,7 +514,7 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
                              "scopes_supported": list(dict.fromkeys([base_scope, "project.read", "context.read", "context.write",
                                                                      "artifact.read", "artifact.write",
                                                                      "handoff.read", "handoff.write", "application.connect",
-                                                                      "knowledge.read", "knowledge.write"]))},
+                                                                      "knowledge.read", "knowledge.write", "knowledge.share"]))},
                             headers=headers)
 
     app.routes.insert(0, Route(metadata_path, endpoint=metadata, methods=["GET"]))
