@@ -45,6 +45,9 @@ class StorageFixture(Fixture):
     def execute(self,sql,params=()):
         if self.failure and self.failure[0] in sql:
             raise DriverFailure(self.failure[1])
+        # Adapt the fixed PostgreSQL literal-search expression for the fixture.
+        sql = (sql.replace("pg_catalog.strpos","instr")
+               .replace("pg_catalog.lower","lower").replace(' COLLATE "C"',""))
         return super().execute(sql,params)
 
 
@@ -183,3 +186,110 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.f.failure = None
         record = self.publish(content="' OR 1=1 --")
         self.assertEqual(self.store.get(self.a,"p",self.private,record["knowledge_id"])["content"],"' OR 1=1 --")
+
+    def test_namespace_discovery_excludes_private_and_revoked_bindings(self):
+        own = self.store.namespaces(self.a,"p")["items"]
+        self.assertEqual({r["namespace_id"] for r in own},{self.private,self.shared})
+        self.assertEqual(self.store.namespaces(self.b,"p")["items"],
+                         [{"namespace_id":self.shared,"kind":"shared","classification":"internal"}])
+        self.assertEqual(self.store.namespaces(self.human,"p")["items"],
+                         self.store.namespaces(self.b,"p")["items"])
+        self.assertEqual(self.store.namespaces(Principal("other","a"),"p")["items"],[])
+        self.assertEqual(self.store.namespaces(self.a,"q")["items"],[])
+
+        self.admin.set_grant("t","p",self.shared,"a",None,expected_revision=1)
+        self.assertEqual([r["namespace_id"] for r in self.store.namespaces(self.a,"p")["items"]],[self.private])
+        self.f.db.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND application_id='app-a'")
+        self.assertEqual(self.store.namespaces(self.a,"p")["items"],[])
+        self.f.db.execute("INSERT INTO uai_persistence.principal_suspensions VALUES ('t','a')")
+        with self.assertRaises(AccessDenied):
+            self.store.namespaces(self.a,"p")
+
+    def test_browse_keyset_latest_only_and_metadata(self):
+        records = [self.publish(title="title "+str(i),key="key-"+str(i)) for i in range(5)]
+        ids = sorted(r["knowledge_id"] for r in records)
+        updated = self.publish(title="updated",key="append",knowledge_id=ids[0],expected_version=1)
+        page = self.store.browse(self.a,"p",self.private,limit=2)
+        self.assertEqual([r["knowledge_id"] for r in page["items"]],ids[:2])
+        self.assertEqual(page["items"][0]["version"],updated["version"])
+        self.assertEqual(page["next_cursor"],ids[1])
+        next_page = self.store.browse(self.a,"p",self.private,limit=2,after=page["next_cursor"])
+        last = self.store.browse(self.a,"p",self.private,limit=2,after=next_page["next_cursor"])
+        self.assertEqual([r["knowledge_id"] for r in next_page["items"]+last["items"]],ids[2:])
+        self.assertIsNone(last["next_cursor"])
+        self.assertEqual(self.store.browse(self.a,"p",self.private,after=ids[-1]),{"items":[],"next_cursor":None})
+        for item in page["items"]:
+            self.assertNotIn("content",item)
+            self.assertNotIn("request_key",item)
+            self.assertNotIn("request_hash",item)
+            self.assertEqual(item["trust_level"],"untrusted")
+        self.assertTrue(self.f.flags[-1])
+
+    def test_literal_search_latest_and_namespace_boundaries(self):
+        first = self.publish(title="old phrase",content="old content")
+        self.publish(title="New % literal",content="Body NEEDLE",key="append",
+                     knowledge_id=first["knowledge_id"],expected_version=1)
+        self.store.publish(self.a,"p",self.shared,"old phrase","old content","x")
+        self.assertEqual(self.store.search(self.a,"p",self.private,"old")["items"],[])
+        for query in ("needle","NEW","%"):
+            self.assertEqual([r["knowledge_id"] for r in self.store.search(self.a,"p",self.private,query)["items"]],
+                             [first["knowledge_id"]])
+        self.assertEqual(self.store.search(self.a,"p",self.private,"_")["items"],[])
+        self.assertEqual(self.store.search(self.a,"p",self.private,"' OR 1=1 --")["items"],[])
+        with self.assertRaises(AccessDenied):
+            self.store.search(self.b,"p",self.private,"needle")
+        self.publish(title="Needle",key="second")
+        p = self.store.search(self.a,"p",self.private,"needle",limit=1)
+        self.assertIsNotNone(p["next_cursor"])
+        q = self.store.search(self.a,"p",self.private,"needle",limit=1,after=p["next_cursor"])
+        self.assertEqual(len(q["items"]),1)
+        self.assertIsNone(q["next_cursor"])
+
+    def test_history_pages_and_resource_scope(self):
+        kid = self.publish()["knowledge_id"]
+        for version in range(1,4):
+            self.publish(key="v"+str(version),knowledge_id=kid,expected_version=version)
+        first = self.store.history(self.a,"p",self.private,kid,limit=2)
+        self.assertEqual([r["version"] for r in first["items"]],[1,2])
+        self.assertEqual(first["next_cursor"],2)
+        second = self.store.history(self.a,"p",self.private,kid,limit=2,after=2)
+        self.assertEqual([r["version"] for r in second["items"]],[3,4])
+        self.assertIsNone(second["next_cursor"])
+        self.assertNotIn("content",second["items"][0])
+        self.assertEqual(self.store.history(self.a,"p",self.private,kid,after=4)["items"],[])
+        with self.assertRaises(NotFound):
+            self.store.history(self.a,"p",self.shared,kid)
+        with self.assertRaises(AccessDenied):
+            self.store.history(self.b,"p",self.private,kid)
+
+    def test_discovery_reauthorizes_after_revocation_and_checks_dlp(self):
+        r = self.store.publish(self.a,"p",self.shared,"title","body","key")
+        self.store.browse(self.human,"p",self.shared,limit=1)
+        self.f.db.execute("INSERT INTO uai_persistence.project_dlp_policies VALUES ('t','p',1)")
+        with self.assertRaises(ContentRejected):
+            self.store.search(self.human,"p",self.shared,"4111 1111 1111 1111")
+        self.admin.set_grant("t","p",self.shared,"human",None,expected_revision=1)
+        for operation in (
+            lambda: self.store.browse(self.human,"p",self.shared),
+            lambda: self.store.search(self.human,"p",self.shared,"body"),
+            lambda: self.store.history(self.human,"p",self.shared,r["knowledge_id"]),
+        ):
+            with self.assertRaises(AccessDenied):
+                operation()
+
+    def test_discovery_validation_and_read_failure(self):
+        kid = self.publish()["knowledge_id"]
+        for limit in (0,51,True):
+            with self.assertRaises(ValueError):
+                self.store.browse(self.a,"p",self.private,limit=limit)
+        for cursor in (-1,True,2**63):
+            with self.assertRaises(ValueError):
+                self.store.history(self.a,"p",self.private,kid,after=cursor)
+        for query in ("","bad\x00text","x"*1025):
+            with self.assertRaises(ValueError):
+                self.store.search(self.a,"p",self.private,query)
+        with self.assertRaises(ValueError):
+            self.store.browse(self.a,"p",self.private,after="")
+        self.f.commit_failure = "08006"
+        with self.assertRaises(PersistenceError):
+            self.store.browse(self.a,"p",self.private)

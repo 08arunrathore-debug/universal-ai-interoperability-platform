@@ -13,13 +13,26 @@ from uuid import uuid4
 from .access_policy import _LEVELS
 from .content_policy import check_content
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, _identifier, _text, _verify_content
-from .postgres_knowledge_authorization import authorize_namespace
+from .postgres_authorization import authorize_project
+from .postgres_knowledge_authorization import authorize_namespace, _subject
 from .postgres_persistence import PersistenceError, PostgresDatabase
 
 _COLUMNS = ("namespace_id", "knowledge_id", "version", "author", "title",
             "content", "content_hash", "created_at")
 _SELECT = ", ".join(_COLUMNS) + ", request_hash"
 _SCOPE = "tenant_id=%s AND project_id=%s AND namespace_id=%s"
+_META_COLUMNS = tuple(name for name in _COLUMNS if name != "content")
+_METADATA = ", ".join("r." + name for name in _META_COLUMNS)
+_LATEST = """r.version=(SELECT MAX(v.version)
+    FROM uai_persistence.knowledge_revisions v
+    WHERE v.tenant_id=r.tenant_id AND v.project_id=r.project_id
+      AND v.namespace_id=r.namespace_id AND v.knowledge_id=r.knowledge_id)"""
+# Version-3 title/body columns use the database default collation. Apply C
+# explicitly before lower() so literal ASCII folding matches the SQLite contract.
+_MATCH = """(pg_catalog.strpos(pg_catalog.lower(r.title COLLATE "C"),
+        pg_catalog.lower(CAST(%s AS text) COLLATE "C"))>0 OR
+    pg_catalog.strpos(pg_catalog.lower(r.content COLLATE "C"),
+        pg_catalog.lower(CAST(%s AS text) COLLATE "C"))>0)"""
 
 
 def _digest(value):
@@ -48,6 +61,28 @@ def _record(row, namespace):
     result["classification"] = next(k for k,v in _LEVELS.items() if v == namespace["classification"])
     result["trust_level"] = "untrusted"
     return result
+
+
+def _metadata(row, namespace):
+    result = dict(zip(_META_COLUMNS, row, strict=True))
+    try:
+        _version(result["version"])
+    except ValueError:
+        raise IntegrityError("invalid stored knowledge revision") from None
+    result["classification"] = next(k for k,v in _LEVELS.items() if v == namespace["classification"])
+    result["trust_level"] = "untrusted"
+    return result
+
+
+def _limit(limit):
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("limit must be 1–50")
+
+
+def _page(rows, ns, limit, cursor):
+    items = [_metadata(row, ns) for row in rows[:limit]]
+    return {"items": items,
+            "next_cursor": items[-1][cursor] if len(rows)>limit else None}
 
 
 def _dlp(conn, key, *values):
@@ -157,4 +192,79 @@ class PostgresKnowledgeStore:
             if row is None:
                 raise NotFound("knowledge unavailable")
             result = _record(row,ns)
+        return result
+
+    def namespaces(self, principal, project):
+        """Return only currently readable shared and caller-owned private metadata."""
+        with self._transaction(read_only=True) as conn:
+            authorize_project(conn, principal, project, operation="knowledge.read")
+            _subject(conn, principal.tenant_id, project, principal.user_id)
+            rows = conn.execute("""SELECT namespace_id FROM uai_persistence.knowledge_namespaces
+                WHERE tenant_id=%s AND project_id=%s AND enabled=1
+                  AND (owner_principal=%s OR kind='shared') ORDER BY namespace_id""",
+                (principal.tenant_id,project,principal.user_id)).fetchall()
+            # Schema permits at most one shared and one private binding for an owner.
+            if len(rows)>2:
+                raise IntegrityError("unexpected namespace bindings")
+            items = []
+            for row in rows:
+                try:
+                    _, ns = authorize_namespace(conn,principal,project,row[0])
+                except AccessDenied:
+                    continue
+                items.append({"namespace_id": ns["namespace_id"], "kind": ns["kind"],
+                              "classification": next(k for k,v in _LEVELS.items()
+                                                     if v == ns["classification"])})
+        return {"items": items}
+
+    def _discover(self, principal, project, namespace, *, query, limit, after):
+        _limit(limit)
+        if after is not None:
+            _identifier(after, "cursor")
+        with self._transaction(read_only=True) as conn:
+            key, ns = authorize_namespace(conn,principal,project,namespace)
+            sql = ("SELECT " + _METADATA + " FROM uai_persistence.knowledge_revisions r"
+                   " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
+                   " AND " + _LATEST)
+            args = list(key)
+            if after is not None:
+                sql += " AND r.knowledge_id>%s"
+                args.append(after)
+            if query is not None:
+                _dlp(conn,key,query)
+                sql += " AND " + _MATCH
+                args.extend((query,query))
+            args.append(limit+1)
+            rows = conn.execute(sql + " ORDER BY r.knowledge_id LIMIT %s",args).fetchall()
+            result = _page(rows,ns,limit,"knowledge_id")
+        return result
+
+    def browse(self, principal, project, namespace, *, limit=20, after=None):
+        """Latest authorized metadata, ordered by stable knowledge ID."""
+        return self._discover(principal,project,namespace,query=None,limit=limit,after=after)
+
+    def search(self, principal, project, namespace, query, *, limit=20, after=None):
+        """Literal latest-revision search, no snippets, totals or global scope."""
+        _text(query,"query",1024)
+        if "\x00" in query:
+            raise ValueError("PostgreSQL text cannot contain NUL")
+        return self._discover(principal,project,namespace,query=query,limit=limit,after=after)
+
+    def history(self, principal, project, namespace, knowledge_id, *, limit=20, after=0):
+        """Metadata-only immutable revision history; ascending numeric keyset."""
+        _identifier(knowledge_id,"knowledge_id")
+        if type(after) is not int or not 0 <= after < 2**63:
+            raise ValueError("invalid revision cursor")
+        _limit(limit)
+        with self._transaction(read_only=True) as conn:
+            key, ns = authorize_namespace(conn,principal,project,namespace)
+            exists = conn.execute("SELECT 1 FROM uai_persistence.knowledge_items WHERE "
+                + _SCOPE + " AND knowledge_id=%s",(*key,knowledge_id)).fetchone()
+            if exists is None:
+                raise NotFound("knowledge unavailable")
+            rows = conn.execute("SELECT " + _METADATA + " FROM uai_persistence.knowledge_revisions r"
+                " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
+                " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
+                (*key,knowledge_id,after,limit+1)).fetchall()
+            result = _page(rows,ns,limit,"version")
         return result
