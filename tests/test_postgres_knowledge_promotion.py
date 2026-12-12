@@ -6,6 +6,7 @@ from platform_core.context_store import AccessDenied, Conflict, NotFound, Princi
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, PersistenceError
 from platform_core.postgres_knowledge_store import PostgresKnowledgeStore
 from platform_core.postgres_knowledge_promotion import PromotionAdmin, PostgresKnowledgePromotion
+from platform_core.postgres_knowledge_retention import KnowledgeRetentionAdmin
 from test_postgres_knowledge_store import StorageFixture
 
 
@@ -28,10 +29,12 @@ class PromotionTests(unittest.TestCase):
         owner=PostgresDatabase(PostgresTarget("db","owner"),lambda:None)
         runtime=PostgresDatabase(PostgresTarget("db","runtime"),lambda:None)
         owner.transaction=runtime.transaction=self.f.transaction
-        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=4)
+        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=5)
         p.start()
         self.addCleanup(p.stop)
         self.admin=PromotionAdmin(owner)
+        self.retention=KnowledgeRetentionAdmin(owner)
+        self.f.db.execute("ALTER TABLE uai_persistence.project_retention ADD COLUMN hold")
         self.store=PostgresKnowledgeStore(runtime)
         self.prom=PostgresKnowledgePromotion(runtime)
         self.a,self.b,self.human=Principal("t","a"),Principal("t","b"),Principal("t","human")
@@ -268,3 +271,91 @@ class PromotionTests(unittest.TestCase):
         self.f.commit_failure="08006"
         with self.assertRaises(PersistenceError):
             self.prom.pending_promotions(self.human,"p",self.shared)
+
+    def _expire(self):
+        self.retention.configure("t","p",self.private,self.record["knowledge_id"],days=1,expected_revision=0)
+        self.f.db.execute("UPDATE uai_persistence.knowledge_retention SET expires_at=1")
+
+    def _purge(self,execute=False):
+        return self.retention.purge("t","p",self.private,self.record["knowledge_id"],
+                                    expected_revision=1,execute=execute)
+
+    def test_expiry_hides_every_native_and_promoted_read(self):
+        r=self.request()
+        self.decide(r)
+        pending=self.request("pending")
+        self._expire()
+        kid=self.record["knowledge_id"]
+        for reader in (self.store,self.prom):
+            self.assertEqual(reader.browse(self.a,"p",self.private)["items"],[])
+            self.assertEqual(reader.search(self.a,"p",self.private,"pinned")["items"],[])
+            for call in (lambda:reader.get(self.a,"p",self.private,kid),
+                         lambda:reader.history(self.a,"p",self.private,kid)):
+                with self.assertRaises(NotFound):
+                    call()
+        for call in (lambda:self.get(r),lambda:self.prom.get(self.b,"p",self.shared,r["promotion_id"]),
+                     lambda:self.prom.history(self.b,"p",self.shared,r["promotion_id"]),
+                     lambda:self.prom.review_promotion(self.human,"p",self.shared,pending["promotion_id"]),
+                     lambda:self.request()):
+            with self.assertRaises(NotFound):
+                call()
+        self.assertEqual(self.prom.browse(self.b,"p",self.shared)["items"],[])
+        self.assertEqual(self.prom.pending_promotions(self.human,"p",self.shared)["items"],[])
+        with self.assertRaises(NotFound):
+            self.store.publish(self.a,"p",self.private,"Original","pinned text","record")
+        with self.assertRaises(NotFound):
+            self.store.publish(self.a,"p",self.private,"updated","new","v2",knowledge_id=kid,expected_version=1)
+
+    def test_hold_and_expiry_cas(self):
+        kid=self.record["knowledge_id"]
+        self.retention.configure("t","p",self.private,kid,days=1,expected_revision=0)
+        with self.assertRaises(Conflict):
+            self.retention.configure("t","p",self.private,kid,days=2,expected_revision=0)
+        with self.assertRaises(Conflict):
+            self._purge()
+        self.f.db.execute("UPDATE uai_persistence.knowledge_retention SET expires_at=1")
+        with self.assertRaises(Conflict):
+            self.retention.configure("t","p",self.private,kid,days=2,expected_revision=1)
+        with self.assertRaises(Conflict):
+            self._purge()
+        self.f.db.execute("INSERT INTO uai_persistence.project_retention (tenant_id,project_id,hold) VALUES ('t','p',1)")
+        with self.assertRaises(Conflict):
+            self._purge(True)
+        with self.assertRaises(NotFound):
+            self.store.get(self.a,"p",self.private,kid)
+
+    def test_purge_preview_atomic_deletion_and_retired_keys(self):
+        r=self.request()
+        self.decide(r)
+        self.request("pending")
+        self._expire()
+        self.f.db.execute("INSERT INTO uai_persistence.project_retention (tenant_id,project_id,hold) VALUES ('t','p',0)")
+        self.assertEqual(self._purge(),{"executed":False,"revisions":1,"promotions":2,"revision":1})
+        self.f.fail_audit=True
+        with self.assertRaises(PersistenceError):
+            self._purge(True)
+        self.f.fail_audit=False
+        self.assertEqual(self._purge()["promotions"],2)
+        self.assertEqual(self._purge(True),{"executed":True,"revisions":1,"promotions":2,"revision":2})
+        for table in ("knowledge_revisions","knowledge_promotions","knowledge_promotion_events"):
+            self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence."+table).fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_items").fetchone()[0],1)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_erased_keys").fetchone()[0],3)
+        with self.assertRaises(Conflict):
+            self.store.publish(self.a,"p",self.private,"Original","pinned text","record")
+        fresh=self.store.publish(self.a,"p",self.private,"Fresh","new body","fresh")
+        with self.assertRaises(Conflict):
+            self.prom.request_promotion(self.a,"p",self.private,fresh["knowledge_id"],1,self.shared,"promote")
+        with self.assertRaises(Conflict):
+            self._purge(True)
+
+    def test_retention_scoping_and_visible_page(self):
+        self._expire()
+        fresh=self.store.publish(self.a,"p",self.private,"Fresh","new body","fresh")
+        self.assertEqual([r["knowledge_id"] for r in self.prom.browse(self.a,"p",self.private,limit=1)["items"]],
+                         [fresh["knowledge_id"]])
+        with self.assertRaises(NotFound):
+            self.retention.configure("t","p",self.shared,self.record["knowledge_id"],days=1,expected_revision=0)
+        for days in (0,True,3651):
+            with self.assertRaises(ValueError):
+                self.retention.configure("t","p",self.private,fresh["knowledge_id"],days=days,expected_revision=0)

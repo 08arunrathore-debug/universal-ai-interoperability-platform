@@ -1,15 +1,17 @@
-"""Version-4 private-to-shared promotion workflow, separate trusted service.
+"""Version-5 private-to-shared promotion workflow, separate trusted service.
 
 Only native authored sources. Review and approved reads are deliberate
 reference disclosures, not access to the source namespace.
 """
 import json
+import time
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier, _text
 from .content_policy import ContentRejected
 from .postgres_authorization import authorize_project
+from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
 from .postgres_knowledge_authorization import KnowledgeNamespaceAdmin, authorize_namespace, _subject, _audit, _revision
 from .postgres_knowledge_store import (
     PostgresKnowledgeStore, _digest, _dlp, _record, _SELECT, _version, _LEVELS,
@@ -30,7 +32,7 @@ def _audit_actor(conn,key,actor,operation,resource,revision):
 
 
 class PromotionAdmin(KnowledgeNamespaceAdmin):
-    _schema_versions = (4,)
+    _schema_versions = (4, 5)
 
     def set_approver(self,tenant,project,target,user,enabled,*,expected_revision):
         _identifier(target,"namespace")
@@ -108,6 +110,7 @@ class PostgresKnowledgePromotion:
         _,dest=self._target(conn,principal,project,target,write=True)
         if ns["kind"]!="private" or ns["classification"]>dest["classification"]:
             raise AccessDenied("promotion classification or namespace denied")
+        ensure_live(conn,key,ident)
         row=conn.execute("SELECT "+_SELECT+""" FROM uai_persistence.knowledge_revisions
             WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s
               AND knowledge_id=%s AND version=%s""",(*key,ident,version)).fetchone()
@@ -165,6 +168,7 @@ class PostgresKnowledgePromotion:
             _,binding,level=self._source(conn,principal,project,source_namespace,knowledge_id,source_version,target_namespace)
             key=(principal.tenant_id,project,target_namespace)
             _dlp(conn,key,request_key)
+            check_request_key(conn,key,principal.user_id,request_key,"promotion")
             prior=conn.execute("""SELECT target_namespace,promotion_id,binding_hash
                 FROM uai_persistence.knowledge_promotions WHERE tenant_id=%s AND project_id=%s
                 AND requester=%s AND request_key=%s""",(*key[:2],principal.user_id,request_key)).fetchone()
@@ -287,6 +291,7 @@ class PostgresKnowledgePromotion:
                 args+=(version,)
             row=conn.execute(sql+" ORDER BY version DESC LIMIT 1",args).fetchone()
             if row is not None:
+                ensure_live(conn,key,knowledge_id)
                 result=_record(row,ns)
             elif (ns["kind"]=="shared" and version in (None,1)
                   and not self._native_exists(conn,key,knowledge_id)):
@@ -305,6 +310,7 @@ class PostgresKnowledgePromotion:
         with self._transaction(read_only=True) as conn:
             key,ns=authorize_namespace(conn,principal,project,namespace)
             if self._native_exists(conn,key,knowledge_id):
+                ensure_live(conn,key,knowledge_id)
                 rows=conn.execute("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
                     " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
                     " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
@@ -382,8 +388,8 @@ class PostgresKnowledgePromotion:
         with self._transaction(read_only=True) as conn:
             key,ns=authorize_namespace(conn,principal,project,namespace)
             sql=("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
-                 " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s AND "+_LATEST)
-            args=list(key)
+                 " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s AND "+_LATEST+" AND "+LIVE_SQL)
+            args=[*key,time.time()]
             if after is not None:
                 sql+=" AND r.knowledge_id>%s"
                 args.append(after)

@@ -193,4 +193,23 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.knowledge_promotions(tenant_id,project_id,target_namespace,promotion_id)
         )""",
     )),
+    Migration(5, (
+        """CREATE TABLE uai_persistence.knowledge_retention (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            namespace_id TEXT COLLATE "C" NOT NULL, knowledge_id TEXT COLLATE "C" NOT NULL,
+            expires_at DOUBLE PRECISION NOT NULL CHECK(expires_at>0 AND expires_at<'Infinity'::double precision),
+            revision BIGINT NOT NULL CHECK(revision>0), purged INTEGER NOT NULL CHECK(purged IN (0,1)),
+            PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,knowledge_id)
+                REFERENCES uai_persistence.knowledge_items(tenant_id,project_id,namespace_id,knowledge_id)
+        )""",
+        """CREATE TABLE uai_persistence.knowledge_erased_keys (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            namespace_id TEXT COLLATE "C" NOT NULL, purpose TEXT COLLATE "C" NOT NULL CHECK(purpose IN ('publish','promotion')),
+            key_hash TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,namespace_id,purpose,key_hash),
+            FOREIGN KEY(tenant_id,project_id,namespace_id)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id)
+        )""",
+    )),
 )
