@@ -229,4 +229,43 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.context_revisions(tenant_id,project_id,context_id,version)
         )""",
     )),
+    Migration(7, (
+        """CREATE TABLE uai_persistence.organization_collections (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            collection_id TEXT COLLATE "C" NOT NULL, namespace_id TEXT COLLATE "C" NOT NULL,
+            curator TEXT COLLATE "C" NOT NULL, title TEXT NOT NULL,
+            classification INTEGER NOT NULL CHECK(classification BETWEEN 0 AND 3),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision BIGINT NOT NULL CHECK(revision>0),
+            namespace_kind TEXT COLLATE "C" NOT NULL DEFAULT 'shared' CHECK(namespace_kind='shared'),
+            PRIMARY KEY(tenant_id,project_id,collection_id), UNIQUE(tenant_id,collection_id),
+            UNIQUE(tenant_id,project_id,collection_id,namespace_id),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,namespace_kind)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind)
+        )""",
+        """CREATE TABLE uai_persistence.organization_grants (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            collection_id TEXT COLLATE "C" NOT NULL, recipient_project TEXT COLLATE "C" NOT NULL,
+            principal_id TEXT COLLATE "C" NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            revision BIGINT NOT NULL CHECK(revision>0),
+            PRIMARY KEY(tenant_id,project_id,collection_id,recipient_project,principal_id),
+            FOREIGN KEY(tenant_id,project_id,collection_id)
+                REFERENCES uai_persistence.organization_collections(tenant_id,project_id,collection_id),
+            FOREIGN KEY(tenant_id,recipient_project) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE INDEX organization_recipient_lookup ON uai_persistence.organization_grants
+            (tenant_id,recipient_project,principal_id,enabled,collection_id)""",
+        """CREATE TABLE uai_persistence.organization_exports (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            collection_id TEXT COLLATE "C" NOT NULL, namespace_id TEXT COLLATE "C" NOT NULL,
+            export_id TEXT COLLATE "C" NOT NULL, source_id TEXT COLLATE "C" NOT NULL,
+            source_version BIGINT NOT NULL CHECK(source_version>0), binding TEXT COLLATE "C" NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision BIGINT NOT NULL CHECK(revision>0),
+            PRIMARY KEY(tenant_id,project_id,collection_id,export_id),
+            UNIQUE(tenant_id,project_id,collection_id,source_id,source_version),
+            FOREIGN KEY(tenant_id,project_id,collection_id,namespace_id)
+                REFERENCES uai_persistence.organization_collections(tenant_id,project_id,collection_id,namespace_id),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,source_id,source_version)
+                REFERENCES uai_persistence.knowledge_revisions(tenant_id,project_id,namespace_id,knowledge_id,version)
+        )""",
+    )),
 )

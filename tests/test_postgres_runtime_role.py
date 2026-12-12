@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
-    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, RuntimeRoleError,
-    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES,
+    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, RuntimeRoleError,
+    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES, _ORG_TABLES,
 )
 
 
@@ -199,3 +199,19 @@ class RuntimeRoleTests(unittest.TestCase):
             if read:
                 self.assertIn(("TABLE","uai_persistence.context_revisions","SELECT"),self.fixture.grants)
                 self.assertNotIn(("TABLE","uai_persistence.context_revisions","INSERT"),self.fixture.grants)
+
+    def test_v7_organization_read_only_profile(self):
+        self.ledger.return_value=7
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES+("knowledge_sources",)+_ORG_TABLES]
+        for role in (self.role,KnowledgeRuntimeRole(self.db,"runtime"),PromotionRuntimeRole(self.db,"runtime"),IngestionRuntimeRole(self.db,"runtime")):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            self.assertFalse(any("organization_" in resource for _,resource,_ in self.fixture.grants))
+        self.fixture.grants.clear()
+        reader=OrganizationRuntimeRole(self.db,"runtime")
+        self.assertTrue(reader.configure(execute=True)["verified"])
+        self.assertFalse(any(privilege!="USAGE" and privilege!="SELECT" for _,_,privilege in self.fixture.grants))
+        self.assertNotIn(("TABLE","uai_persistence.context_revisions","SELECT"),self.fixture.grants)
+        self.fixture.grants.add(("TABLE","uai_persistence.organization_exports","INSERT"))
+        with self.assertRaises(RuntimeRoleError):
+            reader.configure()
