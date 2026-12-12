@@ -7,11 +7,14 @@ import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier
+from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier, _text
 from .content_policy import ContentRejected
 from .postgres_authorization import authorize_project
 from .postgres_knowledge_authorization import KnowledgeNamespaceAdmin, authorize_namespace, _subject, _audit, _revision
-from .postgres_knowledge_store import PostgresKnowledgeStore, _digest, _dlp, _record, _SELECT, _version, _LEVELS
+from .postgres_knowledge_store import (
+    PostgresKnowledgeStore, _digest, _dlp, _record, _SELECT, _version, _LEVELS,
+    _SCOPE, _METADATA, _LATEST, _MATCH, _metadata, _limit, _page,
+)
 
 
 def _now():
@@ -233,23 +236,190 @@ class PostgresKnowledgePromotion:
             result=self._event(conn,key,row,principal.user_id,"revoked")
         return result
 
-    def get_approved(self,principal,project,target,promotion_id):
-        """Explicit approved reference read; not a private namespace grant."""
-        _identifier(promotion_id,"promotion_id")
-        with self._transaction(read_only=True) as conn:
-            key,_=self._target(conn,principal,project,target)
+    def _approved_record(self,conn,key,promotion_id):
+        """Caller has authorized the target; never return a hidden reference."""
+        try:
             row=self._load(conn,key,promotion_id)
             if row["status"]!="approved" or not row["approver"]:
-                raise NotFound("promotion unavailable")
-            try:
-                self._reviewer(conn,Principal(key[0],row["approver"]),project,target,row["requester"])
-                source=self._bound(conn,key,row)
-            except (AccessDenied,NotFound,ContentRejected,IntegrityError,Conflict):
-                raise NotFound("promotion unavailable") from None
-            result={"namespace_id":target,"knowledge_id":promotion_id,"version":1,
+                return None
+            self._reviewer(conn,Principal(key[0],row["approver"]),key[1],key[2],row["requester"])
+            source=self._bound(conn,key,row)
+        except (AccessDenied,NotFound,ContentRejected,IntegrityError,Conflict):
+            return None
+        return {"namespace_id":key[2],"knowledge_id":promotion_id,"version":1,
                 "author":"approved-promotion","title":source["title"],"content":source["content"],
                 "content_hash":source["content_hash"],"created_at":row["decided_at"],
                 "classification":next(k for k,v in _LEVELS.items() if v==row["classification"]),
                 "trust_level":"untrusted","source_version":row["source_version"],
                 "promotion_binding":row["binding_hash"]}
+
+    def get_approved(self,principal,project,target,promotion_id):
+        """Explicit approved reference read; not a private namespace grant."""
+        _identifier(promotion_id,"promotion_id")
+        with self._transaction(read_only=True) as conn:
+            key,_=self._target(conn,principal,project,target)
+            result=self._approved_record(conn,key,promotion_id)
+            if result is None:
+                raise NotFound("promotion unavailable")
         return result
+
+    @staticmethod
+    def _native_exists(conn,key,ident):
+        return conn.execute("SELECT 1 FROM uai_persistence.knowledge_items WHERE "
+            +_SCOPE+" AND knowledge_id=%s",(*key,ident)).fetchone() is not None
+
+    @staticmethod
+    def _without_body(record):
+        return {name:value for name,value in record.items() if name!="content"}
+
+    def get(self,principal,project,namespace,knowledge_id,*,version=None):
+        """Unified read: native revisions or an approved reference at version 1."""
+        _identifier(knowledge_id,"knowledge_id")
+        if version is not None:
+            _version(version)
+        with self._transaction(read_only=True) as conn:
+            key,ns=authorize_namespace(conn,principal,project,namespace)
+            sql=("SELECT "+_SELECT+" FROM uai_persistence.knowledge_revisions WHERE "
+                 +_SCOPE+" AND knowledge_id=%s")
+            args=(*key,knowledge_id)
+            if version is not None:
+                sql+=" AND version=%s"
+                args+=(version,)
+            row=conn.execute(sql+" ORDER BY version DESC LIMIT 1",args).fetchone()
+            if row is not None:
+                result=_record(row,ns)
+            elif (ns["kind"]=="shared" and version in (None,1)
+                  and not self._native_exists(conn,key,knowledge_id)):
+                result=self._approved_record(conn,key,knowledge_id)
+                if result is None:
+                    raise NotFound("knowledge unavailable")
+            else:
+                raise NotFound("knowledge unavailable")
+        return result
+
+    def history(self,principal,project,namespace,knowledge_id,*,limit=20,after=0):
+        _identifier(knowledge_id,"knowledge_id")
+        _limit(limit)
+        if type(after) is not int or not 0<=after<2**63:
+            raise ValueError("invalid revision cursor")
+        with self._transaction(read_only=True) as conn:
+            key,ns=authorize_namespace(conn,principal,project,namespace)
+            if self._native_exists(conn,key,knowledge_id):
+                rows=conn.execute("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
+                    " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
+                    " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
+                    (*key,knowledge_id,after,limit+1)).fetchall()
+                result=_page(rows,ns,limit,"version")
+            else:
+                record=self._approved_record(conn,key,knowledge_id) if ns["kind"]=="shared" else None
+                if record is None:
+                    raise NotFound("knowledge unavailable")
+                result={"items":[self._without_body(record)] if after==0 else [],"next_cursor":None}
+        return result
+
+    @staticmethod
+    def _candidates(conn,key,after,*,pending,requester=None):
+        # Fixed-size internal pages. Hidden IDs are never returned as client cursors.
+        # Explicit source and reviewer validation is still required for each candidate.
+        sql="""SELECT p.promotion_id FROM uai_persistence.knowledge_promotions p
+            WHERE p.tenant_id=%s AND p.project_id=%s AND p.target_namespace=%s"""
+        if pending:
+            sql+=""" AND p.requester<>%s AND NOT EXISTS (
+                SELECT 1 FROM uai_persistence.knowledge_promotion_events e
+                WHERE e.tenant_id=p.tenant_id AND e.project_id=p.project_id
+                  AND e.target_namespace=p.target_namespace AND e.promotion_id=p.promotion_id)"""
+            params=(*key,requester)
+        else:
+            sql+=""" AND EXISTS (SELECT 1 FROM uai_persistence.knowledge_promotion_events e
+                WHERE e.tenant_id=p.tenant_id AND e.project_id=p.project_id
+                  AND e.target_namespace=p.target_namespace AND e.promotion_id=p.promotion_id
+                  AND e.revision=2 AND e.status='approved')
+                AND NOT EXISTS (SELECT 1 FROM uai_persistence.knowledge_promotion_events e
+                WHERE e.tenant_id=p.tenant_id AND e.project_id=p.project_id
+                  AND e.target_namespace=p.target_namespace AND e.promotion_id=p.promotion_id
+                  AND e.status='revoked')
+                AND NOT EXISTS (SELECT 1 FROM uai_persistence.knowledge_items i
+                WHERE i.tenant_id=p.tenant_id AND i.project_id=p.project_id
+                  AND i.namespace_id=p.target_namespace AND i.knowledge_id=p.promotion_id)"""
+            params=key
+        while True:
+            rows=conn.execute(sql+" AND p.promotion_id>%s ORDER BY p.promotion_id LIMIT %s",
+                (*params,after or "",64)).fetchall()
+            for row in rows:
+                yield row[0]
+            if len(rows)<64:
+                return
+            after=rows[-1][0]
+
+    def pending_promotions(self,principal,project,target,*,limit=20,after=None):
+        """Only live, independently reviewable requests; metadata and visible cursors."""
+        _limit(limit)
+        if after is not None:
+            _identifier(after,"cursor")
+        with self._transaction(read_only=True) as conn:
+            key=self._reviewer(conn,principal,project,target,None)
+            items=[]
+            for ident in self._candidates(conn,key,after,pending=True,requester=principal.user_id):
+                try:
+                    row=self._load(conn,key,ident)
+                    if row["status"]!="pending":
+                        continue
+                    self._reviewer(conn,principal,project,target,row["requester"])
+                    self._bound(conn,key,row)
+                except (AccessDenied,NotFound,ContentRejected,IntegrityError,Conflict):
+                    continue
+                items.append(self._summary(key,row))
+                if len(items)>limit:
+                    break
+            result={"items":items[:limit],
+                    "next_cursor":items[limit-1]["promotion_id"] if len(items)>limit else None}
+        return result
+
+    def _discover(self,principal,project,namespace,*,query,limit,after):
+        _limit(limit)
+        if after is not None:
+            _identifier(after,"cursor")
+        with self._transaction(read_only=True) as conn:
+            key,ns=authorize_namespace(conn,principal,project,namespace)
+            sql=("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
+                 " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s AND "+_LATEST)
+            args=list(key)
+            if after is not None:
+                sql+=" AND r.knowledge_id>%s"
+                args.append(after)
+            if query is not None:
+                _dlp(conn,key,query)
+                sql+=" AND "+_MATCH
+                args.extend((query,query))
+            rows=conn.execute(sql+" ORDER BY r.knowledge_id LIMIT %s",(*args,limit+1)).fetchall()
+            items=[_metadata(row,ns) for row in rows]
+            if ns["kind"]=="shared":
+                for ident in self._candidates(conn,key,after,pending=False):
+                    # Candidate order and C-collated native IDs share UTF-8 order.
+                    # No candidate after the existing lookahead can change this page.
+                    if len(items)>limit and ident>items[-1]["knowledge_id"]:
+                        break
+                    record=self._approved_record(conn,key,ident)
+                    if record is None:
+                        continue
+                    # Match the same fixed ASCII folding as native C collation.
+                    if query is not None:
+                        fold=str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ","abcdefghijklmnopqrstuvwxyz")
+                        if not any(query.translate(fold) in record[field].translate(fold)
+                                   for field in ("title","content")):
+                            continue
+                    items.append(self._without_body(record))
+                    items.sort(key=lambda item:item["knowledge_id"])
+                    items=items[:limit+1]
+            result={"items":items[:limit],
+                    "next_cursor":items[limit-1]["knowledge_id"] if len(items)>limit else None}
+        return result
+
+    def browse(self,principal,project,namespace,*,limit=20,after=None):
+        return self._discover(principal,project,namespace,query=None,limit=limit,after=after)
+
+    def search(self,principal,project,namespace,query,*,limit=20,after=None):
+        _text(query,"query",1024)
+        if "\x00" in query:
+            raise ValueError("PostgreSQL text cannot contain NUL")
+        return self._discover(principal,project,namespace,query=query,limit=limit,after=after)
