@@ -107,6 +107,8 @@ class KnowledgeNamespaceAdmin:
     Application registrations and identities must already exist.
     """
 
+    _schema_versions = (3, 4)
+
     def __init__(self, database):
         if not isinstance(database, PostgresDatabase):
             raise TypeError("PostgresDatabase required")
@@ -118,8 +120,8 @@ class KnowledgeNamespaceAdmin:
         _identifier(project, "project")
         try:
             with self.database.transaction() as conn:
-                if SchemaMigrator._ledger(conn) != 3:
-                    raise PersistenceError("exact version-3 migration ledger required")
+                if SchemaMigrator._ledger(conn) not in self._schema_versions:
+                    raise PersistenceError("unsupported knowledge administration schema version")
                 if not _single(conn, """SELECT 1 FROM uai_persistence.projects
                     WHERE tenant_id=%s AND project_id=%s""", (tenant, project)):
                     raise NotFound("project unavailable")

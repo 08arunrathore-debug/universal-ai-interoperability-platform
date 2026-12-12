@@ -152,4 +152,45 @@ MIGRATIONS = (
                         REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id)
                 )""",
     )),
+    Migration(4, (
+        """CREATE TABLE uai_persistence.knowledge_approvers (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            target_namespace TEXT COLLATE "C" NOT NULL, principal_id TEXT COLLATE "C" NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision BIGINT NOT NULL CHECK(revision>0),
+            target_kind TEXT COLLATE "C" NOT NULL DEFAULT 'shared' CHECK(target_kind='shared'),
+            PRIMARY KEY(tenant_id,project_id,target_namespace,principal_id),
+            FOREIGN KEY(tenant_id,project_id,target_namespace,target_kind)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind)
+        )""",
+        """CREATE TABLE uai_persistence.knowledge_promotions (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            target_namespace TEXT COLLATE "C" NOT NULL, promotion_id TEXT COLLATE "C" NOT NULL,
+            source_namespace TEXT COLLATE "C" NOT NULL, source_id TEXT COLLATE "C" NOT NULL,
+            source_version BIGINT NOT NULL CHECK(source_version>0), binding_hash TEXT COLLATE "C" NOT NULL,
+            requester TEXT COLLATE "C" NOT NULL, request_key TEXT COLLATE "C" NOT NULL,
+            classification INTEGER NOT NULL CHECK(classification BETWEEN 0 AND 3),
+            created_at TEXT COLLATE "C" NOT NULL,
+            target_kind TEXT COLLATE "C" NOT NULL DEFAULT 'shared' CHECK(target_kind='shared'),
+            source_kind TEXT COLLATE "C" NOT NULL DEFAULT 'private' CHECK(source_kind='private'),
+            PRIMARY KEY(tenant_id,project_id,target_namespace,promotion_id),
+            UNIQUE(tenant_id,project_id,requester,request_key),
+            FOREIGN KEY(tenant_id,project_id,target_namespace,target_kind)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind),
+            FOREIGN KEY(tenant_id,project_id,source_namespace,source_kind)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind),
+            FOREIGN KEY(tenant_id,project_id,source_namespace,source_id,source_version)
+                REFERENCES uai_persistence.knowledge_revisions(tenant_id,project_id,namespace_id,knowledge_id,version)
+        )""",
+        """CREATE TABLE uai_persistence.knowledge_promotion_events (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            target_namespace TEXT COLLATE "C" NOT NULL, promotion_id TEXT COLLATE "C" NOT NULL,
+            revision BIGINT NOT NULL CHECK(revision BETWEEN 2 AND 3),
+            status TEXT COLLATE "C" NOT NULL CHECK(status IN ('approved','rejected','revoked')),
+            actor_id TEXT COLLATE "C" NOT NULL, created_at TEXT COLLATE "C" NOT NULL,
+            CHECK(revision=2 OR status='revoked'),
+            PRIMARY KEY(tenant_id,project_id,target_namespace,promotion_id,revision),
+            FOREIGN KEY(tenant_id,project_id,target_namespace,promotion_id)
+                REFERENCES uai_persistence.knowledge_promotions(tenant_id,project_id,target_namespace,promotion_id)
+        )""",
+    )),
 )
