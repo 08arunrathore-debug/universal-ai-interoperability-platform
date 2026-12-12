@@ -24,6 +24,8 @@ _OPERATIONS = {
     "task.execution.record": True, "task.execution.recover": True,
     "task.outbox.deliver": True,
     "task.local_dispatch.approve": True, "task.local_dispatch.run": True,
+    "action.read": False, "action.submit": True, "action.approve": True,
+    "action.execute": True, "action.manage": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")

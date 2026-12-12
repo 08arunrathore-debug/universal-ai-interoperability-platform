@@ -525,4 +525,65 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.execution_claims(tenant_id,project_id,task_id,claim_id)
         )""",
     )),
+    Migration(16, (
+        "ALTER TABLE uai_persistence.document_labels DROP CONSTRAINT document_labels_kind_check",
+        """ALTER TABLE uai_persistence.document_labels ADD CONSTRAINT document_labels_kind_check
+            CHECK(kind IN ('context','artifact','handoff','task','action'))""",
+        """CREATE TABLE uai_persistence.external_action_requests (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            action_id TEXT COLLATE "C" NOT NULL, requester TEXT COLLATE "C" NOT NULL,
+            request_key TEXT COLLATE "C" NOT NULL, kind TEXT COLLATE "C" NOT NULL,
+            destination TEXT NOT NULL, config_digest TEXT COLLATE "C" NOT NULL,
+            payload TEXT NOT NULL CHECK(octet_length(payload) BETWEEN 2 AND 65536),
+            binding TEXT COLLATE "C" NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,action_id),
+            UNIQUE(tenant_id,project_id,requester,request_key),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE TABLE uai_persistence.external_action_decisions (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            action_id TEXT COLLATE "C" NOT NULL, reviewer TEXT COLLATE "C" NOT NULL,
+            worker TEXT COLLATE "C" NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            approved INTEGER NOT NULL CHECK(approved IN (0,1)), decided_at DOUBLE PRECISION NOT NULL,
+            expires_at DOUBLE PRECISION NOT NULL CHECK(expires_at=decided_at+600),
+            CHECK(reviewer<>worker), PRIMARY KEY(tenant_id,project_id,action_id),
+            UNIQUE(tenant_id,project_id,action_id,worker,binding,approved),
+            FOREIGN KEY(tenant_id,project_id,action_id) REFERENCES uai_persistence.external_action_requests(tenant_id,project_id,action_id)
+        )""",
+        """CREATE TABLE uai_persistence.external_action_claims (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            action_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL UNIQUE,
+            worker TEXT COLLATE "C" NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            approved INTEGER NOT NULL DEFAULT 1 CHECK(approved=1),
+            claimed_at DOUBLE PRECISION NOT NULL, deadline DOUBLE PRECISION NOT NULL
+                CHECK(deadline>claimed_at AND deadline<=claimed_at+60),
+            PRIMARY KEY(tenant_id,project_id,action_id),
+            UNIQUE(tenant_id,project_id,action_id,claim_id),
+            FOREIGN KEY(tenant_id,project_id,action_id,worker,binding,approved)
+                REFERENCES uai_persistence.external_action_decisions(tenant_id,project_id,action_id,worker,binding,approved)
+        )""",
+        """CREATE TABLE uai_persistence.external_action_outcomes (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            action_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL,
+            status TEXT COLLATE "C" NOT NULL, actor TEXT COLLATE "C" NOT NULL,
+            result TEXT, recorded_at DOUBLE PRECISION NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            CHECK((status='completed' AND result IS NOT NULL AND octet_length(result) BETWEEN 2 AND 65536)
+                OR (status='unknown' AND result IS NULL)),
+            PRIMARY KEY(tenant_id,project_id,action_id),
+            UNIQUE(tenant_id,project_id,action_id,status),
+            FOREIGN KEY(tenant_id,project_id,action_id,claim_id)
+                REFERENCES uai_persistence.external_action_claims(tenant_id,project_id,action_id,claim_id)
+        )""",
+        """CREATE TABLE uai_persistence.external_action_reconciliations (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            action_id TEXT COLLATE "C" NOT NULL, actor TEXT COLLATE "C" NOT NULL,
+            outcome_status TEXT COLLATE "C" NOT NULL DEFAULT 'unknown' CHECK(outcome_status='unknown'),
+            finding TEXT COLLATE "C" NOT NULL CHECK(finding IN ('reported_applied','reported_not_applied')),
+            evidence TEXT NOT NULL CHECK(octet_length(evidence) BETWEEN 1 AND 4096),
+            recorded_at DOUBLE PRECISION NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,action_id),
+            FOREIGN KEY(tenant_id,project_id,action_id,outcome_status)
+                REFERENCES uai_persistence.external_action_outcomes(tenant_id,project_id,action_id,status)
+        )""",
+    )),
 )
