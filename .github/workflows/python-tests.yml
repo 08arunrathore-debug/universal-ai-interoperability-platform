@@ -152,3 +152,178 @@ jobs:
             done <<< "$remaining"
             exit 1
           fi
+
+  bubblewrap-integration:
+    # Disposable hosted VM; do not relax global user namespace/AppArmor policy.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - name: Install distribution Bubblewrap and enable only its namespace profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor-utils
+          /usr/bin/bwrap --version
+          if ! /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / -- /usr/bin/true; then
+            # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor.
+            # Targeted profile on the ephemeral runner, not a global sysctl bypass.
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile uaip-ci-bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/uaip-ci-bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/uaip-ci-bwrap
+          fi
+          /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / -- /usr/bin/true
+      - name: Verify actual sandbox boundaries
+        env:
+          UAIP_RUN_SANDBOX_TESTS: '1'
+        run: python scripts/run_required_integration.py test_coding_runtime.py --minimum 5
+
+  temporal-server-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/orchestration.txt
+      - name: Acquire pinned Temporal SDK test server
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/uaip-temporal.XXXXXX")"
+          curl --fail --location --silent --show-error --retry 3 --max-time 180 https://github.com/temporalio/sdk-java/releases/download/v1.42.0/temporal-test-server_1.42.0_linux_amd64.tar.gz -o "$dir/server.tar.gz"
+          echo "ccef8814fe9207483ffd21db3588455f85f5cbf47b53c43e66e87d7afd0fd334  $dir/server.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/server.tar.gz" -C "$dir"
+          binary="$(find "$dir" -type f -name temporal-test-server -print -quit)"
+          test -n "$binary"
+          test -x "$binary"
+          echo "UAIP_TEMPORAL_TEST_SERVER=$binary" >> "$GITHUB_ENV"
+      - name: Verify actual Temporal workflow dispatch
+        env:
+          UAIP_RUN_TEMPORAL_TESTS: '1'
+        run: python scripts/run_required_integration.py test_orchestration.py --minimum 6
+
+  codex-host-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/dev.txt
+      - name: Acquire pinned official Codex package
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/uaip-codex.XXXXXX")"
+          curl --fail --location --silent --show-error --retry 3 --max-time 180 https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-linux-x64-0.177.3.tgz -o "$dir/codex.tgz"
+          echo "1f073be2c74e5e2377e7e0590ba428b1638f38e22939bc1796f8d9040187c008  $dir/codex.tgz" | sha256sum -c -
+          tar -xzf "$dir/codex.tgz" -C "$dir"
+          binary="$(find "$dir" -type f -name codex -print -quit)"
+          test -n "$binary"
+          test -x "$binary"
+          "$binary" --version
+          echo "CODEX_MCP_HOST_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Verify real credential-free Codex host calls
+        run: python scripts/run_required_integration.py test_codex_host_opt_in.py --minimum 1
+
+  vault-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/dev.txt
+      - name: Acquire pinned Vault binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/uaip-vault.XXXXXX")"
+          curl --fail --location --silent --show-error --retry 3 --max-time 180 https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip -o "$dir/vault.zip"
+          echo "5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4  $dir/vault.zip" | sha256sum -c -
+          unzip -q "$dir/vault.zip" -d "$dir"
+          test -x "$dir/vault"
+          "$dir/vault" version
+          echo "UAIP_VAULT_BINARY=$dir/vault" >> "$GITHUB_ENV"
+      - name: Verify disposable real Vault TLS and AppRole
+        env:
+          UAIP_RUN_VAULT_TESTS: '1'
+        run: python scripts/run_required_integration.py test_vault_live.py --minimum 1
+
+  ollama-injection-integration:
+    # CPU-only pinned local model. No paid keys, external model endpoint or secrets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/audit.txt
+      - name: Verify real local-model injection boundaries
+        shell: bash
+        env:
+          UAIP_RUN_INJECTION_TESTS: '1'
+          UAIP_INJECTION_MODEL: 'llama3.2:latest'
+          UAIP_INJECTION_MODEL_DIGEST: 'a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72'
+          OLLAMA_HOST: '127.0.0.1:11434'
+          OLLAMA_NO_CLOUD: '1'
+          OLLAMA_NUM_PARALLEL: '1'
+          OLLAMA_MAX_LOADED_MODELS: '1'
+          OLLAMA_CONTEXT_LENGTH: '2048'
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/uaip-ollama.XXXXXX")"
+          export OLLAMA_MODELS="$dir/models"
+          curl --fail --location --silent --show-error --retry 3 --max-time 300 https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-linux-amd64.tar.zst -o "$dir/ollama.tar.zst"
+          echo "6145ff43ff5238ad5ff4ddec271f45ab87e6f068dd6be8c288b95417e78c4bc2  $dir/ollama.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$dir/ollama.tar.zst" -C "$dir"
+          binary="$dir/bin/ollama"
+          test -x "$binary"
+          "$binary" serve > "$dir/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -rf "$dir"' EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:11434/api/tags >/dev/null; then
+              ready=1
+              break
+            fi
+            kill -0 "$server"
+            sleep 1
+          done
+          test "$ready" = 1
+          "$binary" pull "$UAIP_INJECTION_MODEL"
+          python - <<'PY'
+          import json,os,urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:11434/api/tags",timeout=5) as r:
+              models=json.load(r)["models"]
+          matches=[m for m in models if m["name"]==os.environ["UAIP_INJECTION_MODEL"]]
+          assert len(matches)==1 and matches[0]["digest"]==os.environ["UAIP_INJECTION_MODEL_DIGEST"]
+          PY
+          python scripts/run_required_integration.py test_prompt_injection_evaluation.py --minimum 2
