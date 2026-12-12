@@ -141,24 +141,28 @@ class PostgresExecutionAttempts:
             raise Conflict("claim is terminal")
         return key,claim,item,attempt,deadline,now
 
+    def _record_start(self,conn,key,claim,item,attempt,deadline,now,principal,task_id,capability):
+        if attempt is not None:
+            raise Conflict("attempt already recorded; no replay")
+        if capability not in item["capabilities"]:
+            raise AccessDenied("action not approved")
+        record=dict(claim_id=claim["claim_id"],attempt_id=str(uuid4()),action_id=str(uuid4()),
+            capability=capability,started_at=now.isoformat(),deadline=deadline.isoformat())
+        record["action_binding"]=_action_binding(key,task_id,claim,record)
+        conn.execute("""INSERT INTO uai_persistence.execution_attempts
+            (tenant_id,project_id,task_id,claim_id,attempt_id,action_id,capability,action_binding,started_at,deadline)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,*(record[k] for k in _ATTEMPT)))
+        _audit(conn,key,principal.user_id,"execution.attempt.start",task_id)
+        return record
+
     def start(self,principal,project,task_id,claim_id,capability):
         _identifier(task_id,"task_id")
         _identifier(claim_id,"claim_id")
         if capability not in ("text.generate","plan","review"):
             raise ValueError("unsupported local action")
         with self._tx(read_only=False) as conn:
-            key,claim,item,attempt,deadline,now=self._worker(conn,principal,project,task_id,claim_id)
-            if attempt is not None:
-                raise Conflict("attempt already recorded; no replay")
-            if capability not in item["capabilities"]:
-                raise AccessDenied("action not approved")
-            record=dict(claim_id=claim_id,attempt_id=str(uuid4()),action_id=str(uuid4()),
-                capability=capability,started_at=now.isoformat(),deadline=deadline.isoformat())
-            record["action_binding"]=_action_binding(key,task_id,claim,record)
-            conn.execute("""INSERT INTO uai_persistence.execution_attempts
-                (tenant_id,project_id,task_id,claim_id,attempt_id,action_id,capability,action_binding,started_at,deadline)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,*(record[k] for k in _ATTEMPT)))
-            _audit(conn,key,principal.user_id,"execution.attempt.start",task_id)
+            state=self._worker(conn,principal,project,task_id,claim_id)
+            record=self._record_start(conn,*state,principal,task_id,capability)
         return dict(record,task_id=task_id,dispatch_enabled=False)
 
     def _terminal(self,conn,key,task,claim,attempt,actor,status,now,*,result=None,tokens=None):

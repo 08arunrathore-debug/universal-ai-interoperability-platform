@@ -9,7 +9,7 @@ from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from test_postgres_execution_admission import AdmissionFixture
 
 
-class AttemptTests(AdmissionFixture,unittest.TestCase):
+class AttemptFixture(AdmissionFixture):
     def setUp(self):
         super().setUp()
         self.f.db.executescript("""
@@ -38,6 +38,7 @@ class AttemptTests(AdmissionFixture,unittest.TestCase):
     def recover(self):
         return self.attempts.recover_expired(self.r,"p",self.ident,claim_id=self.claim["claim_id"],consent=True)
 
+class AttemptTests(AttemptFixture,unittest.TestCase):
     def test_bound_action_and_single_terminal_result(self):
         with self.assertRaises(NotFound):
             self.start(self.w2)
