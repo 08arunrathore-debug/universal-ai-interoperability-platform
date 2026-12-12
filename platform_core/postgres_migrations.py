@@ -368,4 +368,25 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.task_intents(tenant_id,project_id,task_id)
         )""",
     )),
+    Migration(11, (
+        """CREATE TABLE uai_persistence.model_deployments (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            model_id TEXT COLLATE "C" NOT NULL, model TEXT NOT NULL,
+            digest TEXT COLLATE "C" NOT NULL CHECK(digest ~ '^[a-f0-9]{64}$'),
+            max_tokens INTEGER NOT NULL CHECK(max_tokens BETWEEN 1 AND 4096),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            revision BIGINT NOT NULL CHECK(revision>0),
+            PRIMARY KEY(tenant_id,project_id,model_id),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE TABLE uai_persistence.agents (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            agent_id TEXT COLLATE "C" NOT NULL, model_id TEXT COLLATE "C" NOT NULL,
+            capabilities TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            revision BIGINT NOT NULL CHECK(revision>0),
+            PRIMARY KEY(tenant_id,project_id,agent_id),
+            FOREIGN KEY(tenant_id,project_id,model_id)
+                REFERENCES uai_persistence.model_deployments(tenant_id,project_id,model_id)
+        )""",
+    )),
 )

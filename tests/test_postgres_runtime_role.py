@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
-    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, DocumentRuntimeRole, SemanticRuntimeRole, TaskIntentRuntimeRole, RuntimeRoleError,
-    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES, _ORG_TABLES, _DOCUMENT_TABLES, _TASK_INTENT_TABLES,
+    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, DocumentRuntimeRole, SemanticRuntimeRole, TaskIntentRuntimeRole, RegistryRuntimeRole, RuntimeRoleError,
+    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES, _ORG_TABLES, _DOCUMENT_TABLES, _TASK_INTENT_TABLES, _REGISTRY_TABLES,
 )
 
 
@@ -264,5 +264,22 @@ class RuntimeRoleTests(unittest.TestCase):
         self.assertIn(("TABLE","uai_persistence.context_revisions","SELECT"),self.fixture.grants)
         self.assertNotIn(("TABLE","uai_persistence.context_revisions","INSERT"),self.fixture.grants)
         self.fixture.grants.add(("TABLE","uai_persistence.task_intent_events","UPDATE"))
+        with self.assertRaises(RuntimeRoleError):
+            role.configure()
+
+    def test_v11_registry_role(self):
+        self.ledger.return_value=11
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES+("knowledge_sources",)+_ORG_TABLES+_DOCUMENT_TABLES+("knowledge_vectors",)+_TASK_INTENT_TABLES+_REGISTRY_TABLES]
+        for role in (self.role,KnowledgeRuntimeRole(self.db,"runtime"),PromotionRuntimeRole(self.db,"runtime"),IngestionRuntimeRole(self.db,"runtime"),OrganizationRuntimeRole(self.db,"runtime"),DocumentRuntimeRole(self.db,"runtime"),SemanticRuntimeRole(self.db,"runtime"),TaskIntentRuntimeRole(self.db,"runtime")):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            self.assertFalse(any(resource.split(".")[-1] in _REGISTRY_TABLES for _,resource,_ in self.fixture.grants))
+        self.fixture.grants.clear()
+        role=RegistryRuntimeRole(self.db,"runtime")
+        self.assertTrue(role.configure(execute=True)["verified"])
+        self.assertFalse(any(privilege not in ("SELECT","USAGE") for _,_,privilege in self.fixture.grants))
+        for name in _REGISTRY_TABLES:
+            self.assertIn(("TABLE","uai_persistence."+name,"SELECT"),self.fixture.grants)
+        self.fixture.grants.add(("TABLE","uai_persistence.agents","UPDATE"))
         with self.assertRaises(RuntimeRoleError):
             role.configure()
