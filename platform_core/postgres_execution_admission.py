@@ -53,8 +53,8 @@ class ExecutionBudgetAdmin:
             raise ValueError("invalid cumulative output-token limit")
         key=(tenant,project)
         with self._tx(read_only=False) as conn:
-            if SchemaMigrator._ledger(conn)!=12:
-                raise PersistenceError("version-12 schema required")
+            if SchemaMigrator._ledger(conn) not in (12,13):
+                raise PersistenceError("version-12 or version-13 schema required")
             if not conn.execute("SELECT 1 FROM uai_persistence.projects WHERE "+_SCOPE,key).fetchone():
                 raise NotFound("project unavailable")
             if conn.execute("SELECT 1 FROM uai_persistence.project_retention WHERE "+_SCOPE+
