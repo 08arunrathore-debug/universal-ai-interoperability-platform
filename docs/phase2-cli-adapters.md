@@ -13,3 +13,7 @@ Both adapters require an `IsolatedCodingRuntime` instance and an explicitly inst
 Three fixture tests verify exact command policies, normalized usage/results, untrusted output tagging, failures, configuration rejection and no retry/fallback. These do **not** establish live provider compatibility. Neither `codex` nor `claude` is currently available on this environment's executable path.
 
 The current runtime is network-disabled and receives no provider credentials. Therefore these adapters cannot currently perform cloud inference even if a CLI is installed. An authenticated isolated provider-worker deployment, bounded credential delivery, controlled provider egress and paid-call budget integration remain outstanding implementation work. The owner's missing keys/subscriptions justify deferring live verification, but do not turn these missing worker capabilities into a completed integration. Local Ollama text agents and approved Bubblewrap coding actions remain the working key-free path.
+
+## Approved API proposal alternative
+
+The [OpenAI coding-proposal worker](phase2-openai-proposals.md) adds a separate text-only Responses API path through the approval and credential broker. It does not change the CLI sandbox or establish live CLI/provider acceptance.
