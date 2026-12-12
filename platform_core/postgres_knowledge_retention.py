@@ -50,7 +50,7 @@ def _retire(conn,key,purpose,actor,request_key):
 
 class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
     """Trusted version-5 owner only, with no user-facing destructive endpoint."""
-    _schema_versions=(6,)
+    _schema_versions=(7,)
 
     def configure(self,tenant,project,namespace,ident,*,days,expected_revision):
         _revision(expected_revision)
@@ -105,7 +105,14 @@ class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
             refs=conn.execute("""SELECT target_namespace,promotion_id,requester,request_key
                 FROM uai_persistence.knowledge_promotions WHERE tenant_id=%s AND project_id=%s
                 AND source_namespace=%s AND source_id=%s""",(*key,ident)).fetchall()
+            exports=conn.execute("""SELECT collection_id,export_id FROM uai_persistence.organization_exports
+                WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND source_id=%s""",(*key,ident)).fetchall()
             if execute:
+                for collection,export in exports:
+                    conn.execute("""DELETE FROM uai_persistence.organization_exports
+                        WHERE tenant_id=%s AND project_id=%s AND collection_id=%s AND export_id=%s""",
+                        (*key[:2],collection,export))
+                    _audit(conn,key,"organization.source_purged",export,None)
                 for target,promotion,actor,request_key in refs:
                     dest=(*key[:2],target)
                     _retire(conn,dest,"promotion",actor,request_key)
@@ -131,5 +138,5 @@ class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
                     raise Conflict("retention changed")
                 _audit(conn,key,"knowledge.purged",ident,expected_revision+1)
             result={"executed":execute,"revisions":len(revisions),"promotions":len(refs),
-                    "revision":expected_revision+int(execute)}
+                    "revision":expected_revision+int(execute),"organization_exports":len(exports)}
         return result

@@ -152,3 +152,5 @@ PostgreSQL unified promotion discovery (partial): [promotion read facade and rev
 PostgreSQL knowledge retention (partial): [version-5 expiry and logical purge](phase3-postgresql-knowledge-retention.md) adds expiry guards, revision-bound operator retention, explicit project hold, atomic dependent promotion removal and hashed request-key retirement. Context ingestion/provenance and future dependent tables remain pending; live PostgreSQL unverified.
 
 PostgreSQL context ingestion/provenance (partial): [version-6 context-derived knowledge](phase3-postgresql-context-ingestion.md) adds consent-based pinned context imports, immutable lineage, source classification/DLP and live reader/reviewer checks, deduplication and retention integration. Handoff/task ingestion and organization/semantic integration remain pending; fixture-tested only.
+
+PostgreSQL organization sharing (partial): [version-7 governed collections](phase3-postgresql-organization-knowledge.md) adds same-tenant grants, exact native shared exports, separate read-only role, live curator/recipient policy, DLP, revocation, search and purge integration. Live acceptance and transports remain pending.

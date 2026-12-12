@@ -15,6 +15,7 @@ _OPERATIONS = {
     "context.write": True, "audit.read": True,
     "knowledge.read": False, "knowledge.write": True,
     "knowledge.share": True, "knowledge.approve": True, "knowledge.ingest": True,
+    "knowledge.organization.read": False, "knowledge.organization.export": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")
