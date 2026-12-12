@@ -120,3 +120,5 @@ KB.02: [Knowledge retrieval and transport integration](kb02-knowledge-retrieval.
 KB.03: [Revision-bound promotion](kb03-knowledge-promotion.md) adds private-to-shared references, independent explicit reviewer grants, review/decision API, request/revoke MCP and live source permission checks. No native provider acceptance or derived-artifact revocation claim.
 
 KB.04: [Namespace-aware semantic retrieval](kb04-knowledge-semantic.md) implemented with explicit local embedding configuration and live promotion checks. Actual knowledge-model quality, retention and production vector storage remain open.
+
+KB.05: [Explicit ingestion and retention](kb05-knowledge-lifecycle.md) adds local source-bound imports, live source authorization and operator-only hold-aware logical deletion. No automatic ingestion, public deletion, full lineage or physical erasure claim.
