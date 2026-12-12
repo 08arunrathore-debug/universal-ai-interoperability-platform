@@ -1,0 +1,169 @@
+"""Durable configuration-bound admission and single-use worker claim.
+
+This layer reserves output-token allowance, not money or provider usage.
+No model invocation or external action is implemented here. Unknown claim
+outcomes must be investigated, never retried as an executable task.
+"""
+import json
+from uuid import uuid4
+
+from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier
+from .postgres_authorization import authorize_project
+from .postgres_context_store import PostgresContextStore
+from .postgres_deployment_registry import resolve_deployment
+from .postgres_document_store import _digest, _now
+from .postgres_knowledge_authorization import _subject
+from .postgres_persistence import SchemaMigrator, PersistenceError
+from .postgres_task_intents import PostgresTaskIntentStore
+
+_SCOPE="tenant_id=%s AND project_id=%s"
+_TASK=_SCOPE+" AND task_id=%s"
+
+
+def _audit(conn,key,actor,operation,ident):
+    conn.execute("""INSERT INTO uai_persistence.audit_events
+        (event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
+        VALUES (%s,%s,%s,%s,%s,%s,1,'success',%s)""",(str(uuid4()),*key,actor,operation,ident,_now()))
+
+
+def _budget(conn,key):
+    row=conn.execute("SELECT token_limit FROM uai_persistence.execution_budgets WHERE "+_SCOPE,key).fetchone()
+    if row is None:
+        raise AccessDenied("execution budget not configured")
+    limit=row[0]
+    if type(limit) is not int or not 1<=limit<=1000000000:
+        raise IntegrityError("invalid budget")
+    # PostgreSQL SUM(integer) returns bigint. Serializable predicate reads
+    # prevent concurrent admissions from both exceeding the cumulative cap.
+    used=conn.execute("SELECT COALESCE(SUM(tokens),0) FROM uai_persistence.execution_admissions WHERE "+_SCOPE,key).fetchone()[0]
+    if type(used) is not int or not 0<=used<=limit:
+        raise IntegrityError("invalid reservation ledger")
+    return limit,used
+
+
+class ExecutionBudgetAdmin:
+    """Trusted migration owner establishes an immutable cumulative project cap."""
+    def __init__(self,database):
+        self._tx=PostgresContextStore(database)._transaction
+
+    def provision(self,tenant,project,token_limit):
+        _identifier(tenant,"tenant")
+        _identifier(project,"project")
+        if type(token_limit) is not int or not 1<=token_limit<=1000000000:
+            raise ValueError("invalid cumulative output-token limit")
+        key=(tenant,project)
+        with self._tx(read_only=False) as conn:
+            if SchemaMigrator._ledger(conn)!=12:
+                raise PersistenceError("version-12 schema required")
+            if not conn.execute("SELECT 1 FROM uai_persistence.projects WHERE "+_SCOPE,key).fetchone():
+                raise NotFound("project unavailable")
+            if conn.execute("SELECT 1 FROM uai_persistence.project_retention WHERE "+_SCOPE+
+                " AND archived_at IS NOT NULL",key).fetchone():
+                raise AccessDenied("project unavailable")
+            if conn.execute("SELECT 1 FROM uai_persistence.execution_budgets WHERE "+_SCOPE,key).fetchone():
+                raise Conflict("budget already configured")
+            conn.execute("""INSERT INTO uai_persistence.execution_budgets
+                (tenant_id,project_id,token_limit) VALUES (%s,%s,%s)""",(*key,token_limit))
+            _audit(conn,key,"budget-operator","execution.budget.provision",project)
+        return token_limit
+
+
+class PostgresExecutionAdmission:
+    """Trusted admission service; a claim is a durable fence, not dispatch."""
+    def __init__(self,database):
+        self._intents=PostgresTaskIntentStore(database)
+        self._tx=PostgresContextStore(database)._transaction
+
+    def _bound(self,conn,reviewer,project,ident,worker):
+        key=(reviewer.tenant_id,project)
+        authorize_project(conn,reviewer,project,operation="task.execution.approve")
+        item,_=self._intents._load(conn,reviewer,project,ident)
+        if item["status"]!="approved" or item["revision"]!=2:
+            raise Conflict("current intent approval required")
+        if reviewer.user_id==item["requester"] or _subject(conn,*key,reviewer.user_id)[1]!="human":
+            raise AccessDenied("independent human execution reviewer required")
+        original=Principal(key[0],item["approval_by"])
+        authorize_project(conn,original,project,operation="task.approve")
+        if _subject(conn,*key,original.user_id)[1]!="human":
+            raise AccessDenied("original reviewer unavailable")
+        self._intents._load(conn,original,project,ident)
+        requester=Principal(key[0],item["requester"])
+        authorize_project(conn,requester,project,operation="task.submit")
+        self._intents._load(conn,requester,project,ident)
+        if worker in (reviewer.user_id,requester.user_id,original.user_id):
+            raise AccessDenied("separate worker identity required")
+        worker_principal=Principal(key[0],worker)
+        authorize_project(conn,worker_principal,project,operation="task.execution.claim")
+        if _subject(conn,*key,worker)[1]!="service":
+            raise AccessDenied("service worker required")
+        self._intents._load(conn,worker_principal,project,ident)
+        def resolve(actor,execute):
+            return resolve_deployment(conn,actor,project,item["target_agent"],item["capabilities"],
+                max_tokens=item["max_tokens"],execute=execute)
+        deployment=resolve(requester,True)
+        resolve(reviewer,False)
+        resolve(worker_principal,True)
+        limit,used=_budget(conn,key)
+        binding=_digest(json.dumps([*key,ident,item["revision"],item["binding"],reviewer.user_id,worker,
+            deployment["binding"],item["max_tokens"],item["max_runtime_seconds"],limit],
+            separators=(",",":")).encode())
+        return item,deployment,binding,limit,used
+
+    def preview(self,reviewer,project,task_id,worker):
+        _identifier(task_id,"task_id")
+        _identifier(worker,"worker")
+        with self._tx(read_only=True) as conn:
+            item,deployment,binding,limit,used=self._bound(conn,reviewer,project,task_id,worker)
+            result=dict(task=item,deployment=deployment,binding=binding,worker=worker,
+                token_limit=limit,reserved_tokens=used,remaining_tokens=limit-used)
+        return result
+
+    def approve(self,reviewer,project,task_id,worker,*,binding,consent):
+        _identifier(task_id,"task_id")
+        _identifier(worker,"worker")
+        if consent is not True or not isinstance(binding,str):
+            raise ValueError("explicit configuration-bound consent required")
+        with self._tx(read_only=False) as conn:
+            key=(reviewer.tenant_id,project)
+            item,deployment,actual,limit,used=self._bound(conn,reviewer,project,task_id,worker)
+            if actual!=binding:
+                raise Conflict("execution binding changed")
+            if conn.execute("SELECT 1 FROM uai_persistence.execution_admissions WHERE "+_TASK,(*key,task_id)).fetchone():
+                raise Conflict("execution admission already recorded")
+            tokens=item["max_tokens"]
+            if used+tokens>limit:
+                raise Conflict("cumulative output-token allowance exhausted")
+            conn.execute("""INSERT INTO uai_persistence.execution_admissions
+                (tenant_id,project_id,task_id,reviewer,worker,binding,deployment_binding,tokens,created_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,reviewer.user_id,worker,binding,
+                deployment["binding"],tokens,_now()))
+            _audit(conn,key,reviewer.user_id,"execution.admit",task_id)
+            result=dict(task_id=task_id,binding=binding,worker=worker,reserved_tokens=tokens,dispatch_enabled=False)
+        return result
+
+    def claim(self,principal,project,task_id,*,binding):
+        _identifier(task_id,"task_id")
+        if not isinstance(binding,str):
+            raise ValueError("execution binding required")
+        with self._tx(read_only=False) as conn:
+            authorize_project(conn,principal,project,operation="task.execution.claim")
+            key=(principal.tenant_id,project)
+            if _subject(conn,*key,principal.user_id)[1]!="service":
+                raise AccessDenied("service worker required")
+            row=conn.execute("""SELECT reviewer,worker,binding,deployment_binding,tokens
+                FROM uai_persistence.execution_admissions WHERE """+_TASK,(*key,task_id)).fetchone()
+            if row is None or row[1]!=principal.user_id:
+                raise NotFound("admission unavailable")
+            reviewer,worker,stored,deployment_binding,tokens=row
+            item,deployment,actual,_,_=self._bound(conn,Principal(key[0],reviewer),project,task_id,worker)
+            if binding!=stored or actual!=stored or deployment["binding"]!=deployment_binding or tokens!=item["max_tokens"]:
+                raise Conflict("execution admission changed")
+            if conn.execute("SELECT 1 FROM uai_persistence.execution_claims WHERE "+_TASK,(*key,task_id)).fetchone():
+                raise Conflict("task already claimed; no automatic replay")
+            fence=str(uuid4())
+            conn.execute("""INSERT INTO uai_persistence.execution_claims
+                (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,worker,stored,fence,_now()))
+            _audit(conn,key,worker,"execution.claim",task_id)
+            result=dict(task_id=task_id,claim_id=fence,binding=stored,reserved_tokens=tokens,dispatch_enabled=False)
+        return result

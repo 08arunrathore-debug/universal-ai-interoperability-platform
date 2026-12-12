@@ -168,3 +168,5 @@ PostgreSQL live CI gate: [disposable PostgreSQL/pgvector integration](phase3-pos
 Docker live CI gate: [hosted container acceptance](phase3-container-isolation.md#hosted-ci-acceptance-gate) executes both previously opt-in real Docker tests with a digest-pinned fixture, zero-skip enforcement, and residual container cleanup check on disposable hosted runners. Production image review, host isolation and independent security acceptance remain pending.
 
 Remaining live integration gates: [hosted integration checks](phase3-required-live-ci.md) configure dedicated Bubblewrap, Temporal, Codex host, Vault and Ollama jobs with explicit zero-skip requirements and pinned inputs. Production acceptance remains separate; actual run results are recorded by CI.
+
+PostgreSQL execution admission (partial): [version-12 admission and claim foundation](phase3-postgresql-execution-admission.md) adds explicit configuration-bound consent, immutable cumulative output-token allowance, separate service identity and single-use durable claims. Dispatch remains disabled; attempts, accounting, recovery and outbox are pending.
