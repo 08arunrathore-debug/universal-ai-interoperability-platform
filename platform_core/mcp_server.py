@@ -22,6 +22,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Strict
 
 from .artifact_store import ArtifactStore, MAX_ARTIFACT_BYTES
+from .application_registry import ApplicationRegistry
 from .context_store import AccessDenied, ContextStore, Principal, _identifier
 from .handoff_store import HandoffStore
 
@@ -74,6 +75,7 @@ def create_server(db_path, tenant, user, project, *, embedder=None):
     store = ContextStore(path)
     # Refuse a misconfigured or revoked identity before accepting requests.
     store.list_latest(principal, project, limit=1)
+    applications = ApplicationRegistry(store)
     artifacts = ArtifactStore(store)
     handoffs = HandoffStore(store)
     if embedder is not None:
@@ -85,6 +87,11 @@ def create_server(db_path, tenant, user, project, *, embedder=None):
     def project_list() -> dict[str, Any]:
         """Return the configured project if the local identity is still a member."""
         return {"items": [store.configured_project(principal, project)], "next_cursor": None}
+
+    @server.tool(structured_output=True)
+    def application_check_in(application_id: str) -> dict[str, Any]:
+        """Record recent activity for your enabled stdio registration; not host attestation."""
+        return applications.check_in(principal, project, application_id, transport="stdio")
 
     @server.tool(structured_output=True)
     def audit_list(limit: Annotated[int, Strict()] = 100, after: str | None = None) -> dict[str, Any]:

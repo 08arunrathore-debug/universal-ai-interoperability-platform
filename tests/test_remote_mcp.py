@@ -386,7 +386,7 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json(), {"resource": "https://mcp.example/mcp",
                 "authorization_servers": ["https://issuer.example"], "bearer_methods_supported": ["header"],
                 "scopes_supported": ["mcp", "project.read", "context.read", "context.write", "artifact.read", "artifact.write",
-                                     "handoff.read", "handoff.write"]})
+                                     "handoff.read", "handoff.write", "application.connect"]})
             self.assertEqual(self.calls, [])
             self.assertNotIn("test-secret", response.text)
             self.assertEqual((await client.get(path, headers={"Host": "evil.example"})).status_code, 421)
@@ -622,6 +622,41 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
                     raise
         finally:
             listener.close()
+
+    @with_lifespan
+    async def test_remote_application_check_in(self):
+        from platform_core.application_registry import ApplicationRegistry
+        from platform_core.context_store import Principal
+        registry = ApplicationRegistry(self.store)
+        owner = Principal("tenant-a", "alice")
+        entry = registry.register(owner, "shared", "HTTP client", "codex", "streamable-http")
+        args = {"project_id": "shared", "application_id": entry["application_id"]}
+        async with self.client("token-alice") as client:
+            denied = await client.post("/mcp", json={"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"application_check_in", "arguments":args}},
+                headers={"Accept":"application/json, text/event-stream"})
+            self.assertEqual(denied.status_code, 403)
+            self.assertIn("application.connect", denied.headers["www-authenticate"])
+        for token in ("token-alice", "token-bob", "token-carol"):
+            subject, scopes = self.tokens[token]
+            self.tokens[token] = (subject, scopes + " application.connect")
+        for token, success in (("token-bob", False), ("token-carol", False), ("token-alice", True)):
+            async with self.client(token) as client:
+                async with streamable_http_client("https://mcp.example/mcp", http_client=client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        result = await session.call_tool("application_check_in", args)
+                        self.assertEqual(result.isError, not success, result)
+                        if success:
+                            self.assertEqual(result.structuredContent["connection_state"], "recent_activity")
+                            self.assertEqual(result.structuredContent["evidence_type"], "authenticated_mcp_principal")
+                            self.assertEqual(registry.list(owner, "shared")["items"], [result.structuredContent])
+                            self.identities.revoke("https://issuer.example", "alice")
+                            response = await client.post("/mcp", json={"jsonrpc":"2.0", "id":2, "method":"tools/call",
+                                "params":{"name":"application_check_in","arguments":args}},
+                                headers={"Accept":"application/json, text/event-stream"})
+                            self.assertEqual(response.status_code, 403)
+        self.assertEqual(sum(x["operation"] == "application.check_in" for x in self.store.audit_list(owner, "shared")["items"]), 1)
 
     async def test_real_loopback_http_transport(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -1,6 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from platform_core.application_registry import ApplicationRegistry
 from platform_core.context_store import AccessDenied, ContextStore, NotFound, Principal
@@ -65,3 +66,48 @@ class ApplicationRegistryTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.registry.register(self.writer, "project", "Client", "codex", "stdio")
         self.assertEqual(self.registry.list(self.viewer, "project")["items"], [])
+
+    def test_observed_activity_freshness_owner_binding_and_reset(self):
+        entry = self.registry.register(self.writer, "project", "Host", "codex", "stdio")
+        app = entry["application_id"]
+        self.assertEqual(entry["connection_state"], "unverified")
+        self.assertIsNone(entry["last_seen_at"])
+        for principal, transport in ((self.viewer, "stdio"), (self.writer, "streamable-http")):
+            with self.assertRaises(NotFound):
+                self.registry.check_in(principal, "project", app, transport=transport)
+        self.store.provision_project("other", "project")
+        self.store.set_membership("other", "project", "writer", "writer")
+        with self.assertRaises(NotFound):
+            self.registry.check_in(Principal("other", "writer"), "project", app, transport="stdio")
+        with patch("platform_core.application_registry.time.time", return_value=1000):
+            observed = self.registry.check_in(self.writer, "project", app, transport="stdio")
+            self.assertEqual(observed["connection_state"], "recent_activity")
+            self.assertEqual(observed["evidence_type"], "trusted_local_principal")
+            self.assertEqual(self.registry.list(self.viewer, "project")["items"], [observed])
+        with patch("platform_core.application_registry.time.time", return_value=1301):
+            self.assertEqual(self.registry.list(self.viewer, "project")["items"][0]["connection_state"], "stale")
+        with patch("platform_core.application_registry.time.time", return_value=999):
+            self.assertEqual(self.registry.list(self.viewer, "project")["items"][0]["connection_state"], "stale")
+        self.store.set_membership("tenant", "project", "writer", None)
+        self.assertEqual(self.registry.list(self.viewer, "project")["items"][0]["connection_state"], "local_access_denied")
+        with self.assertRaises(AccessDenied):
+            self.registry.check_in(self.writer, "project", app, transport="stdio")
+        self.store.set_membership("tenant", "project", "writer", "writer")
+        self.assertEqual(self.registry.set_status(self.writer, "project", app, "disabled")["connection_state"], "disabled")
+        with self.assertRaises(NotFound):
+            self.registry.check_in(self.writer, "project", app, transport="stdio")
+        restored = self.registry.set_status(self.writer, "project", app, "enabled")
+        self.assertEqual(restored["connection_state"], "unverified")
+        self.assertIsNone(restored["last_seen_at"])
+        self.assertEqual(sum(x["operation"] == "application.check_in" for x in self.store.audit_list(self.writer, "project")["items"]), 1)
+
+    def test_check_in_rolls_back_when_audit_fails(self):
+        import sqlite3
+        app = self.registry.register(self.writer, "project", "Host", "other", "streamable-http")["application_id"]
+        with self.store._connect() as db:
+            db.execute("""CREATE TRIGGER reject_check_in BEFORE INSERT ON audit_events
+                WHEN NEW.operation = 'application.check_in'
+                BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.registry.check_in(self.writer, "project", app, transport="streamable-http")
+        self.assertEqual(self.registry.list(self.viewer, "project")["items"][0]["connection_state"], "unverified")
