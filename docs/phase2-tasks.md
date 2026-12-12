@@ -117,3 +117,7 @@ real `READY` completion, duplicate submission returned the same result without
 re-execution, and four outbox events were delivered and acknowledged. Temporary
 data was removed. This is one local text-task workflow, **not** the roadmap's
 multi-agent coding and business-automation exit scenarios. The separate [framework integration](phase2-orchestration.md) now covers a local Temporal/LangGraph path. A2A, provider coding adapters, external connectors, secure coding isolation and the execution dashboard remain outstanding.
+
+## Signed point-to-point delivery
+
+See [event delivery](phase2-event-delivery.md) for the durable receiver, signed HTTP adapter and opt-in isolated publisher. Distributed broker acceptance remains outstanding.
