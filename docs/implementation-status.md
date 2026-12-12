@@ -124,3 +124,5 @@ KB.04: [Namespace-aware semantic retrieval](kb04-knowledge-semantic.md) implemen
 KB.05: [Explicit ingestion and retention](kb05-knowledge-lifecycle.md) adds local source-bound imports, live source authorization and operator-only hold-aware logical deletion. No automatic ingestion, public deletion, full lineage or physical erasure claim.
 
 KB.06: [Knowledge workspace](kb06-knowledge-dashboard.md) adds shared/private UI, exact revision review, publishing, explicit ingestion, semantic controls and metadata-only review queue. No live browser/product acceptance or destructive browser retention operations.
+
+KB.07 partial: [Knowledge acceptance harness](kb07-knowledge-acceptance.md) verifies synthetic independent SDK principals, pinned sharing and revocation, and a disposable offline SQLite snapshot. No actual product or production PostgreSQL/pgvector acceptance claim.
