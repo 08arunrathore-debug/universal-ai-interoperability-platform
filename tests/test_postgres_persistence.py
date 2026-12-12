@@ -314,4 +314,80 @@ class RealPostgresTests(unittest.TestCase):
         with database.transaction(read_only=True) as conn:
             row=conn.execute("SELECT uai_persistence.cosine_distance(CAST(%s AS uai_persistence.vector),CAST(%s AS uai_persistence.vector))",("[1,0]","[0,1]")).fetchone()
             self.assertAlmostEqual(row[0],1.0)
+        # Dedicated CI-only opt-in: create restricted roles in the disposable
+        # cluster. Never attempt to create roles on a caller's normal database.
+        if os.environ.get("UAI_TEST_POSTGRES_RUNTIME_ROLES") == "1":
+            self._runtime_checks(database,dsn,target)
         # Intentionally no automatic DROP; operator disposes of dedicated database.
+
+    def _runtime_checks(self,database,dsn,target):
+        import psycopg
+        import secrets
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+        from platform_core.context_store import Principal, AccessDenied, Conflict, NotFound
+        from platform_core.model_gateway import LocalModelTarget
+        from platform_core.postgres_context_store import PostgresContextStore
+        from platform_core.postgres_deployment_registry import DeploymentAdmin, PostgresDeploymentRegistry
+        from platform_core.postgres_runtime_role import (
+            ContextRuntimeRole, RegistryRuntimeRole, KnowledgeRuntimeRole,
+            PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole,
+            DocumentRuntimeRole, SemanticRuntimeRole, TaskIntentRuntimeRole,
+        )
+
+        self.assertEqual((target.database,target.role),("uai_ci_test","uai_ci_owner"),
+                         "role creation requires the dedicated CI database")
+        with database.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','p','writer','writer'),('t','p','viewer','viewer')")
+        roles={}
+        for name,profile in (
+            ("context",ContextRuntimeRole),("registry",RegistryRuntimeRole),
+            ("knowledge",KnowledgeRuntimeRole),("promotion",PromotionRuntimeRole),
+            ("ingest",IngestionRuntimeRole),("organization",OrganizationRuntimeRole),
+            ("document",DocumentRuntimeRole),("semantic",SemanticRuntimeRole),
+            ("intent",TaskIntentRuntimeRole),
+        ):
+            role="uai_ci_"+name
+            password=secrets.token_hex(24)
+            with database.transaction() as conn:
+                conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {}").format(
+                    sql.Identifier(role),sql.Literal(password)))
+            grants=profile(database,role)
+            self.assertFalse(grants.configure()["verified"])
+            self.assertTrue(grants.configure(execute=True)["verified"])
+            self.assertTrue(grants.configure()["verified"])
+            runtime_dsn=make_conninfo(dsn,user=role,password=password)
+            roles[name]=PostgresDatabase(PostgresTarget(target.database,role),
+                lambda value=runtime_dsn:psycopg.connect(value,autocommit=True))
+        writer,viewer=Principal("t","writer"),Principal("t","viewer")
+        store=PostgresContextStore(roles["context"])
+        first=store.publish(writer,"p","CI example","pinned body")
+        ident=first["context_id"]
+        self.assertEqual(store.get(viewer,"p",ident),first)
+        with self.assertRaises(AccessDenied):
+            store.publish(viewer,"p","denied","body")
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with roles["context"].transaction() as conn:
+                conn.execute("DELETE FROM uai_persistence.context_revisions")
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with roles["context"].transaction(read_only=True) as conn:
+                conn.execute("SELECT * FROM uai_persistence.model_deployments")
+
+        admin=DeploymentAdmin(database)
+        admin.provision_model("t","p","model",LocalModelTarget("fixture:tag","a"*64,512))
+        admin.provision_agent("t","p","agent","model",["text.generate"])
+        registry=PostgresDeploymentRegistry(roles["registry"])
+        bound=registry.resolve(writer,"p","agent",["text.generate"],execute=True)
+        self.assertEqual(bound["model"]["digest"],"a"*64)
+        with self.assertRaises(AccessDenied):
+            registry.resolve(viewer,"p","agent",["text.generate"],execute=True)
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with roles["registry"].transaction() as conn:
+                conn.execute("UPDATE uai_persistence.agents SET enabled=0")
+        admin.set_model_enabled("t","p","model",False,expected_revision=1)
+        with self.assertRaises(NotFound):
+            registry.resolve(writer,"p","agent",["text.generate"])
+        admin.set_model_enabled("t","p","model",True,expected_revision=2)
+        with self.assertRaises(Conflict):
+            registry.resolve(writer,"p","agent",["text.generate"],expected_binding=bound["binding"])
+
