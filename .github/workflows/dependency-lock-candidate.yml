@@ -22,6 +22,24 @@ jobs:
             echo "Vulnerable orjson remains in the candidate dependency graph"
             exit 1
           fi
+      - name: Emit reviewable public lock delta
+        run: |
+          python - <<'PY'
+          import base64, difflib, hashlib, json, subprocess
+          from pathlib import Path
+          names = ('dev.txt', 'orchestration.txt', 'audit.txt', 'manifest.json')
+          for name in names:
+              path = 'dependency-locks/' + name
+              old = subprocess.check_output(['git', 'show', 'HEAD:' + path])
+              new = Path(path).read_bytes()
+              before = old.decode('utf-8').splitlines(keepends=True)
+              after = new.decode('utf-8').splitlines(keepends=True)
+              ops = [[i1, i2, ''.join(after[j1:j2])] for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=before, b=after, autojunk=False).get_opcodes() if tag != 'equal']
+              data = json.dumps({'name': name, 'old_sha256': hashlib.sha256(old).hexdigest(), 'new_sha256': hashlib.sha256(new).hexdigest(), 'blob_sha': hashlib.sha1(b'blob ' + str(len(new)).encode() + b'\0' + new).hexdigest(), 'ops': ops}, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+              encoded = base64.b64encode(data).decode('ascii')
+              for i in range(0, len(encoded), 1000):
+                  print('UAIP_LOCK_PATCH', name, i // 1000, encoded[i:i + 1000], flush=True)
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: reviewed-lock-candidate
