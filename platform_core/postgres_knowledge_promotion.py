@@ -33,7 +33,7 @@ def _audit_actor(conn,key,actor,operation,resource,revision):
 
 
 class PromotionAdmin(KnowledgeNamespaceAdmin):
-    _schema_versions = (4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+    _schema_versions = (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 
     def set_approver(self,tenant,project,target,user,enabled,*,expected_revision):
         _identifier(target,"namespace")

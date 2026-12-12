@@ -451,4 +451,67 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.execution_attempts(tenant_id,project_id,task_id,attempt_id)
         )""",
     )),
+    Migration(14, (
+        """CREATE TABLE uai_persistence.execution_outbox (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            event_id TEXT COLLATE "C" NOT NULL UNIQUE, task_id TEXT COLLATE "C" NOT NULL,
+            kind TEXT COLLATE "C" NOT NULL CHECK(kind IN ('intent.approval','intent.approved','intent.cancelled',
+                'execution.admitted','execution.claimed','execution.started','execution.completed','execution.unknown')),
+            created_at DOUBLE PRECISION NOT NULL CHECK(created_at>0 AND created_at<'Infinity'::double precision),
+            PRIMARY KEY(tenant_id,project_id,event_id),
+            UNIQUE(tenant_id,project_id,task_id,kind),
+            FOREIGN KEY(tenant_id,project_id,task_id) REFERENCES uai_persistence.task_intents(tenant_id,project_id,task_id)
+        )""",
+        """CREATE TABLE uai_persistence.outbox_leases (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            event_id TEXT COLLATE "C" NOT NULL, attempt INTEGER NOT NULL CHECK(attempt>0),
+            token TEXT COLLATE "C" NOT NULL UNIQUE, worker TEXT COLLATE "C" NOT NULL,
+            leased_at DOUBLE PRECISION NOT NULL CHECK(leased_at>0),
+            expires_at DOUBLE PRECISION NOT NULL CHECK(expires_at=leased_at+30 AND expires_at<'Infinity'::double precision),
+            PRIMARY KEY(tenant_id,project_id,event_id,attempt),
+            UNIQUE(tenant_id,project_id,event_id,attempt,token,worker),
+            FOREIGN KEY(tenant_id,project_id,event_id) REFERENCES uai_persistence.execution_outbox(tenant_id,project_id,event_id)
+        )""",
+        """CREATE TABLE uai_persistence.outbox_receipts (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            event_id TEXT COLLATE "C" NOT NULL, attempt INTEGER NOT NULL, token TEXT COLLATE "C" NOT NULL,
+            worker TEXT COLLATE "C" NOT NULL, status TEXT COLLATE "C" NOT NULL,
+            finished_at DOUBLE PRECISION NOT NULL CHECK(finished_at>0 AND finished_at<'Infinity'::double precision),
+            retry_at DOUBLE PRECISION,
+            CHECK((status='acknowledged' AND retry_at IS NULL) OR
+                (status='deferred' AND retry_at IS NOT NULL AND retry_at>finished_at AND retry_at<=finished_at+300)),
+            PRIMARY KEY(tenant_id,project_id,event_id,attempt),
+            FOREIGN KEY(tenant_id,project_id,event_id,attempt,token,worker)
+                REFERENCES uai_persistence.outbox_leases(tenant_id,project_id,event_id,attempt,token,worker)
+        )""",
+        """CREATE UNIQUE INDEX outbox_one_ack ON uai_persistence.outbox_receipts
+            (tenant_id,project_id,event_id) WHERE status='acknowledged'""",
+        """CREATE FUNCTION uai_persistence.capture_execution_event() RETURNS trigger
+            LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $capture$
+            DECLARE event_kind text;
+            BEGIN
+                IF TG_TABLE_SCHEMA <> 'uai_persistence' OR TG_OP <> 'INSERT' THEN
+                    RAISE EXCEPTION 'invalid outbox producer';
+                END IF;
+                CASE TG_TABLE_NAME
+                    WHEN 'task_intent_events' THEN event_kind := 'intent.' || NEW.status;
+                    WHEN 'execution_admissions' THEN event_kind := 'execution.admitted';
+                    WHEN 'execution_claims' THEN event_kind := 'execution.claimed';
+                    WHEN 'execution_attempts' THEN event_kind := 'execution.started';
+                    WHEN 'execution_outcomes' THEN event_kind := 'execution.' || NEW.status;
+                    ELSE RAISE EXCEPTION 'invalid outbox producer';
+                END CASE;
+                INSERT INTO uai_persistence.execution_outbox(tenant_id,project_id,event_id,task_id,kind,created_at)
+                    VALUES (NEW.tenant_id,NEW.project_id,pg_catalog.gen_random_uuid()::text,NEW.task_id,event_kind,
+                            EXTRACT(EPOCH FROM pg_catalog.clock_timestamp())::double precision);
+                RETURN NEW;
+            END;
+            $capture$""",
+        "CREATE TRIGGER capture_intent_event AFTER INSERT ON uai_persistence.task_intent_events FOR EACH ROW EXECUTE FUNCTION uai_persistence.capture_execution_event()",
+        "CREATE TRIGGER capture_admission_event AFTER INSERT ON uai_persistence.execution_admissions FOR EACH ROW EXECUTE FUNCTION uai_persistence.capture_execution_event()",
+        "CREATE TRIGGER capture_claim_event AFTER INSERT ON uai_persistence.execution_claims FOR EACH ROW EXECUTE FUNCTION uai_persistence.capture_execution_event()",
+        "CREATE TRIGGER capture_attempt_event AFTER INSERT ON uai_persistence.execution_attempts FOR EACH ROW EXECUTE FUNCTION uai_persistence.capture_execution_event()",
+        "CREATE TRIGGER capture_outcome_event AFTER INSERT ON uai_persistence.execution_outcomes FOR EACH ROW EXECUTE FUNCTION uai_persistence.capture_execution_event()",
+        "REVOKE ALL ON FUNCTION uai_persistence.capture_execution_event() FROM PUBLIC",
+    )),
 )
