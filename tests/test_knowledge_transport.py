@@ -199,3 +199,52 @@ class KnowledgeTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(found.status_code,200,found.text)
             self.assertEqual(found.json()["items"][0]["knowledge_id"],self.secret["knowledge_id"])
             self.assertEqual((await c.post(ns+"/semantic-search",json={"query":"finding"},headers=h("b"))).status_code,404)
+
+    async def test_dashboard_browse_import_review_and_expiry(self):
+        self.tokens["a"]=("a","base knowledge.read knowledge.write knowledge.ingest knowledge.share")
+        self.tokens["owner"]=("owner","base knowledge.read knowledge.write knowledge.approve")
+        self.tokens["fake-review"]=("b","base knowledge.read knowledge.write knowledge.approve")
+        self.kb.set_grant("tenant","project",self.shared,"owner","writer",expected_revision=0)
+        self.kb.set_approver("tenant","project",self.shared,"owner",True,expected_revision=0)
+        source=self.store.publish(self.a,"project","Imported","Source finding")
+        app=create_app(self.store,self.identities,self.verifier("https://api.example"))
+        root="/v1/projects/project/knowledge"
+        private=root+"/"+self.private["a"]; shared=root+"/"+self.shared
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://api.example") as c:
+            def h(token):return {"Authorization":"Bearer "+token}
+            page=await c.get(private+"/items",headers=h("a"))
+            self.assertEqual(page.status_code,200)
+            self.assertEqual(page.json()["items"][0]["knowledge_id"],self.secret["knowledge_id"])
+            self.assertNotIn("content",page.json()["items"][0])
+            self.assertEqual((await c.get(private+"/items",headers=h("b"))).status_code,404)
+            body={"kind":"context","source_id":source["context_id"],"source_version":1,"request_key":"import","consent":True}
+            self.assertEqual((await c.post(private+"/ingest",json=body,headers=h("read"))).status_code,403)
+            self.assertEqual((await c.post(private+"/ingest",json={**body,"consent":False},headers=h("a"))).status_code,422)
+            imported=await c.post(private+"/ingest",json=body,headers=h("a"))
+            self.assertEqual(imported.status_code,201,imported.text)
+            ident=imported.json()["knowledge_id"]
+            self.assertEqual(imported.json()["source"]["id"],source["context_id"])
+            promotion=await c.post(shared+"/promotions",headers=h("a"),json={"source_namespace":self.private["a"],
+                "knowledge_id":ident,"source_version":1,"request_key":"share"})
+            self.assertEqual(promotion.status_code,201,promotion.text)
+            p=promotion.json()
+            self.assertEqual((await c.get(shared+"/promotions",headers=h("fake-review"))).status_code,404)
+            queue=await c.get(shared+"/promotions",headers=h("owner"))
+            self.assertEqual(queue.json()["items"],[p])
+            self.assertNotIn(self.private["a"],queue.text)
+            path=shared+"/promotions/"+p["promotion_id"]
+            preview=await c.get(path,headers=h("owner"))
+            self.assertEqual(preview.json()["content"],"Source finding")
+            decision=await c.post(path+"/decision",headers=h("owner"),json={"approved":True,
+                "expected_revision":p["revision"],"binding_hash":p["binding_hash"]})
+            self.assertEqual(decision.status_code,200,decision.text)
+            self.assertEqual((await c.get(shared+"/promotions",headers=h("owner"))).json()["items"],[])
+            self.assertEqual((await c.get(shared+"/items/"+p["promotion_id"],headers=h("b"))).json()["content"],"Source finding")
+            from platform_core.knowledge_lifecycle import KnowledgeLifecycle
+            lifecycle=KnowledgeLifecycle(self.kb)
+            policy=lifecycle.configure("tenant","project",self.private["a"],ident,days=1,expected_revision=0)
+            self.assertEqual((await c.get(private+"/items/"+ident,headers=h("a"))).json()["expires_at"],policy["expires_at"])
+            from unittest.mock import patch
+            with patch("platform_core.knowledge_lifecycle.time.time",return_value=policy["expires_at"]+1):
+                self.assertEqual((await c.get(private+"/items/"+ident,headers=h("a"))).status_code,404)
+                self.assertNotIn(p["promotion_id"],(await c.get(shared+"/items",headers=h("b"))).text)
