@@ -36,7 +36,12 @@ async function loadApplications(after = null) {
   el("register").querySelectorAll("input,select,button").forEach(node => { node.disabled = !writer; });
   for (const item of page.items) {
     const row = document.createElement("li"), label = document.createElement("span");
-    label.textContent = item.name + " · " + item.client_kind + " · " + item.transport + " · " + item.status;
+    const states = {unverified:"Not verified", recent_activity:"Recent MCP activity", stale:"Activity stale", disabled:"Disabled", local_access_denied:"Local access denied"};
+    label.textContent = item.name + " · " + item.client_kind + " · " + item.transport + " · " + item.status
+      + " · " + (states[item.connection_state] || "Not verified")
+      + (item.last_seen_at ? " · Last check-in: " + item.last_seen_at : "")
+      + (item.evidence_type ? " · " + item.evidence_type.replaceAll("_", " ") : "")
+      + " · Application ID: " + item.application_id;
     row.append(label);
     if (writer) {
       const button = document.createElement("button");
@@ -67,7 +72,7 @@ el("connect").addEventListener("submit", event => {
     el("administration").hidden = !admin;
     await loadProjects();
     if (!projects.length) { message("No current project memberships. An administrator can create a project or provision access."); return; }
-    await loadApplications(); message("Connected. Client inventory is user-declared setup metadata.");
+    await loadApplications(); message("Connected. Refresh client activity to see recent MCP check-ins.");
   });
 });
 el("project").addEventListener("change", () => run(async () => {
@@ -75,6 +80,7 @@ el("project").addEventListener("change", () => run(async () => {
   await loadApplications();
 }));
 el("next").addEventListener("click", () => run(() => loadApplications(cursor)));
+el("refresh-applications").addEventListener("click", () => run(() => loadApplications()));
 el("register").addEventListener("submit", event => {
   event.preventDefault(); run(async () => {
     await request(projectPath() + "/applications", {method:"POST", body:JSON.stringify({name:el("name").value, client_kind:el("kind").value, transport:el("transport").value})});

@@ -36,12 +36,13 @@ and `next_cursor`; pass the latter as `after`. Pages are live, not snapshots.
 and writer membership. State changes and registrations emit metadata audit events
 in the same transaction; repeated status requests do not add redundant events.
 
-Entries describe user-declared setup, not observed connections or verified client
-identity. Disabling an inventory entry **does not revoke access tokens, identity
-mappings or memberships**. Revoke those independently using the trusted identity
-administration tools. No secrets, executable commands or remote URLs are requested
-by the registry; names are untrusted display text and must not contain secrets.
-The registry is currently exposed through the API, not through MCP or a dashboard.
+Registration remains user-declared setup. The API and setup dashboard also expose
+server-observed check-in evidence. See [application activity verification](phase1-application-activity.md)
+for the MCP tool, scope, five-minute freshness window and trust limitations.
+Disabling an inventory entry **does not revoke access tokens, identity mappings
+or memberships**. Revoke those independently using trusted administration.
+No secrets, executable commands or remote URLs are requested by the registry;
+names are untrusted display text and must not contain secrets.
 
 ## Tenant project administration
 

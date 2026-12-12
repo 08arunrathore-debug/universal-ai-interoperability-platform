@@ -29,12 +29,30 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
             cwd=Path(__file__).resolve().parents[1],
         )
 
+    async def test_stdio_application_check_in(self):
+        from platform_core.application_registry import ApplicationRegistry
+        from platform_core.context_store import Principal
+        registry = ApplicationRegistry(self.store)
+        principal = Principal("tenant", "alice")
+        app = registry.register(principal, "project", "Local", "codex", "stdio")["application_id"]
+        wrong = registry.register(principal, "project", "Remote", "other", "streamable-http")["application_id"]
+        async with stdio_client(self.params) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                observed = await client.call_tool("application_check_in", {"application_id": app})
+                self.assertFalse(observed.isError, observed)
+                self.assertEqual(observed.structuredContent["connection_state"], "recent_activity")
+                self.assertEqual(observed.structuredContent["evidence_type"], "trusted_local_principal")
+                self.assertTrue((await client.call_tool("application_check_in", {"application_id": wrong})).isError)
+                self.store.set_membership("tenant", "project", "alice", None)
+                self.assertTrue((await client.call_tool("application_check_in", {"application_id": app})).isError)
+
     async def test_stdio_client_publish_read_update_revoke_and_scope(self):
         async with stdio_client(self.params) as (read, write):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 tools = await client.list_tools()
-                self.assertEqual({t.name for t in tools.tools}, {"audit_list", "project_list", "context_publish", "context_get", "context_list", "context_list_page", "context_search", "context_search_page", "artifact_publish", "artifact_get", "artifact_list", "handoff_create", "handoff_get", "handoff_list"})
+                self.assertEqual({t.name for t in tools.tools}, {"audit_list", "project_list", "application_check_in", "context_publish", "context_get", "context_list", "context_list_page", "context_search", "context_search_page", "artifact_publish", "artifact_get", "artifact_list", "handoff_create", "handoff_get", "handoff_list"})
                 handoff_schema = next(t.inputSchema for t in tools.tools if t.name == "handoff_create")
                 self.assertEqual(set(handoff_schema["$defs"]["ContextReference"]["required"]), {"context_id", "version"})
                 for tool in tools.tools:
