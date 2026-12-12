@@ -80,7 +80,9 @@ function kbRow(parent,label) {
 }
 async function kbLoad() {
   clearKnowledge();
-  const context=kbContext(), epoch=kbEpoch, connection=generation, project=kbValue("project");
+  let context;
+  try { context=kbContext(); } catch(error) { kbStatus(error.message); return; }
+  const epoch=kbEpoch, connection=generation, project=kbValue("project");
   kbBusy=true; el("kb-refresh").disabled=true;
   const current=()=>epoch===kbEpoch&&connection===generation&&project===kbValue("project");
   try {

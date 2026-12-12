@@ -32,7 +32,7 @@ nodes, no client storage; browser/proxy administrators remain trusted. Already
 displayed data cannot be recalled and authorization changes take effect on
 subsequent requests. Avoid browser extensions or shared workstation sessions.
 The API retains existing authentication, no-store dashboard assets and CSP.
-HTTP server-side source ingestion needs initialized source subsystems.
+HTTP server-side source ingestion needs initialized source subsystems; missing optional source tables return not found. Dual ingestion scopes are checked against one verified token.
 
 New API endpoints: GET /v1/projects/{project}/knowledge/{namespace}/items
 with limit/after; GET .../promotions with knowledge.approve; POST .../ingest

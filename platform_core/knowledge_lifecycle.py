@@ -76,6 +76,12 @@ def source_payload(db, store, principal, project, kind, ident, version, classifi
     if type(version) is not int or not 1<=version<2**63-1:
         raise ValueError("positive source revision required")
     store._authorize(db,principal,project,operation=kind+".read")
+    # Some API deployments do not initialize the optional task subsystem.
+    required={"context":("context_revisions",),"handoff":("handoffs","handoff_context_refs"),
+              "task":("tasks","task_context_refs")}[kind]
+    for table in required:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+            raise NotFound("source unavailable")
     enforce(db,principal,project,kind,ident)
     key=(principal.tenant_id,project)
     policy=db.execute("SELECT classification FROM project_access_policies WHERE tenant_id=? AND project_id=?",key).fetchone()

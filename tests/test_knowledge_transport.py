@@ -204,6 +204,8 @@ class KnowledgeTransportTests(unittest.IsolatedAsyncioTestCase):
         self.tokens["a"]=("a","base knowledge.read knowledge.write knowledge.ingest knowledge.share")
         self.tokens["owner"]=("owner","base knowledge.read knowledge.write knowledge.approve")
         self.tokens["fake-review"]=("b","base knowledge.read knowledge.write knowledge.approve")
+        self.tokens["ingest-only"]=("a","base knowledge.read knowledge.ingest")
+        self.tokens["write-only"]=("a","base knowledge.read knowledge.write")
         self.kb.set_grant("tenant","project",self.shared,"owner","writer",expected_revision=0)
         self.kb.set_approver("tenant","project",self.shared,"owner",True,expected_revision=0)
         source=self.store.publish(self.a,"project","Imported","Source finding")
@@ -218,7 +220,9 @@ class KnowledgeTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("content",page.json()["items"][0])
             self.assertEqual((await c.get(private+"/items",headers=h("b"))).status_code,404)
             body={"kind":"context","source_id":source["context_id"],"source_version":1,"request_key":"import","consent":True}
-            self.assertEqual((await c.post(private+"/ingest",json=body,headers=h("read"))).status_code,403)
+            for token in ("read","ingest-only","write-only"):
+                self.assertEqual((await c.post(private+"/ingest",json=body,headers=h(token))).status_code,403)
+            self.assertEqual((await c.post(private+"/ingest",json={**body,"kind":"task"},headers=h("a"))).status_code,404)
             self.assertEqual((await c.post(private+"/ingest",json={**body,"consent":False},headers=h("a"))).status_code,422)
             imported=await c.post(private+"/ingest",json=body,headers=h("a"))
             self.assertEqual(imported.status_code,201,imported.text)

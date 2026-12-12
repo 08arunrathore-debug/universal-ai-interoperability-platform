@@ -113,8 +113,7 @@ def register_knowledge_routes(app, store, principal_for, *, semantic=None):
     async def knowledge_ingest(project_id: str, namespace_id: str, body: KnowledgeImport,
                                authorization: list[str] | None = Header(default=None)):
         # Import is a separate deliberate permission, in addition to write scope.
-        await principal_for(authorization,"knowledge.write")
-        return await call(authorization,"knowledge.ingest",lifecycle.ingest,project_id,namespace_id,
+        return await call(authorization,("knowledge.write","knowledge.ingest"),lifecycle.ingest,project_id,namespace_id,
                           body.kind,body.source_id,body.source_version,body.request_key,consent=body.consent)
 
     @app.post(ns + "/items", status_code=201)

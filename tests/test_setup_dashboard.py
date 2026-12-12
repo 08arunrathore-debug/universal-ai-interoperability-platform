@@ -114,3 +114,13 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("binding_hash:item.binding_hash",js)
         self.assertIn("pagehide",js)
         self.assertNotIn("/purge",js)
+
+    async def test_knowledge_dashboard_javascript_syntax_when_node_available(self):
+        import shutil
+        import subprocess
+        node=shutil.which("node")
+        if node is None:
+            self.skipTest("optional Node.js syntax validation")
+        script=Path(__file__).resolve().parents[1]/"platform_core/static/knowledge.js"
+        result=subprocess.run([node,"--check",str(script)],capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
