@@ -26,7 +26,7 @@ class OrganizationTests(unittest.TestCase):
         owner=PostgresDatabase(PostgresTarget("db","owner"),lambda:None)
         runtime=PostgresDatabase(PostgresTarget("db","runtime"),lambda:None)
         owner.transaction=runtime.transaction=self.f.transaction
-        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=7)
+        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=9)
         p.start()
         self.addCleanup(p.stop)
         self.admin=KnowledgeNamespaceAdmin(owner)

@@ -50,7 +50,7 @@ def _retire(conn,key,purpose,actor,request_key):
 
 class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
     """Trusted version-5 owner only, with no user-facing destructive endpoint."""
-    _schema_versions=(7, 8)
+    _schema_versions=(9,)
 
     def configure(self,tenant,project,namespace,ident,*,days,expected_revision):
         _revision(expected_revision)
@@ -107,7 +107,17 @@ class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
                 AND source_namespace=%s AND source_id=%s""",(*key,ident)).fetchall()
             exports=conn.execute("""SELECT collection_id,export_id FROM uai_persistence.organization_exports
                 WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND source_id=%s""",(*key,ident)).fetchall()
+            vector_count=conn.execute("""SELECT count(*) FROM uai_persistence.knowledge_vectors
+                WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND knowledge_id=%s
+                AND record_kind='native'""",(*key,ident)).fetchone()[0]
+            for target,promotion,_,_ in refs:
+                vector_count+=conn.execute("""SELECT count(*) FROM uai_persistence.knowledge_vectors
+                    WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND knowledge_id=%s
+                    AND record_kind='promotion'""",(*key[:2],target,promotion)).fetchone()[0]
             if execute:
+                conn.execute("""DELETE FROM uai_persistence.knowledge_vectors
+                    WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND knowledge_id=%s
+                    AND record_kind='native'""",(*key,ident))
                 for collection,export in exports:
                     conn.execute("""DELETE FROM uai_persistence.organization_exports
                         WHERE tenant_id=%s AND project_id=%s AND collection_id=%s AND export_id=%s""",
@@ -115,6 +125,9 @@ class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
                     _audit(conn,key,"organization.source_purged",export,None)
                 for target,promotion,actor,request_key in refs:
                     dest=(*key[:2],target)
+                    conn.execute("""DELETE FROM uai_persistence.knowledge_vectors
+                        WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND knowledge_id=%s
+                        AND record_kind='promotion'""",(*dest,promotion))
                     _retire(conn,dest,"promotion",actor,request_key)
                     conn.execute("""DELETE FROM uai_persistence.knowledge_promotion_events
                         WHERE tenant_id=%s AND project_id=%s AND target_namespace=%s AND promotion_id=%s""",
@@ -138,5 +151,5 @@ class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
                     raise Conflict("retention changed")
                 _audit(conn,key,"knowledge.purged",ident,expected_revision+1)
             result={"executed":execute,"revisions":len(revisions),"promotions":len(refs),
-                    "revision":expected_revision+int(execute),"organization_exports":len(exports)}
+                    "revision":expected_revision+int(execute),"organization_exports":len(exports),"vectors":vector_count}
         return result

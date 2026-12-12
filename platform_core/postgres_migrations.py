@@ -301,4 +301,32 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.context_revisions(tenant_id,project_id,context_id,version)
         )""",
     )),
+    Migration(9, (
+        "CREATE EXTENSION vector WITH SCHEMA uai_persistence",
+        """CREATE TABLE uai_persistence.knowledge_vectors (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            namespace_id TEXT COLLATE "C" NOT NULL, knowledge_id TEXT COLLATE "C" NOT NULL,
+            record_kind TEXT COLLATE "C" NOT NULL CHECK(record_kind IN ('native','promotion')),
+            version BIGINT NOT NULL CHECK(version>0),
+            fingerprint TEXT COLLATE "C" NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            chunk_index INTEGER NOT NULL CHECK(chunk_index BETWEEN 0 AND 127),
+            embedding uai_persistence.vector NOT NULL
+                CHECK(uai_persistence.vector_dims(embedding) BETWEEN 1 AND 4096
+                      AND uai_persistence.vector_norm(embedding)>0),
+            native_id TEXT COLLATE "C" GENERATED ALWAYS AS
+                (CASE WHEN record_kind='native' THEN knowledge_id END) STORED,
+            promotion_id TEXT COLLATE "C" GENERATED ALWAYS AS
+                (CASE WHEN record_kind='promotion' THEN knowledge_id END) STORED,
+            CHECK(record_kind='native' OR version=1),
+            PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id,record_kind,version,fingerprint,binding,chunk_index),
+            FOREIGN KEY(tenant_id,project_id,namespace_id)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,native_id,version)
+                REFERENCES uai_persistence.knowledge_revisions(tenant_id,project_id,namespace_id,knowledge_id,version),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,promotion_id)
+                REFERENCES uai_persistence.knowledge_promotions(tenant_id,project_id,target_namespace,promotion_id)
+        )""",
+        """CREATE INDEX knowledge_vector_candidates ON uai_persistence.knowledge_vectors
+            (tenant_id,project_id,namespace_id,fingerprint,knowledge_id)""",
+    )),
 )

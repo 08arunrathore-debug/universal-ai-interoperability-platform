@@ -29,7 +29,7 @@ class PromotionTests(unittest.TestCase):
         owner=PostgresDatabase(PostgresTarget("db","owner"),lambda:None)
         runtime=PostgresDatabase(PostgresTarget("db","runtime"),lambda:None)
         owner.transaction=runtime.transaction=self.f.transaction
-        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=7)
+        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=9)
         p.start()
         self.addCleanup(p.stop)
         self.admin=PromotionAdmin(owner)
@@ -330,13 +330,13 @@ class PromotionTests(unittest.TestCase):
         self.request("pending")
         self._expire()
         self.f.db.execute("INSERT INTO uai_persistence.project_retention (tenant_id,project_id,hold) VALUES ('t','p',0)")
-        self.assertEqual(self._purge(),{"executed":False,"revisions":1,"promotions":2,"revision":1,"organization_exports":0})
+        self.assertEqual(self._purge(),{"executed":False,"revisions":1,"promotions":2,"revision":1,"organization_exports":0,"vectors":0})
         self.f.fail_audit=True
         with self.assertRaises(PersistenceError):
             self._purge(True)
         self.f.fail_audit=False
         self.assertEqual(self._purge()["promotions"],2)
-        self.assertEqual(self._purge(True),{"executed":True,"revisions":1,"promotions":2,"revision":2,"organization_exports":0})
+        self.assertEqual(self._purge(True),{"executed":True,"revisions":1,"promotions":2,"revision":2,"organization_exports":0,"vectors":0})
         for table in ("knowledge_revisions","knowledge_promotions","knowledge_promotion_events"):
             self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence."+table).fetchone()[0],0)
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_items").fetchone()[0],1)

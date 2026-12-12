@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
-    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, DocumentRuntimeRole, RuntimeRoleError,
+    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, DocumentRuntimeRole, SemanticRuntimeRole, RuntimeRoleError,
     _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES, _ORG_TABLES, _DOCUMENT_TABLES,
 )
 
@@ -231,5 +231,22 @@ class RuntimeRoleTests(unittest.TestCase):
         for table in _DOCUMENT_TABLES:
             self.assertIn(("TABLE","uai_persistence."+table,"INSERT"),self.fixture.grants)
         self.fixture.grants.add(("TABLE","uai_persistence.handoffs","DELETE"))
+        with self.assertRaises(RuntimeRoleError):
+            role.configure()
+
+    def test_v9_semantic_role(self):
+        self.ledger.return_value=9
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES+("knowledge_sources",)+_ORG_TABLES+_DOCUMENT_TABLES+("knowledge_vectors",)]
+        for role in (self.role,KnowledgeRuntimeRole(self.db,"runtime"),PromotionRuntimeRole(self.db,"runtime"),IngestionRuntimeRole(self.db,"runtime"),OrganizationRuntimeRole(self.db,"runtime"),DocumentRuntimeRole(self.db,"runtime")):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            self.assertFalse(any(resource.endswith(".knowledge_vectors") for _,resource,_ in self.fixture.grants))
+        self.fixture.grants.clear()
+        role=SemanticRuntimeRole(self.db,"runtime")
+        self.assertTrue(role.configure(execute=True)["verified"])
+        self.assertIn(("TABLE","uai_persistence.knowledge_vectors","INSERT"),self.fixture.grants)
+        for table in ("knowledge_revisions","knowledge_promotions","knowledge_promotion_events"):
+            self.assertNotIn(("TABLE","uai_persistence."+table,"INSERT"),self.fixture.grants)
+        self.fixture.grants.add(("TABLE","uai_persistence.knowledge_vectors","DELETE"))
         with self.assertRaises(RuntimeRoleError):
             role.configure()

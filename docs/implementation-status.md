@@ -156,3 +156,5 @@ PostgreSQL context ingestion/provenance (partial): [version-6 context-derived kn
 PostgreSQL organization sharing (partial): [version-7 governed collections](phase3-postgresql-organization-knowledge.md) adds same-tenant grants, exact native shared exports, separate read-only role, live curator/recipient policy, DLP, revocation, search and purge integration. Live acceptance and transports remain pending.
 
 PostgreSQL artifact and handoff persistence (partial): [version-8 document storage](phase3-postgresql-artifact-handoff.md) adds native bounded immutable artifacts, pinned structured handoffs, current inherited authorization, DLP and binding verification, metadata pagination and append-only document runtime role. Handoff ingestion, project purge and live acceptance remain pending.
+
+PostgreSQL semantic knowledge (partial): [version-9 pgvector retrieval](phase3-postgresql-semantic-knowledge.md) adds explicit revision-bound local embeddings, exact authorized cosine/hybrid retrieval, separate append-only vector role and dependent purge cleanup. Requires trusted pgvector package; real extension, model and production integration unverified.

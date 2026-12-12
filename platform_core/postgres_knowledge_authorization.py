@@ -107,7 +107,7 @@ class KnowledgeNamespaceAdmin:
     Application registrations and identities must already exist.
     """
 
-    _schema_versions = (3, 4, 5, 6, 7, 8)
+    _schema_versions = (3, 4, 5, 6, 7, 8, 9)
 
     def __init__(self, database):
         if not isinstance(database, PostgresDatabase):
