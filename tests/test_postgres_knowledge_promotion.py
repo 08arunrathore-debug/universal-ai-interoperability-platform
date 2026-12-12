@@ -29,7 +29,7 @@ class PromotionTests(unittest.TestCase):
         owner=PostgresDatabase(PostgresTarget("db","owner"),lambda:None)
         runtime=PostgresDatabase(PostgresTarget("db","runtime"),lambda:None)
         owner.transaction=runtime.transaction=self.f.transaction
-        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=5)
+        p=patch("platform_core.postgres_knowledge_authorization.SchemaMigrator._ledger",return_value=6)
         p.start()
         self.addCleanup(p.stop)
         self.admin=PromotionAdmin(owner)
@@ -359,3 +359,86 @@ class PromotionTests(unittest.TestCase):
         for days in (0,True,3651):
             with self.assertRaises(ValueError):
                 self.retention.configure("t","p",self.private,fresh["knowledge_id"],days=days,expected_revision=0)
+
+    def _ingest(self,key="import",consent=True):
+        return self.store.ingest_context(self.a,"p",self.private,"ctx",1,key,consent=consent)
+
+    def _context(self,title="Context",content="source text"):
+        from platform_core.postgres_knowledge_store import _digest
+        self.f.db.execute("INSERT INTO uai_persistence.context_revisions VALUES ('t','p','ctx',1,?,?,?)",
+                          (title,content,_digest(content)))
+
+    def test_context_ingest_consent_replay_and_immutable(self):
+        self._context()
+        with self.assertRaises(ValueError):
+            self._ingest(consent=False)
+        r=self._ingest()
+        self.assertEqual(r,self._ingest())
+        self.assertEqual(r["source"]["id"],"ctx")
+        self.assertEqual(self.store.get(self.a,"p",self.private,r["knowledge_id"]),r)
+        self.assertEqual(self.prom.get(self.a,"p",self.private,r["knowledge_id"]),r)
+        with self.assertRaises(Conflict):
+            self._ingest("another")
+        with self.assertRaises(Conflict):
+            self.store.publish(self.a,"p",self.private,"changed","changed","new",
+                               knowledge_id=r["knowledge_id"],expected_version=1)
+        with self.assertRaises(AccessDenied):
+            self.store.ingest_context(self.a,"p",self.shared,"ctx",1,"shared",consent=True)
+
+    def test_derived_visibility_rechecks_source_label_and_policy(self):
+        self._context()
+        r=self._ingest()
+        self.f.db.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','context','ctx',2)")
+        for reader in (self.store,self.prom):
+            self.assertEqual(reader.search(self.a,"p",self.private,"source text")["items"],[])
+            with self.assertRaises(NotFound):
+                reader.get(self.a,"p",self.private,r["knowledge_id"])
+            with self.assertRaises(NotFound):
+                reader.history(self.a,"p",self.private,r["knowledge_id"])
+        self.assertEqual([x["knowledge_id"] for x in self.store.browse(self.a,"p",self.private,limit=1)["items"]],
+                         [self.record["knowledge_id"]])
+        with self.assertRaises(AccessDenied):
+            self._ingest()
+
+    def test_derived_promotion_requires_independent_source_access(self):
+        self._context()
+        item=self._ingest()
+        r=self.prom.request_promotion(self.a,"p",self.private,item["knowledge_id"],1,self.shared,"derived")
+        self.f.db.execute("INSERT INTO uai_persistence.project_access_policies VALUES ('t','p',1,?,?)",
+                          ('{"*":["writer","viewer"],"context.read":["writer"]}','["human","service"]'))
+        self.f.db.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE user_id='b'")
+        self.assertEqual(len(self.prom.pending_promotions(self.human,"p",self.shared)["items"]),1)
+        self.decide(r)
+        with self.assertRaises(NotFound):
+            self.get(r)
+        self.assertEqual(self.prom.browse(self.b,"p",self.shared)["items"],[])
+        self.assertNotIn("source",self.get(r,self.human))
+        self.f.db.execute("UPDATE uai_persistence.project_access_policies SET permissions=?",
+                          ('{"*":["writer","viewer"],"context.read":[]}',))
+        self.assertEqual(self.prom.browse(self.human,"p",self.shared)["items"],[])
+
+    def test_source_tamper_and_purge_retire_ingestion_key(self):
+        self._context()
+        item=self._ingest()
+        self.f.db.execute("UPDATE uai_persistence.context_revisions SET summary='tampered'")
+        with self.assertRaises(NotFound):
+            self.store.get(self.a,"p",self.private,item["knowledge_id"])
+        self.f.db.execute("UPDATE uai_persistence.context_revisions SET summary='Context'")
+        self.retention.configure("t","p",self.private,item["knowledge_id"],days=1,expected_revision=0)
+        self.f.db.execute("UPDATE uai_persistence.knowledge_retention SET expires_at=1")
+        self.f.db.execute("INSERT INTO uai_persistence.project_retention (tenant_id,project_id,hold) VALUES ('t','p',0)")
+        self.retention.purge("t","p",self.private,item["knowledge_id"],expected_revision=1,execute=True)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_sources").fetchone()[0],0)
+        with self.assertRaises(Conflict):
+            self._ingest()
+        self.assertNotEqual(self._ingest("fresh")["knowledge_id"],item["knowledge_id"])
+
+    def test_ingestion_atomic_audit_failure(self):
+        self._context()
+        self.f.fail_audit=True
+        with self.assertRaises(PersistenceError):
+            self._ingest()
+        self.f.fail_audit=False
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_sources").fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.knowledge_items").fetchone()[0],1)
+        self._ingest()

@@ -1,6 +1,6 @@
 """Opt-in native PostgreSQL knowledge publication and retrieval.
 
-Native authored revisions; this release requires schema version 5. No imports,
+Native authored and context-derived revisions; schema version 6 required. No
 promotion, vector indexing, transport wiring or backend switch.
 Use the verified knowledge runtime role, never a caller-supplied DB connection.
 """
@@ -18,6 +18,7 @@ from .postgres_authorization import authorize_project
 from .postgres_knowledge_authorization import authorize_namespace, _subject
 from .postgres_persistence import PersistenceError, PostgresDatabase
 from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
+from .postgres_knowledge_sources import lineage, source_payload, ensure_source
 
 _COLUMNS = ("namespace_id", "knowledge_id", "version", "author", "title",
             "content", "content_hash", "created_at")
@@ -95,6 +96,35 @@ def _dlp(conn, key, *values):
     check_content(*values, personal_data=bool(row and row[0]))
 
 
+def _visible_native(conn,principal,key,ns,query,limit,after):
+    """Bounded batches; hidden source rows never become public cursors."""
+    sql=("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
+         " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s AND "
+         +_LATEST+" AND "+LIVE_SQL)
+    params=[*key,time.time()]
+    if query is not None:
+        _dlp(conn,key,query)
+        sql+=" AND "+_MATCH
+        params.extend((query,query))
+    items=[]
+    cursor=after or ""
+    while True:
+        rows=conn.execute(sql+" AND r.knowledge_id>%s ORDER BY r.knowledge_id LIMIT %s",
+                          (*params,cursor,64)).fetchall()
+        for row in rows:
+            item=_metadata(row,ns)
+            try:
+                ensure_source(conn,principal,key,item["knowledge_id"],ns["classification"])
+            except NotFound:
+                continue
+            items.append(item)
+            if len(items)>limit:
+                return items
+        if len(rows)<64:
+            return items
+        cursor=rows[-1][1]
+
+
 class PostgresKnowledgeStore:
     """Same-transaction namespace checks, immutable revisions and scoped audit."""
 
@@ -132,6 +162,8 @@ class PostgresKnowledgeStore:
             check_request_key(conn,key,principal.user_id,request_key,"publish")
             if knowledge_id is not None:
                 ensure_live(conn,key,knowledge_id)
+                if lineage(conn,key,knowledge_id) is not None:
+                    raise Conflict("source-bound knowledge is immutable")
             prior = conn.execute("SELECT " + _SELECT + " FROM uai_persistence.knowledge_revisions WHERE "
                 + _SCOPE + " AND author=%s AND request_key=%s",
                 (*key, principal.user_id, request_key)).fetchone()
@@ -140,6 +172,8 @@ class PostgresKnowledgeStore:
                     raise Conflict("request key already used")
                 result = _record(prior, ns)
                 ensure_live(conn,key,result["knowledge_id"])
+                if lineage(conn,key,result["knowledge_id"]) is not None:
+                    raise Conflict("source-bound knowledge is immutable")
                 # Check the stored payload as well as the incoming request.
                 if (result["title"] != title or result["content"] != content
                         or result["version"] != expected_version + 1
@@ -199,6 +233,9 @@ class PostgresKnowledgeStore:
             if row is None:
                 raise NotFound("knowledge unavailable")
             result = _record(row,ns)
+            provenance=ensure_source(conn,principal,key,knowledge_id,ns["classification"])
+            if provenance is not None:
+                result["source"]=provenance
         return result
 
     def namespaces(self, principal, project):
@@ -230,20 +267,9 @@ class PostgresKnowledgeStore:
             _identifier(after, "cursor")
         with self._transaction(read_only=True) as conn:
             key, ns = authorize_namespace(conn,principal,project,namespace)
-            sql = ("SELECT " + _METADATA + " FROM uai_persistence.knowledge_revisions r"
-                   " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
-                   " AND " + _LATEST + " AND " + LIVE_SQL)
-            args = [*key,time.time()]
-            if after is not None:
-                sql += " AND r.knowledge_id>%s"
-                args.append(after)
-            if query is not None:
-                _dlp(conn,key,query)
-                sql += " AND " + _MATCH
-                args.extend((query,query))
-            args.append(limit+1)
-            rows = conn.execute(sql + " ORDER BY r.knowledge_id LIMIT %s",args).fetchall()
-            result = _page(rows,ns,limit,"knowledge_id")
+            items=_visible_native(conn,principal,key,ns,query,limit,after)
+            result={"items":items[:limit],
+                    "next_cursor":items[limit-1]["knowledge_id"] if len(items)>limit else None}
         return result
 
     def browse(self, principal, project, namespace, *, limit=20, after=None):
@@ -266,6 +292,7 @@ class PostgresKnowledgeStore:
         with self._transaction(read_only=True) as conn:
             key, ns = authorize_namespace(conn,principal,project,namespace)
             ensure_live(conn,key,knowledge_id)
+            ensure_source(conn,principal,key,knowledge_id,ns["classification"])
             exists = conn.execute("SELECT 1 FROM uai_persistence.knowledge_items WHERE "
                 + _SCOPE + " AND knowledge_id=%s",(*key,knowledge_id)).fetchone()
             if exists is None:
@@ -275,4 +302,56 @@ class PostgresKnowledgeStore:
                 " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
                 (*key,knowledge_id,after,limit+1)).fetchall()
             result = _page(rows,ns,limit,"version")
+        return result
+
+
+    def ingest_context(self,principal,project,namespace,source_id,source_version,request_key,*,consent):
+        """Requires the separately verified IngestionRuntimeRole for writes."""
+        if consent is not True:
+            raise ValueError("explicit ingestion consent required")
+        _identifier(source_id,"source_id")
+        _identifier(request_key,"request_key")
+        _version(source_version)
+        with self._transaction(read_only=False) as conn:
+            key,ns=authorize_namespace(conn,principal,project,namespace,write=True)
+            authorize_namespace(conn,principal,project,namespace)
+            authorize_project(conn,principal,project,operation="knowledge.ingest")
+            if ns["kind"]!="private":
+                raise AccessDenied("ingestion requires private namespace")
+            title,content,digest,binding=source_payload(conn,principal,project,source_id,
+                                                        source_version,ns["classification"])
+            _dlp(conn,key,request_key)
+            check_request_key(conn,key,principal.user_id,request_key,"publish")
+            request_hash=_digest(json.dumps(["ingest",binding],separators=(",",":")))
+            prior=conn.execute("SELECT "+_SELECT+" FROM uai_persistence.knowledge_revisions WHERE "
+                +_SCOPE+" AND author=%s AND request_key=%s",(*key,principal.user_id,request_key)).fetchone()
+            existing=conn.execute("SELECT knowledge_id FROM uai_persistence.knowledge_sources WHERE "
+                +_SCOPE+" AND source_id=%s AND source_version=%s",(*key,source_id,source_version)).fetchone()
+            if prior is not None:
+                if prior[-1]!=request_hash or existing is None or prior[1]!=existing[0]:
+                    raise Conflict("request key already used")
+                ident=existing[0]
+                ensure_live(conn,key,ident)
+                result=_record(prior,ns)
+            elif existing is not None:
+                raise Conflict("source already imported; reuse original request key")
+            else:
+                ident=str(uuid4())
+                created=datetime.now(timezone.utc).isoformat()
+                conn.execute("""INSERT INTO uai_persistence.knowledge_items
+                    (tenant_id,project_id,namespace_id,knowledge_id) VALUES (%s,%s,%s,%s)""",(*key,ident))
+                conn.execute("""INSERT INTO uai_persistence.knowledge_revisions
+                    (tenant_id,project_id,namespace_id,knowledge_id,version,author,title,
+                     content,content_hash,created_at,request_key,request_hash)
+                    VALUES (%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s)""",
+                    (*key,ident,principal.user_id,title,content,digest,created,request_key,request_hash))
+                conn.execute("""INSERT INTO uai_persistence.knowledge_sources
+                    (tenant_id,project_id,namespace_id,knowledge_id,source_id,source_version,binding_hash)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,ident,source_id,source_version,binding))
+                conn.execute("""INSERT INTO uai_persistence.knowledge_audit
+                    (tenant_id,project_id,namespace_id,event_id,actor_id,operation,resource_id,resource_version,created_at)
+                    VALUES (%s,%s,%s,%s,%s,'knowledge.ingest',%s,1,%s)""",
+                    (*key,str(uuid4()),principal.user_id,ident,created))
+                result=_record((namespace,ident,1,principal.user_id,title,content,digest,created,request_hash),ns)
+            result["source"]=ensure_source(conn,principal,key,ident,ns["classification"])
         return result

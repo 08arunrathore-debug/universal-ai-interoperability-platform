@@ -30,7 +30,7 @@ class RuntimeRoleError(PersistenceError):
 
 
 class ContextRuntimeRole:
-    """Dry-run or grant context privileges on schema versions 2 through 5."""
+    """Dry-run or grant context privileges on schema versions 2 through 6."""
 
     def __init__(self, database, role):
         if not isinstance(database, PostgresDatabase):
@@ -51,15 +51,17 @@ class ContextRuntimeRole:
         return row[0]
 
     def _profile(self, version):
-        if version not in (2, 3, 4, 5):
-            raise RuntimeRoleError("version-2 through version-5 migration ledger required")
+        if version not in (2, 3, 4, 5, 6):
+            raise RuntimeRoleError("version-2 through version-6 migration ledger required")
         tables = dict(_TABLES)
         if version >= 3:
             tables.update({name: () for name in _KNOWLEDGE_TABLES})
         if version >= 4:
             tables.update({name: () for name in _PROMOTION_TABLES})
-        if version == 5:
+        if version >= 5:
             tables.update({name: () for name in _RETENTION_TABLES})
+        if version == 6:
+            tables["knowledge_sources"] = ()
         return tables, ("USAGE",)
 
     def _inspect(self, conn):
@@ -165,28 +167,41 @@ class ContextRuntimeRole:
 
 
 class KnowledgeRuntimeRole(ContextRuntimeRole):
-    """Version-3 through 5 authored knowledge-only service role; never a tenant-specific credential."""
+    """Version-3 through 6 authored knowledge-only service role; never a tenant-specific credential."""
 
     def _profile(self, version):
-        if version not in (3, 4, 5):
-            raise RuntimeRoleError("version-3 through version-5 migration ledger required")
+        if version not in (3, 4, 5, 6):
+            raise RuntimeRoleError("version-3 through version-6 migration ledger required")
         tables = {name: ("SELECT",) for name in _READ + _KNOWLEDGE_READ}
         tables.update({name: ("SELECT", "INSERT") for name in _KNOWLEDGE_APPEND})
         tables.update({name: () for name in _APPEND + ("schema_migrations",)})
         if version >= 4:
             tables.update({name: () for name in _PROMOTION_TABLES})
-        if version == 5:
+        if version >= 5:
             tables.update({name: ("SELECT",) for name in _RETENTION_TABLES})
+        if version == 6:
+            tables.update({name: ("SELECT",) for name in ("knowledge_sources", "context_revisions")})
         return tables, ()
 
 
 class PromotionRuntimeRole(ContextRuntimeRole):
-    """Dedicated version-4/5 promotion service; no authored-content mutation."""
+    """Dedicated version-4 through 6 promotion service; no authored-content mutation."""
 
     def _profile(self, version):
-        if version not in (4, 5):
-            raise RuntimeRoleError("version-4 or version-5 migration ledger required")
+        if version not in (4, 5, 6):
+            raise RuntimeRoleError("version-4 through version-6 migration ledger required")
         tables, sequence = KnowledgeRuntimeRole._profile(self, version)
         tables.update({name: ("SELECT",) for name in ("knowledge_items", "knowledge_revisions", "knowledge_approvers")})
         tables.update({name: ("SELECT", "INSERT") for name in ("knowledge_promotions", "knowledge_promotion_events")})
+        return tables, sequence
+
+
+class IngestionRuntimeRole(KnowledgeRuntimeRole):
+    """Version-6 trusted ingestion service; append lineage, never mutate context."""
+
+    def _profile(self, version):
+        if version != 6:
+            raise RuntimeRoleError("version-6 migration ledger required")
+        tables, sequence = super()._profile(version)
+        tables["knowledge_sources"] = ("SELECT", "INSERT")
         return tables, sequence

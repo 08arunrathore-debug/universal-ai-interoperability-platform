@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
-    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, RuntimeRoleError,
+    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, RuntimeRoleError,
     _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES,
 )
 
@@ -185,3 +185,17 @@ class RuntimeRoleTests(unittest.TestCase):
                 with self.assertRaises(RuntimeRoleError):
                     role.configure()
                 self.fixture.grants.remove(("TABLE","uai_persistence."+table,"DELETE"))
+
+    def test_v6_lineage_roles(self):
+        self.ledger.return_value=6
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES+("knowledge_sources",)]
+        for role,read,write in ((self.role,False,False),(KnowledgeRuntimeRole(self.db,"runtime"),True,False),
+                               (PromotionRuntimeRole(self.db,"runtime"),True,False),
+                               (IngestionRuntimeRole(self.db,"runtime"),True,True)):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            for privilege,expected in (("SELECT",read),("INSERT",write)):
+                self.assertEqual(("TABLE","uai_persistence.knowledge_sources",privilege) in self.fixture.grants,expected)
+            if read:
+                self.assertIn(("TABLE","uai_persistence.context_revisions","SELECT"),self.fixture.grants)
+                self.assertNotIn(("TABLE","uai_persistence.context_revisions","INSERT"),self.fixture.grants)

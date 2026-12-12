@@ -25,6 +25,12 @@ class StorageFixture(Fixture):
         self.failure = None
         self.commit_failure = None
         self.db.executescript("""
+            CREATE TABLE uai_persistence.document_labels(tenant_id,project_id,kind,resource_id,classification);
+            CREATE TABLE uai_persistence.context_revisions(tenant_id,project_id,context_id,version,
+                summary,content,content_hash,PRIMARY KEY(tenant_id,project_id,context_id,version));
+            CREATE TABLE uai_persistence.knowledge_sources(tenant_id,project_id,namespace_id,knowledge_id,
+                source_id,source_version,binding_hash,PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
+                UNIQUE(tenant_id,project_id,namespace_id,source_id,source_version));
             CREATE TABLE uai_persistence.knowledge_retention(tenant_id,project_id,namespace_id,knowledge_id,
                 expires_at,revision,purged,PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id));
             CREATE TABLE uai_persistence.knowledge_erased_keys(tenant_id,project_id,namespace_id,purpose,key_hash,
