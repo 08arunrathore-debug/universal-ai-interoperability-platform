@@ -166,3 +166,5 @@ PostgreSQL agent/model registry (partial): [version-11 deployment registry](phas
 PostgreSQL live CI gate: [disposable PostgreSQL/pgvector integration](phase3-postgresql-persistence.md#hosted-disposable-integration-gate) adds an explicit zero-skip persistence job with digest/hash-pinned dependencies, real runtime grant checks, context and registry smoke acceptance. Full provider, native-store and production acceptance remain separate gates.
 
 Docker live CI gate: [hosted container acceptance](phase3-container-isolation.md#hosted-ci-acceptance-gate) executes both previously opt-in real Docker tests with a digest-pinned fixture, zero-skip enforcement, and residual container cleanup check on disposable hosted runners. Production image review, host isolation and independent security acceptance remain pending.
+
+Remaining live integration gates: [hosted integration checks](phase3-required-live-ci.md) configure dedicated Bubblewrap, Temporal, Codex host, Vault and Ollama jobs with explicit zero-skip requirements and pinned inputs. Production acceptance remains separate; actual run results are recorded by CI.
