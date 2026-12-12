@@ -1,0 +1,117 @@
+name: Live integration checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bubblewrap-integration:
+    # Disposable hosted VM; do not relax global user namespace/AppArmor policy.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - name: Install distribution Bubblewrap and enable only its namespace profile
+        shell: bash
+        run: bash scripts/ci-bubblewrap-integration.sh
+      - name: Verify actual sandbox boundaries
+        env:
+          UAIP_RUN_SANDBOX_TESTS: '1'
+        run: python scripts/run_required_integration.py test_coding_runtime.py --minimum 5
+
+  temporal-server-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/orchestration.txt
+      - name: Acquire pinned Temporal SDK test server
+        shell: bash
+        run: bash scripts/ci-temporal-integration.sh
+      - name: Verify actual Temporal workflow dispatch
+        env:
+          UAIP_RUN_TEMPORAL_TESTS: '1'
+        run: python scripts/run_required_integration.py test_orchestration.py --minimum 6
+
+  codex-host-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/dev.txt
+      - name: Acquire pinned official Codex package
+        shell: bash
+        run: bash scripts/ci-codex-integration.sh
+      - name: Verify real credential-free Codex host calls
+        run: python scripts/run_required_integration.py test_codex_host_opt_in.py --minimum 1
+
+  vault-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/dev.txt
+      - name: Acquire pinned Vault binary
+        shell: bash
+        run: bash scripts/ci-vault-integration.sh
+      - name: Verify disposable real Vault TLS and AppRole
+        env:
+          UAIP_RUN_VAULT_TESTS: '1'
+        run: python scripts/run_required_integration.py test_vault_live.py --minimum 1
+
+  ollama-injection-integration:
+    # CPU-only pinned local model. No paid keys, external model endpoint or secrets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --upgrade pip==26.2
+      - run: python scripts/check_dependency_locks.py
+      - run: python -m pip install --require-hashes --only-binary=:all: -r dependency-locks/audit.txt
+      - name: Verify real local-model injection boundaries
+        shell: bash
+        env:
+          UAIP_RUN_INJECTION_TESTS: '1'
+          UAIP_INJECTION_MODEL: 'llama3.2:latest'
+          UAIP_INJECTION_MODEL_DIGEST: 'a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72'
+          OLLAMA_HOST: '127.0.0.1:11434'
+          OLLAMA_NO_CLOUD: '1'
+          OLLAMA_NUM_PARALLEL: '1'
+          OLLAMA_MAX_LOADED_MODELS: '1'
+          OLLAMA_CONTEXT_LENGTH: '2048'
+        run: bash scripts/ci-ollama-integration.sh
