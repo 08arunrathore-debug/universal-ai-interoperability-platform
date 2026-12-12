@@ -34,7 +34,7 @@ P0.10 or P1.16's external acceptance requirements.
 
 ### Operator-run independent host acceptance
 
-Use disposable synthetic context only. Install and configure two supported AI
+Use the [disposable host acceptance harness](phase1-host-acceptance.md) for the three-host scenario and database evidence review. Use disposable synthetic context only. Install and configure two supported AI
 hosts on a trusted local machine using the [stdio configuration](../README.md#local-mcp-prototype)
 and separate provisioned identities against the same private test database.
 For the three-host Phase 1 gate, add a third independent AI product with

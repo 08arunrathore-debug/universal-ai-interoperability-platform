@@ -22,6 +22,8 @@ Run the Codex test on a machine with an installed Codex binary using `CODEX_MCP_
 
 ## Validation still required
 
+The [three-host acceptance harness](phase1-host-acceptance.md) now provides an isolated operator-run workflow and database evidence review. Its automated tests use SDK subprocesses only; no new independent AI product result is claimed.
+
 1. Deploy the intended MCP endpoint with its real identity provider and test
    discovery, connection, tool listing, and read/write calls from at least two
    independent applications. Record client versions, transport, authentication
