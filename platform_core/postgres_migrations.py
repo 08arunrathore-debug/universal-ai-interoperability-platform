@@ -212,4 +212,21 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id)
         )""",
     )),
+    Migration(6, (
+        """CREATE TABLE uai_persistence.knowledge_sources (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            namespace_id TEXT COLLATE "C" NOT NULL, knowledge_id TEXT COLLATE "C" NOT NULL,
+            source_id TEXT COLLATE "C" NOT NULL, source_version BIGINT NOT NULL CHECK(source_version>0),
+            binding_hash TEXT COLLATE "C" NOT NULL,
+            namespace_kind TEXT COLLATE "C" NOT NULL DEFAULT 'private' CHECK(namespace_kind='private'),
+            PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
+            UNIQUE(tenant_id,project_id,namespace_id,source_id,source_version),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,namespace_kind)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,knowledge_id)
+                REFERENCES uai_persistence.knowledge_items(tenant_id,project_id,namespace_id,knowledge_id),
+            FOREIGN KEY(tenant_id,project_id,source_id,source_version)
+                REFERENCES uai_persistence.context_revisions(tenant_id,project_id,context_id,version)
+        )""",
+    )),
 )

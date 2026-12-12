@@ -1,4 +1,4 @@
-"""Version-5 private-to-shared promotion workflow, separate trusted service.
+"""Version-6 private-to-shared promotion workflow, separate trusted service.
 
 Only native authored sources. Review and approved reads are deliberate
 reference disclosures, not access to the source namespace.
@@ -12,10 +12,11 @@ from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Pri
 from .content_policy import ContentRejected
 from .postgres_authorization import authorize_project
 from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
+from .postgres_knowledge_sources import ensure_source
 from .postgres_knowledge_authorization import KnowledgeNamespaceAdmin, authorize_namespace, _subject, _audit, _revision
 from .postgres_knowledge_store import (
     PostgresKnowledgeStore, _digest, _dlp, _record, _SELECT, _version, _LEVELS,
-    _SCOPE, _METADATA, _LATEST, _MATCH, _metadata, _limit, _page,
+    _SCOPE, _METADATA, _LATEST, _MATCH, _metadata, _limit, _page, _visible_native,
 )
 
 
@@ -32,7 +33,7 @@ def _audit_actor(conn,key,actor,operation,resource,revision):
 
 
 class PromotionAdmin(KnowledgeNamespaceAdmin):
-    _schema_versions = (4, 5)
+    _schema_versions = (4, 5, 6)
 
     def set_approver(self,tenant,project,target,user,enabled,*,expected_revision):
         _identifier(target,"namespace")
@@ -117,6 +118,7 @@ class PostgresKnowledgePromotion:
         if row is None:
             raise NotFound("source unavailable")
         record=_record(row,ns)
+        ensure_source(conn,principal,key,ident,ns["classification"])
         _dlp(conn,key,record["title"],record["content"])
         binding=_digest(json.dumps([*key,ident,version,target,ns["classification"],
             dest["classification"],record["title"],record["content_hash"]],
@@ -153,11 +155,13 @@ class PostgresKnowledgePromotion:
         return {"promotion_id":row["promotion_id"],"namespace_id":key[2],
                 "status":row["status"],"revision":row["revision"],"binding_hash":row["binding_hash"]}
 
-    def _bound(self,conn,key,row):
+    def _bound(self,conn,key,row,reader=None):
         record,binding,level=self._source(conn,Principal(key[0],row["requester"]),key[1],
             row["source_namespace"],row["source_id"],row["source_version"],key[2])
         if binding!=row["binding_hash"] or level!=row["classification"]:
             raise Conflict("promotion binding changed")
+        if reader is not None:
+            ensure_source(conn,reader,(*key[:2],row["source_namespace"]),row["source_id"],level)
         return record
 
     def request_promotion(self,principal,project,source_namespace,knowledge_id,source_version,target_namespace,request_key):
@@ -196,7 +200,7 @@ class PostgresKnowledgePromotion:
             if row["status"]!="pending":
                 raise NotFound("pending promotion unavailable")
             self._reviewer(conn,principal,project,target,row["requester"])
-            source=self._bound(conn,key,row)
+            source=self._bound(conn,key,row,principal)
             result=self._summary(key,row)|{"title":source["title"],"content":source["content"],
                 "source_version":row["source_version"],"content_hash":source["content_hash"],"trust_level":"untrusted"}
         return result
@@ -221,7 +225,7 @@ class PostgresKnowledgePromotion:
             if row["status"]!="pending" or row["revision"]!=expected_revision or row["binding_hash"]!=binding_hash:
                 raise Conflict("promotion decision changed")
             if approved:
-                self._bound(conn,key,row)
+                self._bound(conn,key,row,principal)
             result=self._event(conn,key,row,principal.user_id,"approved" if approved else "rejected")
         return result
 
@@ -240,14 +244,15 @@ class PostgresKnowledgePromotion:
             result=self._event(conn,key,row,principal.user_id,"revoked")
         return result
 
-    def _approved_record(self,conn,key,promotion_id):
+    def _approved_record(self,conn,key,promotion_id,principal):
         """Caller has authorized the target; never return a hidden reference."""
         try:
             row=self._load(conn,key,promotion_id)
             if row["status"]!="approved" or not row["approver"]:
                 return None
             self._reviewer(conn,Principal(key[0],row["approver"]),key[1],key[2],row["requester"])
-            source=self._bound(conn,key,row)
+            source=self._bound(conn,key,row,Principal(key[0],row["approver"]))
+            ensure_source(conn,principal,(*key[:2],row["source_namespace"]),row["source_id"],row["classification"])
         except (AccessDenied,NotFound,ContentRejected,IntegrityError,Conflict):
             return None
         return {"namespace_id":key[2],"knowledge_id":promotion_id,"version":1,
@@ -262,7 +267,7 @@ class PostgresKnowledgePromotion:
         _identifier(promotion_id,"promotion_id")
         with self._transaction(read_only=True) as conn:
             key,_=self._target(conn,principal,project,target)
-            result=self._approved_record(conn,key,promotion_id)
+            result=self._approved_record(conn,key,promotion_id,principal)
             if result is None:
                 raise NotFound("promotion unavailable")
         return result
@@ -293,9 +298,12 @@ class PostgresKnowledgePromotion:
             if row is not None:
                 ensure_live(conn,key,knowledge_id)
                 result=_record(row,ns)
+                provenance=ensure_source(conn,principal,key,knowledge_id,ns["classification"])
+                if provenance is not None:
+                    result["source"]=provenance
             elif (ns["kind"]=="shared" and version in (None,1)
                   and not self._native_exists(conn,key,knowledge_id)):
-                result=self._approved_record(conn,key,knowledge_id)
+                result=self._approved_record(conn,key,knowledge_id,principal)
                 if result is None:
                     raise NotFound("knowledge unavailable")
             else:
@@ -311,13 +319,14 @@ class PostgresKnowledgePromotion:
             key,ns=authorize_namespace(conn,principal,project,namespace)
             if self._native_exists(conn,key,knowledge_id):
                 ensure_live(conn,key,knowledge_id)
+                ensure_source(conn,principal,key,knowledge_id,ns["classification"])
                 rows=conn.execute("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
                     " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
                     " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
                     (*key,knowledge_id,after,limit+1)).fetchall()
                 result=_page(rows,ns,limit,"version")
             else:
-                record=self._approved_record(conn,key,knowledge_id) if ns["kind"]=="shared" else None
+                record=self._approved_record(conn,key,knowledge_id,principal) if ns["kind"]=="shared" else None
                 if record is None:
                     raise NotFound("knowledge unavailable")
                 result={"items":[self._without_body(record)] if after==0 else [],"next_cursor":None}
@@ -371,7 +380,7 @@ class PostgresKnowledgePromotion:
                     if row["status"]!="pending":
                         continue
                     self._reviewer(conn,principal,project,target,row["requester"])
-                    self._bound(conn,key,row)
+                    self._bound(conn,key,row,principal)
                 except (AccessDenied,NotFound,ContentRejected,IntegrityError,Conflict):
                     continue
                 items.append(self._summary(key,row))
@@ -387,25 +396,14 @@ class PostgresKnowledgePromotion:
             _identifier(after,"cursor")
         with self._transaction(read_only=True) as conn:
             key,ns=authorize_namespace(conn,principal,project,namespace)
-            sql=("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
-                 " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s AND "+_LATEST+" AND "+LIVE_SQL)
-            args=[*key,time.time()]
-            if after is not None:
-                sql+=" AND r.knowledge_id>%s"
-                args.append(after)
-            if query is not None:
-                _dlp(conn,key,query)
-                sql+=" AND "+_MATCH
-                args.extend((query,query))
-            rows=conn.execute(sql+" ORDER BY r.knowledge_id LIMIT %s",(*args,limit+1)).fetchall()
-            items=[_metadata(row,ns) for row in rows]
+            items=_visible_native(conn,principal,key,ns,query,limit,after)
             if ns["kind"]=="shared":
                 for ident in self._candidates(conn,key,after,pending=False):
                     # Candidate order and C-collated native IDs share UTF-8 order.
                     # No candidate after the existing lookahead can change this page.
                     if len(items)>limit and ident>items[-1]["knowledge_id"]:
                         break
-                    record=self._approved_record(conn,key,ident)
+                    record=self._approved_record(conn,key,ident,principal)
                     if record is None:
                         continue
                     # Match the same fixed ASCII folding as native C collation.
