@@ -1,0 +1,122 @@
+"""Fixture coverage for opt-in PostgreSQL context runtime role grants."""
+from contextlib import contextmanager
+import unittest
+from unittest.mock import patch
+
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
+from platform_core.postgres_runtime_role import ContextRuntimeRole, RuntimeRoleError, _TABLES, _SEQUENCE
+
+
+class Result:
+    def __init__(self, rows): self.rows = rows
+    def fetchone(self): return self.rows[0] if self.rows else None
+    def fetchall(self): return self.rows
+
+
+class Fixture:
+    def __init__(self):
+        self.info = type("Info", (), {"server_version": 170000})()
+        self.calls = []
+        self.grants = set()
+        self.role = (17, False, False, False, False, False, True)
+        self.member = False
+        self.owner = False
+        self.extra = []
+        self.fail = False
+        self.flags = []
+
+    @contextmanager
+    def transaction(self, **flags):
+        self.flags.append(flags)
+        saved = self.grants.copy()
+        try:
+            yield self
+        except BaseException:
+            self.grants = saved
+            raise
+
+    def execute(self, sql, params=()):
+        self.calls.append((sql, params))
+        if "FROM pg_catalog.pg_roles" in sql:
+            return Result([self.role] if self.role else [])
+        if "pg_auth_members" in sql:
+            return Result([(self.member,)])
+        if "pg_database" in sql:
+            return Result([(self.owner,)])
+        if "pg_catalog.pg_class" in sql:
+            return Result([(n, "r", 99) for n in _TABLES] + [(_SEQUENCE, "S", 99)] + self.extra)
+        if "has_" in sql:
+            _, resource, privilege = params
+            kind = ("SCHEMA" if "has_schema" in sql else
+                    "SEQUENCE" if "has_sequence" in sql else "TABLE")
+            return Result([((kind, resource, privilege) in self.grants,)])
+        if sql.startswith("GRANT "):
+            _, privilege, _, kind, resource, _, role = sql.split()
+            if role != '"runtime"':
+                raise AssertionError("incorrect role quoting")
+            if not self.fail:
+                self.grants.add((kind, resource, privilege))
+        return Result([])
+
+
+class RuntimeRoleTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = Fixture()
+        self.db = PostgresDatabase(PostgresTarget("db", "owner"), lambda: None)
+        self.db.transaction = self.fixture.transaction
+        self.role = ContextRuntimeRole(self.db, "runtime")
+        ledger = patch("platform_core.postgres_runtime_role.SchemaMigrator._ledger", return_value=2)
+        self.ledger = ledger.start()
+        self.addCleanup(ledger.stop)
+
+    def test_dry_run_is_read_only_and_apply_is_idempotent(self):
+        plan = self.role.configure()
+        self.assertFalse(plan["verified"])
+        self.assertEqual(self.fixture.flags[-1], {"read_only": True, "migration": False})
+        self.assertFalse(self.fixture.grants)
+        self.assertFalse(any(sql.startswith("GRANT ") for sql, _ in self.fixture.calls))
+        result = self.role.configure(execute=True)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["grants"], plan["grants"])
+        self.assertEqual(len(self.fixture.grants), 16)
+        self.assertNotIn(("TABLE", "uai_persistence.schema_migrations", "SELECT"), self.fixture.grants)
+        self.assertNotIn(("TABLE", "uai_persistence.memberships", "INSERT"), self.fixture.grants)
+        self.assertEqual(self.role.configure(execute=True)["grants"], [])
+        self.assertTrue(self.role.configure()["verified"])
+
+    def test_rejects_privileged_roles_and_schema_drift(self):
+        for role in (None, (17, True, False, False, False, False, True),
+                     (17, False, False, False, False, True, True)):
+            self.fixture.role = role
+            with self.assertRaises(RuntimeRoleError): self.role.configure(execute=True)
+        self.fixture.role = (17, False, False, False, False, False, True)
+        self.fixture.member = True
+        with self.assertRaises(RuntimeRoleError): self.role.configure()
+        self.fixture.member = False
+        self.fixture.owner = True
+        with self.assertRaises(RuntimeRoleError): self.role.configure()
+        self.fixture.owner = False
+        self.fixture.extra = [("unexpected", "r", 99)]
+        with self.assertRaises(RuntimeRoleError): self.role.configure()
+        self.fixture.extra = []
+        self.ledger.return_value = 1
+        with self.assertRaises(RuntimeRoleError): self.role.configure()
+        self.assertFalse(self.fixture.grants)
+
+    def test_excess_privileges_and_grant_options_denied(self):
+        for grant in (("SCHEMA", "uai_persistence", "CREATE"),
+                      ("TABLE", "uai_persistence.contexts", "DELETE"),
+                      ("TABLE", "uai_persistence.contexts", "SELECT WITH GRANT OPTION"),
+                      ("TABLE", "uai_persistence.schema_migrations", "SELECT"),
+                      ("SEQUENCE", "uai_persistence.audit_events_seq_seq", "UPDATE")):
+            self.fixture.grants = {grant}
+            with self.assertRaises(RuntimeRoleError): self.role.configure(execute=True)
+            self.assertEqual(self.fixture.grants, {grant})
+
+    def test_failed_postcheck_and_explicit_role_validation(self):
+        self.fixture.fail = True
+        with self.assertRaises(RuntimeRoleError): self.role.configure(execute=True)
+        self.assertFalse(self.fixture.grants)
+        with self.assertRaises(ValueError): self.role.configure(execute=1)
+        for role in ("owner", "runtime; DROP TABLE x"):
+            with self.assertRaises(ValueError): ContextRuntimeRole(self.db, role)
