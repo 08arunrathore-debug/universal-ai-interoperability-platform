@@ -329,4 +329,43 @@ MIGRATIONS = (
         """CREATE INDEX knowledge_vector_candidates ON uai_persistence.knowledge_vectors
             (tenant_id,project_id,namespace_id,fingerprint,knowledge_id)""",
     )),
+    Migration(10, (
+        "ALTER TABLE uai_persistence.document_labels DROP CONSTRAINT document_labels_kind_check",
+        """ALTER TABLE uai_persistence.document_labels ADD CONSTRAINT document_labels_kind_check
+            CHECK(kind IN ('context','artifact','handoff','task'))""",
+        """CREATE TABLE uai_persistence.task_intents (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, requester TEXT COLLATE "C" NOT NULL,
+            request_key TEXT COLLATE "C" NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            target_agent TEXT COLLATE "C" NOT NULL, objective TEXT NOT NULL, capabilities TEXT NOT NULL,
+            max_tokens INTEGER NOT NULL CHECK(max_tokens BETWEEN 1 AND 4096),
+            max_runtime_seconds INTEGER NOT NULL CHECK(max_runtime_seconds BETWEEN 1 AND 90),
+            created_at TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,task_id),
+            UNIQUE(tenant_id,project_id,requester,request_key),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE TABLE uai_persistence.task_intent_refs (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, context_id TEXT COLLATE "C" NOT NULL,
+            version BIGINT NOT NULL CHECK(version>0),
+            PRIMARY KEY(tenant_id,project_id,task_id,context_id,version),
+            FOREIGN KEY(tenant_id,project_id,task_id)
+                REFERENCES uai_persistence.task_intents(tenant_id,project_id,task_id),
+            FOREIGN KEY(tenant_id,project_id,context_id,version)
+                REFERENCES uai_persistence.context_revisions(tenant_id,project_id,context_id,version)
+        )""",
+        """CREATE TABLE uai_persistence.task_intent_events (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 3),
+            event_id TEXT COLLATE "C" NOT NULL UNIQUE, status TEXT COLLATE "C" NOT NULL,
+            actor_id TEXT COLLATE "C" NOT NULL, created_at TEXT COLLATE "C" NOT NULL,
+            CHECK((revision=1 AND status='approval') OR
+                (revision=2 AND status IN ('approved','cancelled')) OR
+                (revision=3 AND status='cancelled')),
+            PRIMARY KEY(tenant_id,project_id,task_id,revision),
+            FOREIGN KEY(tenant_id,project_id,task_id)
+                REFERENCES uai_persistence.task_intents(tenant_id,project_id,task_id)
+        )""",
+    )),
 )
