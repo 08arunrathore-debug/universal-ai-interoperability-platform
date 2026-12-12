@@ -137,3 +137,134 @@ class PromotionTests(unittest.TestCase):
         self.f.db.execute("UPDATE uai_persistence.knowledge_revisions SET content='tampered'")
         with self.assertRaises(NotFound):
             self.get(r)
+
+    def test_unified_get_history_and_private_scope(self):
+        r=self.request()
+        ident=r["promotion_id"]
+        with self.assertRaises(NotFound):
+            self.prom.get(self.b,"p",self.shared,ident)
+        self.decide(r)
+        self.assertEqual(self.prom.get(self.b,"p",self.shared,ident),self.get(r))
+        self.assertEqual(self.prom.get(self.b,"p",self.shared,ident,version=1),self.get(r))
+        with self.assertRaises(NotFound):
+            self.prom.get(self.b,"p",self.shared,ident,version=2)
+        history=self.prom.history(self.b,"p",self.shared,ident)
+        self.assertEqual(history["items"][0]["version"],1)
+        self.assertNotIn("content",history["items"][0])
+        self.assertEqual(self.prom.history(self.b,"p",self.shared,ident,after=1)["items"],[])
+        self.assertEqual(self.prom.get(self.a,"p",self.private,self.record["knowledge_id"]),self.record)
+        with self.assertRaises(AccessDenied):
+            self.prom.get(self.b,"p",self.private,self.record["knowledge_id"])
+        with self.assertRaises(NotFound):
+            self.prom.history(self.a,"p",self.private,ident)
+        with self.assertRaises(AccessDenied):
+            self.prom.get(Principal("other","a"),"p",self.shared,ident)
+
+    def test_unified_pages_and_literal_search(self):
+        native=self.store.publish(self.a,"p",self.shared,"Native","NEEDLE %","n")
+        approved=[self.request("p"+str(i)) for i in range(3)]
+        for r in approved:
+            self.decide(r)
+        hidden=self.request("pending")
+        self.store.publish(self.a,"p",self.private,"Private","needle","private-other")
+        ids=sorted([native["knowledge_id"]]+[r["promotion_id"] for r in approved])
+        actual=[]
+        cursor=None
+        while True:
+            page=self.prom.browse(self.b,"p",self.shared,limit=1,after=cursor)
+            actual.extend(row["knowledge_id"] for row in page["items"])
+            for item in page["items"]:
+                for field in ("content","request_key","source_namespace","source_id"):
+                    self.assertNotIn(field,item)
+            cursor=page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(actual,ids)
+        self.assertNotIn(hidden["promotion_id"],actual)
+        for query in ("needle","%"):
+            self.assertEqual([r["knowledge_id"] for r in self.prom.search(self.b,"p",self.shared,query)["items"]],
+                [native["knowledge_id"]])
+        self.assertEqual([r["knowledge_id"] for r in self.prom.search(self.b,"p",self.shared,"PINNED")["items"]],
+            sorted(r["promotion_id"] for r in approved))
+        self.assertEqual(self.prom.search(self.b,"p",self.shared,"_")["items"],[])
+
+    def test_queue_filters_and_live_permissions(self):
+        pending=[self.request("q"+str(i)) for i in range(3)]
+        approved=self.request("approved")
+        self.decide(approved)
+        rejected=self.request("rejected")
+        self.decide(rejected,False)
+        revoked=self.request("revoked")
+        self.prom.revoke_promotion(self.a,"p",self.shared,revoked["promotion_id"],expected_revision=1)
+        ids=sorted(r["promotion_id"] for r in pending)
+        page=self.prom.pending_promotions(self.human,"p",self.shared,limit=2)
+        self.assertEqual([r["promotion_id"] for r in page["items"]],ids[:2])
+        self.assertEqual(page["next_cursor"],ids[1])
+        self.assertEqual(set(page["items"][0]),{"promotion_id","namespace_id","status","revision","binding_hash"})
+        last=self.prom.pending_promotions(self.human,"p",self.shared,limit=2,after=page["next_cursor"])
+        self.assertEqual([r["promotion_id"] for r in last["items"]],ids[2:])
+        self.assertIsNone(last["next_cursor"])
+        for actor in (self.a,self.b):
+            with self.assertRaises(AccessDenied):
+                self.prom.pending_promotions(actor,"p",self.shared)
+        self.f.db.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND application_id='app-a'")
+        self.assertEqual(self.prom.pending_promotions(self.human,"p",self.shared)["items"],[])
+        self.assertEqual(self.prom.browse(self.b,"p",self.shared)["items"],[])
+        self.assertEqual(self.prom.search(self.b,"p",self.shared,"pinned")["items"],[])
+        with self.assertRaises(NotFound):
+            self.prom.history(self.b,"p",self.shared,approved["promotion_id"],after=1)
+
+    def test_collision_native_precedence_and_hidden_cursor(self):
+        r=self.request()
+        self.decide(r)
+        native=self.store.publish(self.a,"p",self.shared,"native","native body","n")
+        # Fixture-only forced collision: native identity consistently wins.
+        ident=r["promotion_id"]
+        for table in ("knowledge_items","knowledge_revisions"):
+            self.f.db.execute("UPDATE uai_persistence."+table+" SET knowledge_id=? WHERE knowledge_id=?",
+                (ident,native["knowledge_id"]))
+        rows=self.prom.browse(self.b,"p",self.shared)["items"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["author"],"a")
+        self.assertEqual(self.prom.get(self.b,"p",self.shared,ident)["content"],"native body")
+        self.assertEqual(self.prom.search(self.b,"p",self.shared,"pinned")["items"],[])
+        self.assertEqual(self.prom.history(self.b,"p",self.shared,ident)["items"][0]["author"],"a")
+
+    def test_candidate_batch_and_visible_lookahead(self):
+        # 65 hidden pending candidates before the only currently valid request.
+        # Use actual requests, then simulate a corrupted binding for the first 65.
+        with patch("platform_core.postgres_knowledge_promotion.uuid4",side_effect=[
+            value for i in range(66) for value in ("id-%03d"%i,"audit-%03d"%i)
+        ]):
+            requests=[self.request("batch-"+str(i)) for i in range(66)]
+        self.f.db.execute("UPDATE uai_persistence.knowledge_promotions SET binding_hash='bad' WHERE promotion_id<?",("id-065",))
+        page=self.prom.pending_promotions(self.human,"p",self.shared,limit=1)
+        self.assertEqual(page["items"],[requests[-1]])
+        self.assertIsNone(page["next_cursor"])
+
+    def test_revocation_and_integrity_hide_reference_from_all_reads(self):
+        r=self.request()
+        self.decide(r)
+        ident=r["promotion_id"]
+        self.f.db.execute("UPDATE uai_persistence.knowledge_revisions SET content='tampered'")
+        self.assertEqual(self.prom.browse(self.b,"p",self.shared)["items"],[])
+        self.assertEqual(self.prom.search(self.b,"p",self.shared,"tampered")["items"],[])
+        for action in (lambda:self.prom.get(self.b,"p",self.shared,ident),
+                       lambda:self.prom.history(self.b,"p",self.shared,ident)):
+            with self.assertRaises(NotFound):
+                action()
+        self.prom.revoke_promotion(self.a,"p",self.shared,ident,expected_revision=2)
+        self.assertEqual(self.prom.browse(self.b,"p",self.shared)["items"],[])
+
+    def test_discovery_input_validation_and_read_transaction(self):
+        for limit in (0,51,True):
+            with self.assertRaises(ValueError):
+                self.prom.pending_promotions(self.human,"p",self.shared,limit=limit)
+        for query in ("","bad\x00text","x"*1025):
+            with self.assertRaises(ValueError):
+                self.prom.search(self.b,"p",self.shared,query)
+        self.prom.browse(self.b,"p",self.shared)
+        self.assertTrue(self.f.flags[-1])
+        self.f.commit_failure="08006"
+        with self.assertRaises(PersistenceError):
+            self.prom.pending_promotions(self.human,"p",self.shared)
