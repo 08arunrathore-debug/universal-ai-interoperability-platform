@@ -56,7 +56,7 @@ or C; they must discover resources through their own MCP tools.
 Trusted operator commands for step 6:
 
 ```sh
-python -m platform_core.identity_cli set-role --db /PRIVATE/host-test/acceptance.sqlite --tenant shared --project acceptance --user c --role viewer
+python -m platform_core.identity_cli set-role --db /PRIVATE/host-test/acceptance.sqlite --tenant shared --project acceptance --user c --from-role writer --role viewer
 python -m platform_core.identity_cli revoke-membership --db /PRIVATE/host-test/acceptance.sqlite --tenant shared --project acceptance --user c
 ```
 

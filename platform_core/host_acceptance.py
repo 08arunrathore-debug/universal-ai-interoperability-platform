@@ -7,6 +7,7 @@ import argparse
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -34,7 +35,6 @@ def _digest(value):
 
 
 def _private_write(path, value):
-    import os
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2)
@@ -47,6 +47,9 @@ def prepare(directory):
     # Resolve only to reject symlink ancestors, not to select another target.
     if root.parent.resolve(strict=True) != root.parent:
         raise ValueError("use an existing, canonical private parent directory")
+    parent = root.parent.stat()
+    if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
+        raise ValueError("acceptance parent must be private and owned by the operator")
     root.mkdir(mode=0o700, exist_ok=False)
     database = root / "acceptance.sqlite"
     init(database, TENANT, PROJECT, "a")

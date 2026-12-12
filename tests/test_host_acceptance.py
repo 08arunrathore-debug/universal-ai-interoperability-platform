@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
+import sys
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -27,10 +29,21 @@ class HostAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.root / "acceptance.sqlite").stat().st_mode & 0o777, 0o600)
         with self.assertRaises(FileExistsError):
             prepare(self.root)
+        public_parent = self.root.parent / "public"
+        public_parent.mkdir(mode=0o755)
+        public_parent.chmod(0o755)
+        with self.assertRaises(ValueError):
+            prepare(public_parent / "run")
+        self.assertFalse((public_parent / "run").exists())
         self.assertFalse(review(self.root)["database_evidence_passed"])
 
     async def test_four_sdk_clients_exchange_and_revoke(self):
         store = ContextStore(self.root / "acceptance.sqlite")
+        def admin(command, *extra):
+            return subprocess.run([sys.executable, "-m", "platform_core.identity_cli", command,
+                "--db", str(self.root / "acceptance.sqlite"), "--tenant", TENANT,
+                "--project", PROJECT, "--user", "c", *extra],
+                check=True, capture_output=True, timeout=10)
         tag = "acceptance-" + self.plan["run_id"]
         async with AsyncExitStack() as stack:
             clients = {}
@@ -72,10 +85,10 @@ class HostAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(review(self.root)["database_evidence_passed"])  # final grant still present
             self.assertEqual((await call("d", "context_search", {"query": tag}))["result"], [])
             self.assertTrue((await clients["d"].call_tool("context_get", reference)).isError)
-            store.set_membership(TENANT, PROJECT, "c", "viewer")
+            admin("set-role", "--from-role", "writer", "--role", "viewer")
             self.assertTrue((await clients["c"].call_tool("context_publish", {"summary": "Denied", "content": "No write"})).isError)
             await call("c", "context_get", reference)
-            store.set_membership(TENANT, PROJECT, "c", None)
+            admin("revoke-membership")
             self.assertTrue((await clients["c"].call_tool("context_get", reference)).isError)
         before = (self.root / "acceptance.sqlite").read_bytes()
         result = review(self.root)
