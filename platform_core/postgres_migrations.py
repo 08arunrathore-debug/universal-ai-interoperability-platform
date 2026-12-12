@@ -514,4 +514,15 @@ MIGRATIONS = (
         "CREATE TRIGGER capture_outcome_event AFTER INSERT ON uai_persistence.execution_outcomes FOR EACH ROW EXECUTE FUNCTION uai_persistence.capture_execution_event()",
         "REVOKE ALL ON FUNCTION uai_persistence.capture_execution_event() FROM PUBLIC",
     )),
+    Migration(15, (
+        """CREATE TABLE uai_persistence.local_dispatch_consents (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL,
+            reviewer TEXT COLLATE "C" NOT NULL, payload_hash TEXT COLLATE "C" NOT NULL,
+            dispatch_binding TEXT COLLATE "C" NOT NULL, approved_at TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,task_id),
+            FOREIGN KEY(tenant_id,project_id,task_id,claim_id)
+                REFERENCES uai_persistence.execution_claims(tenant_id,project_id,task_id,claim_id)
+        )""",
+    )),
 )
