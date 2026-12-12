@@ -1,13 +1,14 @@
 """Opt-in native PostgreSQL knowledge publication and retrieval.
 
-Only native authored revisions in schema version 3 are supported. No imports,
-promotion, retention, vector indexing, transport wiring or backend switch.
+Native authored revisions; this release requires schema version 5. No imports,
+promotion, vector indexing, transport wiring or backend switch.
 Use the verified knowledge runtime role, never a caller-supplied DB connection.
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import time
 from uuid import uuid4
 
 from .access_policy import _LEVELS
@@ -16,6 +17,7 @@ from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, _id
 from .postgres_authorization import authorize_project
 from .postgres_knowledge_authorization import authorize_namespace, _subject
 from .postgres_persistence import PersistenceError, PostgresDatabase
+from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
 
 _COLUMNS = ("namespace_id", "knowledge_id", "version", "author", "title",
             "content", "content_hash", "created_at")
@@ -127,6 +129,9 @@ class PostgresKnowledgeStore:
         with self._transaction(read_only=False) as conn:
             key, ns = authorize_namespace(conn, principal, project, namespace, write=True)
             _dlp(conn, key, title, content, request_key)
+            check_request_key(conn,key,principal.user_id,request_key,"publish")
+            if knowledge_id is not None:
+                ensure_live(conn,key,knowledge_id)
             prior = conn.execute("SELECT " + _SELECT + " FROM uai_persistence.knowledge_revisions WHERE "
                 + _SCOPE + " AND author=%s AND request_key=%s",
                 (*key, principal.user_id, request_key)).fetchone()
@@ -134,6 +139,7 @@ class PostgresKnowledgeStore:
                 if prior[-1] != request_hash:
                     raise Conflict("request key already used")
                 result = _record(prior, ns)
+                ensure_live(conn,key,result["knowledge_id"])
                 # Check the stored payload as well as the incoming request.
                 if (result["title"] != title or result["content"] != content
                         or result["version"] != expected_version + 1
@@ -182,6 +188,7 @@ class PostgresKnowledgeStore:
             _version(version)
         with self._transaction(read_only=True) as conn:
             key, ns = authorize_namespace(conn,principal,project,namespace)
+            ensure_live(conn,key,knowledge_id)
             sql = ("SELECT " + _SELECT + " FROM uai_persistence.knowledge_revisions WHERE "
                    + _SCOPE + " AND knowledge_id=%s")
             args = (*key,knowledge_id)
@@ -225,8 +232,8 @@ class PostgresKnowledgeStore:
             key, ns = authorize_namespace(conn,principal,project,namespace)
             sql = ("SELECT " + _METADATA + " FROM uai_persistence.knowledge_revisions r"
                    " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
-                   " AND " + _LATEST)
-            args = list(key)
+                   " AND " + _LATEST + " AND " + LIVE_SQL)
+            args = [*key,time.time()]
             if after is not None:
                 sql += " AND r.knowledge_id>%s"
                 args.append(after)
@@ -258,6 +265,7 @@ class PostgresKnowledgeStore:
         _limit(limit)
         with self._transaction(read_only=True) as conn:
             key, ns = authorize_namespace(conn,principal,project,namespace)
+            ensure_live(conn,key,knowledge_id)
             exists = conn.execute("SELECT 1 FROM uai_persistence.knowledge_items WHERE "
                 + _SCOPE + " AND knowledge_id=%s",(*key,knowledge_id)).fetchone()
             if exists is None:

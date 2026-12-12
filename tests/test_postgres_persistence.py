@@ -58,20 +58,20 @@ class MigrationTests(unittest.TestCase):
 
     def test_dry_run_is_read_only_and_explicit_apply(self):
         result=self.m.migrate(expected_version=0)
-        self.assertEqual(result,{"version":0,"target_version":4,"pending":[1,2,3,4],"executed":False})
+        self.assertEqual(result,{"version":0,"target_version":5,"pending":[1,2,3,4,5],"executed":False})
         self.assertFalse(self.f.schema)
         self.assertIn("SERIALIZABLE READ ONLY",self.f.calls[0][0])
         self.assertFalse(any("advisory" in sql for sql,_ in self.f.calls))
         self.f.calls.clear()
         result=self.m.migrate(expected_version=0,execute=True)
-        self.assertEqual(result["applied"],[1,2,3,4])
+        self.assertEqual(result["applied"],[1,2,3,4,5])
         self.assertEqual(self.f.ledger,[(m.version,m.digest) for m in MIGRATIONS])
         statements=[sql for sql,_ in self.f.calls]
         self.assertLess(next(i for i,x in enumerate(statements) if "advisory" in x),
                         next(i for i,x in enumerate(statements) if "to_regnamespace" in x))
         self.assertIn("READ COMMITTED READ WRITE",statements[0])
-        self.assertEqual(self.m.status()["version"],4)
-        self.assertEqual(self.m.migrate(expected_version=4,execute=True)["applied"],[])
+        self.assertEqual(self.m.status()["version"],5)
+        self.assertEqual(self.m.migrate(expected_version=5,execute=True)["applied"],[])
         with self.assertRaises(MigrationConflict):self.m.migrate(expected_version=0,execute=True)
         self.assertEqual(self.f.closed,self.f.commits+self.f.rollbacks)
 
@@ -82,7 +82,7 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.f.schema);self.assertEqual(self.f.ledger,[])
         self.assertEqual(self.f.tables,set());self.assertEqual(self.f.rollbacks,1)
         self.f.fail=None
-        self.assertEqual(self.m.migrate(expected_version=0,execute=True)["version"],4)
+        self.assertEqual(self.m.migrate(expected_version=0,execute=True)["version"],5)
 
     def test_unknown_schema_and_history_drift_denied(self):
         self.f.schema=True
@@ -90,7 +90,7 @@ class MigrationTests(unittest.TestCase):
         self.f.schema=False
         self.m.migrate(expected_version=0,execute=True)
         original=list(self.f.ledger)
-        for history in ([],[(1,"bad")],original+[(5,"future")],[original[1]]):
+        for history in ([],[(1,"bad")],original+[(6,"future")],[original[1]]):
             self.f.ledger=history
             with self.assertRaises(MigrationConflict):self.m.status()
         self.f.ledger=original
@@ -104,7 +104,7 @@ class MigrationTests(unittest.TestCase):
         self.f.role="uai";self.f.version=140000
         with self.assertRaises(PersistenceError):self.m.status()
         self.f.version=160000
-        for v in (True,-1,5):
+        for v in (True,-1,6):
             with self.assertRaises(ValueError):self.m.migrate(expected_version=v)
         with self.assertRaises(ValueError):self.m.migrate(expected_version=0,execute=1)
         with self.assertRaises(RuntimeError):
@@ -120,14 +120,14 @@ class MigrationTests(unittest.TestCase):
             self.m.migrate(expected_version=0,execute=True)
         original=list(self.f.ledger)
         tables=set(self.f.tables)
-        self.assertEqual(self.m.status(),{"version":2,"target_version":4,"pending":[3,4]})
+        self.assertEqual(self.m.status(),{"version":2,"target_version":5,"pending":[3,4,5]})
         self.f.fail="CREATE TABLE uai_persistence.knowledge_revisions"
         with self.assertRaises(PersistenceError):
             self.m.migrate(expected_version=2,execute=True)
         self.assertEqual(self.f.ledger,original)
         self.assertEqual(self.f.tables,tables)
         self.f.fail=None
-        self.assertEqual(self.m.migrate(expected_version=2,execute=True)["applied"],[3,4])
+        self.assertEqual(self.m.migrate(expected_version=2,execute=True)["applied"],[3,4,5])
         self.assertEqual(self.f.ledger[:2],original)
         self.assertIn("uai_persistence.knowledge_audit",self.f.tables)
 
@@ -143,8 +143,23 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.f.ledger,original)
         self.assertEqual(self.f.tables,tables)
         self.f.fail=None
-        self.assertEqual(self.m.migrate(expected_version=3,execute=True)["applied"],[4])
+        self.assertEqual(self.m.migrate(expected_version=3,execute=True)["applied"],[4,5])
         self.assertEqual(self.f.ledger[:3],original)
+
+    def test_retention_upgrade_preserves_v4_and_rolls_back(self):
+        from unittest.mock import patch
+        with patch("platform_core.postgres_persistence.MIGRATIONS", MIGRATIONS[:4]):
+            self.m.migrate(expected_version=0,execute=True)
+        original=list(self.f.ledger)
+        tables=set(self.f.tables)
+        self.f.fail="CREATE TABLE uai_persistence.knowledge_erased_keys"
+        with self.assertRaises(PersistenceError):
+            self.m.migrate(expected_version=4,execute=True)
+        self.assertEqual(self.f.ledger,original)
+        self.assertEqual(self.f.tables,tables)
+        self.f.fail=None
+        self.assertEqual(self.m.migrate(expected_version=4,execute=True)["applied"],[5])
+        self.assertEqual(self.f.ledger[:4],original)
 
     def test_sqlite_connection_semantics_preserved(self):
         import tempfile
@@ -181,8 +196,8 @@ class RealPostgresTests(unittest.TestCase):
             except MigrationConflict:return "conflict"
         with ThreadPoolExecutor(max_workers=2) as pool:
             results=list(pool.map(migrate,range(2)))
-        self.assertCountEqual(results,[4,"conflict"])
-        self.assertEqual(migrator.status()["version"],4)
+        self.assertCountEqual(results,[5,"conflict"])
+        self.assertEqual(migrator.status()["version"],5)
         with database.transaction() as conn:
             conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",("t","p"))
         with self.assertRaises(psycopg.errors.ForeignKeyViolation):

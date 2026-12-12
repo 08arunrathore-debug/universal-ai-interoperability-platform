@@ -6,7 +6,7 @@ from unittest.mock import patch
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
     ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, RuntimeRoleError,
-    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES,
+    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES,
 )
 
 
@@ -171,3 +171,17 @@ class RuntimeRoleTests(unittest.TestCase):
         self.fixture.grants.add(("TABLE","uai_persistence.knowledge_promotion_events","UPDATE"))
         with self.assertRaises(RuntimeRoleError):
             promotion.configure()
+
+    def test_version_five_retention_read_only_profiles(self):
+        self.ledger.return_value=5
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES]
+        for role,read in ((self.role,False),(KnowledgeRuntimeRole(self.db,"runtime"),True),
+                          (PromotionRuntimeRole(self.db,"runtime"),True)):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            for table in _RETENTION_TABLES:
+                self.assertEqual(("TABLE","uai_persistence."+table,"SELECT") in self.fixture.grants,read)
+                self.fixture.grants.add(("TABLE","uai_persistence."+table,"DELETE"))
+                with self.assertRaises(RuntimeRoleError):
+                    role.configure()
+                self.fixture.grants.remove(("TABLE","uai_persistence."+table,"DELETE"))
