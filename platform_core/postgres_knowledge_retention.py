@@ -50,7 +50,7 @@ def _retire(conn,key,purpose,actor,request_key):
 
 class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
     """Trusted version-5 owner only, with no user-facing destructive endpoint."""
-    _schema_versions=(9, 10)
+    _schema_versions=(9, 10, 11)
 
     def configure(self,tenant,project,namespace,ident,*,days,expected_revision):
         _revision(expected_revision)
