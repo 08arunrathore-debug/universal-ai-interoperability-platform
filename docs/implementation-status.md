@@ -108,3 +108,7 @@ The following roadmap items are not implemented or have not been demonstrated:
 | P4.13–P4.18 | Enterprise governance dashboard, FinOps reporting, usage billing, data residency management, compliance evidence automation, enterprise administration and support |
 
 Enterprise deployment and compliance claims require actual infrastructure, operational evidence, customer requirements and applicable independent assessments. No such validation is established by this repository.
+
+## Proposed knowledge-base extension
+
+See [federated knowledge bases](federated-knowledge-roadmap.md) for separate authenticated tool-private and shared project knowledge, approved promotion and revocation. This is a proposed extension, not implemented functionality or a change to the original 82-task completion count.
