@@ -9,7 +9,9 @@ from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.postgres_execution_admission import ExecutionBudgetAdmin, PostgresExecutionAdmission
 from test_postgres_context_store import Fixture
 
-class AdmissionTests(unittest.TestCase):
+class AdmissionFixture:
+    # Shared fixture helpers; concrete test class below.
+
     def setUp(self):
         self.f=Fixture()
         self.addCleanup(self.f.db.close)
@@ -42,6 +44,7 @@ class AdmissionTests(unittest.TestCase):
         self.admin=DeploymentAdmin(db)
         self.budget=ExecutionBudgetAdmin(db)
         self.intents=PostgresTaskIntentStore(db)
+        self.database=db
         self.service=PostgresExecutionAdmission(db)
         self.a,self.r,self.w,self.w2=(Principal("t",u) for u in ("alice","reviewer","worker","worker2"))
         self.admin.provision_model("t","p","m",LocalModelTarget("fixture:tag","a"*64,512))
@@ -60,6 +63,7 @@ class AdmissionTests(unittest.TestCase):
     def admit(self,ident):
         return self.service.approve(self.r,"p",ident,"worker",binding=self.preview(ident)["binding"],consent=True)
 
+class AdmissionTests(AdmissionFixture,unittest.TestCase):
     def test_explicit_consent_and_single_use_claim(self):
         ident=self.task()
         preview=self.preview(ident)

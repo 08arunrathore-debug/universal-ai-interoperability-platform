@@ -21,6 +21,7 @@ _OPERATIONS = {
     "task.read": False, "task.submit": True, "task.approve": True, "task.cancel": True,
     "model.read": False, "model.execute": True, "agent.read": False, "agent.execute": True,
     "task.execution.approve": True, "task.execution.claim": True,
+    "task.execution.record": True, "task.execution.recover": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")

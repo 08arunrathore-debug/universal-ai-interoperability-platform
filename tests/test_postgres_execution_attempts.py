@@ -1,0 +1,111 @@
+"""SQL-shaped attempt tests; dedicated real PG smoke exercises native grants."""
+import unittest
+from datetime import datetime, timezone, timedelta
+from unittest.mock import patch
+from platform_core.context_store import AccessDenied, Conflict, NotFound, IntegrityError
+from platform_core.content_policy import ContentRejected
+from platform_core.postgres_persistence import PersistenceError
+from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
+from test_postgres_execution_admission import AdmissionFixture
+
+
+class AttemptTests(AdmissionFixture,unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.f.db.executescript("""
+            CREATE TABLE uai_persistence.execution_attempts(tenant_id,project_id,task_id,claim_id,attempt_id,
+                action_id,capability,action_binding,started_at,deadline,PRIMARY KEY(tenant_id,project_id,task_id));
+            CREATE TABLE uai_persistence.execution_outcomes(tenant_id,project_id,task_id,claim_id,attempt_id,
+                status,actor_id,result,reported_tokens,outcome_binding,recorded_at,PRIMARY KEY(tenant_id,project_id,task_id));
+        """)
+        self.attempts=PostgresExecutionAttempts(self.database)
+        self.ident=self.task()
+        self.admitted=self.admit(self.ident)
+        self.claim=self.service.claim(self.w,"p",self.ident,binding=self.admitted["binding"])
+        self.clock=datetime.now(timezone.utc)+timedelta(seconds=1)
+        p=patch("platform_core.postgres_execution_attempts._clock",side_effect=lambda conn:self.clock)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def start(self,actor=None,cap="text.generate"):
+        return self.attempts.start(actor or self.w,"p",self.ident,self.claim["claim_id"],cap)
+
+    def finish(self,attempt,**kw):
+        return self.attempts.finish(self.w,"p",self.ident,self.claim["claim_id"],attempt["attempt_id"],
+            action_binding=attempt["action_binding"],result=kw.get("result","answer"),
+            reported_tokens=kw.get("tokens",4))
+
+    def recover(self):
+        return self.attempts.recover_expired(self.r,"p",self.ident,claim_id=self.claim["claim_id"],consent=True)
+
+    def test_bound_action_and_single_terminal_result(self):
+        with self.assertRaises(NotFound):
+            self.start(self.w2)
+        with self.assertRaises(AccessDenied):
+            self.start(cap="plan")
+        attempt=self.start()
+        self.assertFalse(attempt["dispatch_enabled"])
+        with self.assertRaises(Conflict):
+            self.start()
+        with self.assertRaises(ValueError):
+            self.finish(attempt,tokens=257)
+        result=self.finish(attempt)
+        self.assertEqual(result["status"],"completed")
+        self.assertEqual(self.attempts.get(self.a,"p",self.ident)["outcome"]["result"],"answer")
+        with self.assertRaises(Conflict):
+            self.finish(attempt)
+
+    def test_expired_started_claim_quarantines_and_blocks_late_completion(self):
+        attempt=self.start()
+        with self.assertRaises(Conflict):
+            self.recover()
+        self.clock+=timedelta(seconds=90)
+        with self.assertRaises(Conflict):
+            self.finish(attempt)
+        self.assertEqual(self.recover()["status"],"unknown")
+        self.assertIsNone(self.attempts.get(self.r,"p",self.ident)["outcome"]["result"])
+        with self.assertRaises(Conflict):
+            self.recover()
+        with self.assertRaises(Conflict):
+            self.finish(attempt)
+        self.assertEqual(self.f.db.execute("SELECT SUM(tokens) FROM uai_persistence.execution_admissions").fetchone()[0],256)
+
+    def test_expired_unstarted_cancelled_claim_is_terminal(self):
+        self.intents.cancel(self.a,"p",self.ident,expected_revision=2)
+        self.clock+=timedelta(seconds=90)
+        result=self.recover()
+        self.assertIsNone(result["attempt_id"])
+        self.assertEqual(result["status"],"unknown")
+
+    def test_revocation_before_finish_and_recovery(self):
+        attempt=self.start()
+        self.admin.set_model_enabled("t","p","m",False,expected_revision=1)
+        with self.assertRaises(NotFound):
+            self.finish(attempt)
+        self.clock+=timedelta(seconds=90)
+        self.assertEqual(self.recover()["status"],"unknown")
+
+    def test_current_dlp_and_result_integrity(self):
+        attempt=self.start()
+        self.f.db.execute("INSERT INTO uai_persistence.project_dlp_policies VALUES ('t','p',1)")
+        with self.assertRaises(ContentRejected):
+            self.finish(attempt,result="4111 1111 1111 1111")
+        self.finish(attempt)
+        self.f.db.execute("UPDATE uai_persistence.execution_outcomes SET result='tampered'")
+        with self.assertRaises(IntegrityError):
+            self.attempts.get(self.r,"p",self.ident)
+
+    def test_audit_rollback_and_attempt_tamper(self):
+        self.f.fail=("INSERT INTO uai_persistence.audit_events","XX000")
+        with self.assertRaises(PersistenceError):
+            self.start()
+        self.f.fail=None
+        attempt=self.start()
+        self.f.fail=("INSERT INTO uai_persistence.audit_events","XX000")
+        with self.assertRaises(PersistenceError):
+            self.finish(attempt)
+        self.f.fail=None
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_outcomes").fetchone()[0],0)
+        self.f.db.execute("UPDATE uai_persistence.execution_attempts SET action_binding='bad'")
+        with self.assertRaises(IntegrityError):
+            self.finish(attempt)

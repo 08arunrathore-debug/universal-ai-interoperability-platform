@@ -419,4 +419,36 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.execution_admissions(tenant_id,project_id,task_id,worker,binding)
         )""",
     )),
+    Migration(13, (
+        """ALTER TABLE uai_persistence.execution_claims ADD CONSTRAINT execution_claim_scope
+            UNIQUE(tenant_id,project_id,task_id,claim_id)""",
+        """CREATE TABLE uai_persistence.execution_attempts (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL,
+            attempt_id TEXT COLLATE "C" NOT NULL UNIQUE, action_id TEXT COLLATE "C" NOT NULL UNIQUE,
+            capability TEXT COLLATE "C" NOT NULL CHECK(capability IN ('text.generate','plan','review')),
+            action_binding TEXT COLLATE "C" NOT NULL, started_at TEXT COLLATE "C" NOT NULL,
+            deadline TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,task_id),
+            UNIQUE(tenant_id,project_id,task_id,attempt_id),
+            FOREIGN KEY(tenant_id,project_id,task_id,claim_id)
+                REFERENCES uai_persistence.execution_claims(tenant_id,project_id,task_id,claim_id)
+        )""",
+        """CREATE TABLE uai_persistence.execution_outcomes (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL,
+            attempt_id TEXT COLLATE "C", status TEXT COLLATE "C" NOT NULL,
+            actor_id TEXT COLLATE "C" NOT NULL, result TEXT, reported_tokens INTEGER,
+            outcome_binding TEXT COLLATE "C" NOT NULL, recorded_at TEXT COLLATE "C" NOT NULL,
+            CHECK((status='completed' AND attempt_id IS NOT NULL AND result IS NOT NULL
+                AND octet_length(result) BETWEEN 1 AND 65536 AND reported_tokens BETWEEN 0 AND 4096
+                AND reported_tokens IS NOT NULL) OR
+                (status='unknown' AND result IS NULL AND reported_tokens IS NULL)),
+            PRIMARY KEY(tenant_id,project_id,task_id),
+            FOREIGN KEY(tenant_id,project_id,task_id,claim_id)
+                REFERENCES uai_persistence.execution_claims(tenant_id,project_id,task_id,claim_id),
+            FOREIGN KEY(tenant_id,project_id,task_id,attempt_id)
+                REFERENCES uai_persistence.execution_attempts(tenant_id,project_id,task_id,attempt_id)
+        )""",
+    )),
 )
