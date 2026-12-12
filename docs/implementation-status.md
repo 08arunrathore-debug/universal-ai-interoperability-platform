@@ -116,3 +116,5 @@ See [federated knowledge bases](federated-knowledge-roadmap.md) for separate aut
 KB.01: [Local knowledge namespace foundation](kb01-namespace-foundation.md) added. Separate private/shared namespaces, dedicated service principals, scoped grants and immutable revisions are implemented at the trusted store layer; no MCP/API exposure or real-host acceptance yet. The original 82-task denominator remains unchanged.
 
 KB.02: [Knowledge retrieval and transport integration](kb02-knowledge-retrieval.md) implemented with explicit knowledge scopes and current namespace authorization. SDK and ASGI fixture tests are not independent AI product acceptance.
+
+KB.03: [Revision-bound promotion](kb03-knowledge-promotion.md) adds private-to-shared references, independent explicit reviewer grants, review/decision API, request/revoke MCP and live source permission checks. No native provider acceptance or derived-artifact revocation claim.

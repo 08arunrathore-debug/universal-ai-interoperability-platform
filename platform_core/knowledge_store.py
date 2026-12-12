@@ -7,7 +7,8 @@ from uuid import uuid4
 from .access_policy import _LEVELS
 from .application_registry import ApplicationRegistry
 from .context_store import (AccessDenied, Conflict, ContextStore, NotFound,
-                            _identifier, _text, _verify_content)
+                            Principal, IntegrityError, _identifier, _text, _verify_content)
+from .content_policy import ContentRejected
 
 
 def _revision(value):
@@ -79,6 +80,26 @@ class KnowledgeStore:
                     PRIMARY KEY(tenant_id,project_id,namespace_id,event_id),
                     FOREIGN KEY(tenant_id,project_id,namespace_id)
                         REFERENCES knowledge_namespaces(tenant_id,project_id,namespace_id)
+                );
+                CREATE TABLE IF NOT EXISTS knowledge_promotions (
+                    tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, target_namespace TEXT NOT NULL,
+                    promotion_id TEXT NOT NULL, source_namespace TEXT NOT NULL, source_id TEXT NOT NULL,
+                    source_version INTEGER NOT NULL, binding_hash TEXT NOT NULL,
+                    requester TEXT NOT NULL, request_key TEXT NOT NULL,
+                    classification INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','revoked')),
+                    revision INTEGER NOT NULL, approver TEXT, created_at TEXT NOT NULL, decided_at TEXT,
+                    PRIMARY KEY(tenant_id,project_id,target_namespace,promotion_id),
+                    UNIQUE(tenant_id,project_id,requester,request_key),
+                    FOREIGN KEY(tenant_id,project_id,target_namespace) REFERENCES knowledge_namespaces(tenant_id,project_id,namespace_id),
+                    FOREIGN KEY(tenant_id,project_id,source_namespace,source_id,source_version)
+                        REFERENCES knowledge_revisions(tenant_id,project_id,namespace_id,knowledge_id,version)
+                );
+                CREATE TABLE IF NOT EXISTS knowledge_approvers (
+                    tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, target_namespace TEXT NOT NULL,
+                    principal_id TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                    revision INTEGER NOT NULL,
+                    PRIMARY KEY(tenant_id,project_id,target_namespace,principal_id),
+                    FOREIGN KEY(tenant_id,project_id,target_namespace) REFERENCES knowledge_namespaces(tenant_id,project_id,namespace_id)
                 );
             """)
 
@@ -278,6 +299,10 @@ class KnowledgeStore:
                 args += (version,)
             row = db.execute(query + " ORDER BY version DESC LIMIT 1", args).fetchone()
             if row is None:
+                if ns["kind"] == "shared" and version in (None, 1):
+                    promoted = self._promoted_record(db, principal, project, key, knowledge_id)
+                    if promoted is not None:
+                        return promoted
                 raise NotFound("knowledge unavailable")
             return self._record(row, ns)
 
@@ -332,8 +357,27 @@ class KnowledgeStore:
                   AND v.namespace_id=r.namespace_id AND v.knowledge_id=r.knowledge_id)
                 AND (instr(lower(r.title),lower(?))>0 OR instr(lower(r.content),lower(?))>0)
                 ORDER BY r.knowledge_id LIMIT ?""", (*key, after or "", query, query, limit+1)).fetchall()
-            items = [self._metadata(r, ns) for r in rows[:limit]]
-            return {"items": items, "next_cursor": items[-1]["knowledge_id"] if len(rows)>limit else None}
+            items = [self._metadata(r, ns) for r in rows]
+            if ns["kind"] == "shared":
+                # Only inspect content after checking the current source and approval
+                # rights. Never include hidden IDs in cursors, counts or results.
+                candidates = db.execute("""SELECT promotion_id FROM knowledge_promotions
+                    WHERE tenant_id=? AND project_id=? AND target_namespace=?
+                    AND status='approved' AND promotion_id>? ORDER BY promotion_id""", (*key, after or ""))
+                # SQLite lower() is ASCII-only, matching the native search contract.
+                for candidate in candidates:
+                    item = self._promoted_record(db, principal, project, key, candidate[0])
+                    if item is None:
+                        continue
+                    if db.execute("SELECT instr(lower(?),lower(?))>0 OR instr(lower(?),lower(?))>0",
+                                  (item["title"], query, item["content"], query)).fetchone()[0]:
+                        items.append({k:v for k,v in item.items() if k != "content"})
+                        items.sort(key=lambda item:item["knowledge_id"])
+                        items = items[:limit+1]
+                        if len(items) == limit+1 and candidate[0] >= items[-1]["knowledge_id"]:
+                            break
+            items = items[:limit+1]
+            return {"items": items[:limit], "next_cursor": items[limit-1]["knowledge_id"] if len(items)>limit else None}
 
     def history(self, principal, project, namespace, knowledge_id, *, limit=20, after=0):
         """Metadata for immutable revisions, with bounded ascending version pages."""
@@ -346,10 +390,188 @@ class KnowledgeStore:
             key, ns = self._authorize(db, principal, project, namespace)
             if not db.execute("""SELECT 1 FROM knowledge_items WHERE tenant_id=? AND project_id=?
                 AND namespace_id=? AND knowledge_id=?""", (*key, knowledge_id)).fetchone():
-                raise NotFound("knowledge unavailable")
+                promoted = self._promoted_record(db, principal, project, key, knowledge_id) if ns["kind"] == "shared" else None
+                if promoted is None:
+                    raise NotFound("knowledge unavailable")
+                return {"items": [{k:v for k,v in promoted.items() if k != "content"}] if after == 0 else [],
+                        "next_cursor": None}
             rows = db.execute("""SELECT namespace_id,knowledge_id,version,author,title,content_hash,created_at
                 FROM knowledge_revisions WHERE tenant_id=? AND project_id=? AND namespace_id=?
                 AND knowledge_id=? AND version>? ORDER BY version LIMIT ?""",
                 (*key, knowledge_id, after, limit+1)).fetchall()
             items = [self._metadata(r, ns) for r in rows[:limit]]
             return {"items": items, "next_cursor": items[-1]["version"] if len(rows)>limit else None}
+
+    def set_approver(self, tenant, project, namespace, user, enabled, *, expected_revision):
+        """Trusted operator only: explicitly grant/revoke independent human review."""
+        _revision(expected_revision)
+        _identifier(namespace, "namespace"); _identifier(user, "principal")
+        if type(enabled) is not bool:
+            raise ValueError("explicit boolean required")
+        key = (tenant, project, namespace)
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._project(db, tenant, project)
+            ns = db.execute("""SELECT * FROM knowledge_namespaces WHERE tenant_id=? AND project_id=?
+                AND namespace_id=? AND kind='shared'""", key).fetchone()
+            if ns is None:
+                raise NotFound("shared namespace unavailable")
+            if enabled:
+                if not ns["enabled"]:
+                    raise AccessDenied("namespace unavailable")
+                self._authorize(db, Principal(tenant,user), project, namespace, write=True)
+                if self._subject(db, tenant, project, user)["subject_type"] != "human":
+                    raise AccessDenied("human reviewer required")
+            row = db.execute("""SELECT revision FROM knowledge_approvers WHERE tenant_id=? AND project_id=?
+                AND target_namespace=? AND principal_id=?""", (*key,user)).fetchone()
+            if (row[0] if row else 0) != expected_revision:
+                raise Conflict("reviewer revision changed")
+            db.execute("""INSERT INTO knowledge_approvers VALUES (?,?,?,?,?,?) ON CONFLICT
+                (tenant_id,project_id,target_namespace,principal_id) DO UPDATE SET
+                enabled=excluded.enabled,revision=excluded.revision""", (*key,user,int(enabled),expected_revision+1))
+            self._audit(db,key,"knowledge-operator","promotion.approver",user,expected_revision+1)
+            return expected_revision+1
+
+    @staticmethod
+    def _promotion(db, key, promotion_id):
+        row = db.execute("""SELECT * FROM knowledge_promotions WHERE tenant_id=? AND project_id=?
+            AND target_namespace=? AND promotion_id=?""", (*key,promotion_id)).fetchone()
+        if row is None:
+            raise NotFound("promotion unavailable")
+        return row
+
+    def _reviewer(self, db, principal, project, target, requester):
+        if principal.user_id == requester:
+            raise AccessDenied("independent reviewer required")
+        key, ns = self._authorize(db,principal,project,target,write=True)
+        self.store._authorize(db,principal,project,write=True,operation="knowledge.approve")
+        if (ns["kind"] != "shared" or self._subject(db,principal.tenant_id,project,principal.user_id)["subject_type"] != "human"
+                or not db.execute("""SELECT 1 FROM knowledge_approvers WHERE tenant_id=? AND project_id=?
+                    AND target_namespace=? AND principal_id=? AND enabled=1""",(*key,principal.user_id)).fetchone()):
+            raise AccessDenied("reviewer unavailable")
+        return key,ns
+
+    def _source(self, db, principal, project, source, ident, version, target):
+        self.store._authorize(db,principal,project,write=True,operation="knowledge.share")
+        key, ns = self._authorize(db,principal,project,source,write=True)
+        self._authorize(db,principal,project,source)
+        _, dest = self._authorize(db,principal,project,target,write=True)
+        if ns["kind"] != "private" or dest["kind"] != "shared" or ns["classification"] > dest["classification"]:
+            raise AccessDenied("promotion classification or namespace denied")
+        row = db.execute("""SELECT * FROM knowledge_revisions WHERE tenant_id=? AND project_id=?
+            AND namespace_id=? AND knowledge_id=? AND version=?""",(*key,ident,version)).fetchone()
+        if row is None:
+            raise NotFound("source unavailable")
+        record = self._record(row,ns)
+        self.store._check_content(db,principal,project,record["title"],record["content"])
+        binding = _digest(json.dumps([*key,ident,version,target,ns["classification"],dest["classification"],
+            record["title"],record["content_hash"]],ensure_ascii=False,separators=(",",":")))
+        return record,binding,dest["classification"]
+
+    @staticmethod
+    def _promotion_result(row):
+        return {"promotion_id":row["promotion_id"],"namespace_id":row["target_namespace"],
+                "status":row["status"],"revision":row["revision"],"binding_hash":row["binding_hash"]}
+
+    def request_promotion(self, principal, project, source_namespace, knowledge_id, source_version,
+                          target_namespace, request_key):
+        for value in (source_namespace,knowledge_id,target_namespace,request_key):
+            _identifier(value,"identifier")
+        _revision(source_version)
+        if source_version == 0:
+            raise ValueError("positive source version required")
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _, binding, classification = self._source(db,principal,project,source_namespace,knowledge_id,
+                                                       source_version,target_namespace)
+            key = (principal.tenant_id,project,target_namespace)
+            prior = db.execute("""SELECT * FROM knowledge_promotions WHERE tenant_id=? AND project_id=?
+                AND requester=? AND request_key=?""",(*key[:2],principal.user_id,request_key)).fetchone()
+            if prior is not None:
+                if prior["binding_hash"] != binding:
+                    raise Conflict("request key already used")
+                return self._promotion_result(prior)
+            ident = str(uuid4())
+            db.execute("""INSERT INTO knowledge_promotions VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',1,NULL,?,NULL)""",
+                       (*key,ident,source_namespace,knowledge_id,source_version,binding,principal.user_id,
+                        request_key,classification,_now()))
+            self._audit(db,key,principal.user_id,"promotion.request",ident,1)
+            return self._promotion_result(self._promotion(db,key,ident))
+
+    def review_promotion(self, principal, project, target, promotion_id):
+        """Preview only the explicitly requested revision, not its private namespace."""
+        _identifier(promotion_id,"promotion_id")
+        with self.store._connect() as db:
+            db.execute("BEGIN")
+            key,_ = self._authorize(db,principal,project,target,write=True)
+            row = self._promotion(db,key,promotion_id)
+            self._reviewer(db,principal,project,target,row["requester"])
+            if row["status"] != "pending":
+                raise NotFound("pending promotion unavailable")
+            source,binding,classification = self._source(db,Principal(key[0],row["requester"]),project,
+                row["source_namespace"],row["source_id"],row["source_version"],target)
+            if binding != row["binding_hash"] or classification != row["classification"]:
+                raise Conflict("promotion binding changed")
+            return self._promotion_result(row) | {"title":source["title"],"content":source["content"],
+                "source_version":row["source_version"],"content_hash":source["content_hash"],
+                "trust_level":"untrusted"}
+
+    def decide_promotion(self, principal, project, target, promotion_id, approved, *, expected_revision, binding_hash):
+        _identifier(promotion_id,"promotion_id"); _revision(expected_revision)
+        if type(approved) is not bool or not isinstance(binding_hash,str):
+            raise ValueError("explicit decision and binding required")
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            key,_ = self._authorize(db,principal,project,target,write=True)
+            row = self._promotion(db,key,promotion_id)
+            self._reviewer(db,principal,project,target,row["requester"])
+            if row["status"] != "pending" or row["revision"] != expected_revision or row["binding_hash"] != binding_hash:
+                raise Conflict("promotion decision changed")
+            if approved:
+                _,binding,classification = self._source(db,Principal(key[0],row["requester"]),project,
+                    row["source_namespace"],row["source_id"],row["source_version"],target)
+                if binding != binding_hash or classification != row["classification"]:
+                    raise Conflict("promotion binding changed")
+            status = "approved" if approved else "rejected"
+            db.execute("""UPDATE knowledge_promotions SET status=?,revision=revision+1,approver=?,decided_at=?
+                WHERE tenant_id=? AND project_id=? AND target_namespace=? AND promotion_id=?""",
+                (status,principal.user_id,_now(),*key,promotion_id))
+            self._audit(db,key,principal.user_id,"promotion."+status,promotion_id,expected_revision+1)
+            return self._promotion_result(self._promotion(db,key,promotion_id))
+
+    def revoke_promotion(self, principal, project, target, promotion_id, *, expected_revision):
+        _identifier(promotion_id,"promotion_id"); _revision(expected_revision)
+        with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store._authorize(db,principal,project,write=True,operation="knowledge.share")
+            key = (principal.tenant_id,project,target)
+            _identifier(target,"namespace")
+            row = self._promotion(db,key,promotion_id)
+            if row["requester"] != principal.user_id:
+                self._reviewer(db,principal,project,target,row["requester"])
+            if row["revision"] != expected_revision or row["status"] not in ("pending","approved"):
+                raise Conflict("promotion state changed")
+            db.execute("""UPDATE knowledge_promotions SET status='revoked',revision=revision+1
+                WHERE tenant_id=? AND project_id=? AND target_namespace=? AND promotion_id=?""",(*key,promotion_id))
+            self._audit(db,key,principal.user_id,"promotion.revoked",promotion_id,expected_revision+1)
+            return self._promotion_result(self._promotion(db,key,promotion_id))
+
+    def _promoted_record(self, db, principal, project, key, promotion_id):
+        """Called only after reader's shared namespace authorization, in same transaction."""
+        try:
+            row = self._promotion(db,key,promotion_id)
+            if row["status"] != "approved" or not row["approver"]:
+                return None
+            source,binding,classification = self._source(db,Principal(key[0],row["requester"]),project,
+                row["source_namespace"],row["source_id"],row["source_version"],key[2])
+            self._reviewer(db,Principal(key[0],row["approver"]),project,key[2],row["requester"])
+            if binding != row["binding_hash"] or classification != row["classification"]:
+                return None
+            return {"namespace_id":key[2],"knowledge_id":promotion_id,"version":1,
+                    "author":"approved-promotion","title":source["title"],"content":source["content"],
+                    "content_hash":source["content_hash"],"created_at":row["decided_at"],
+                    "classification":next(k for k,v in _LEVELS.items() if v == classification),
+                    "trust_level":"untrusted","source_version":row["source_version"],
+                    "promotion_binding":binding}
+        except (AccessDenied,NotFound,ContentRejected,IntegrityError):
+            return None

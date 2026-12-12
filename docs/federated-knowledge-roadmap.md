@@ -1,6 +1,6 @@
 # Federated knowledge bases — proposed extension
 
-Status: KB.01 local namespace foundation implemented; subsequent slices remain planned. User-requested extension to P1.08–P1.10, P1.07, P3.19
+Status: KB.01–KB.03 local implementation; independent product acceptance and subsequent slices remain planned. User-requested extension to P1.08–P1.10, P1.07, P3.19
 and the enterprise governance roadmap. This does not add completed tasks or
 claim live provider integration. The existing context, artifact and semantic
 memory stores remain authoritative until the new authorization design is tested.
@@ -114,3 +114,5 @@ Existing evidence: [semantic memory](semantic-memory.md),
 KB.01: [local namespace foundation](kb01-namespace-foundation.md) adds dedicated service-principal bindings, explicit shared grants, immutable revisions and scoped audit. Transport integration, native provider memory, promotion and semantic indexing remain pending.
 
 KB.02: [knowledge retrieval and transport integration](kb02-knowledge-retrieval.md) adds authorized discovery, literal metadata search, history, get, publish and update on stdio, HTTP MCP and REST. Independent products, promotion and semantic indexing remain pending.
+
+KB.03: [revision-bound promotion](kb03-knowledge-promotion.md) adds independent operator review, pinned shared references, live source/approver policy and revocation in literal retrieval. Approval is intentionally REST/operator-only, not a model-callable MCP tool. Derived data, reviewer UI and real product acceptance remain pending.
