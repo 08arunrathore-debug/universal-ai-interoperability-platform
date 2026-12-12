@@ -228,6 +228,9 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
         except (IdentityNotMapped, ValueError, AccessDenied):
             raise HTTPException(403, "Access denied") from None
 
+    from .knowledge_api import register_knowledge_routes
+    register_knowledge_routes(app, store, principal_for)
+
     @app.get("/healthz")
     async def health():
         return {"status": "ok"}

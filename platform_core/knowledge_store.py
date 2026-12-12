@@ -280,3 +280,76 @@ class KnowledgeStore:
             if row is None:
                 raise NotFound("knowledge unavailable")
             return self._record(row, ns)
+
+    def namespaces(self, principal, project):
+        """Only the currently readable shared namespace and caller's private namespace."""
+        with self.store._connect() as db:
+            db.execute("BEGIN")
+            self.store._authorize(db, principal, project, operation="knowledge.read")
+            self._subject(db, principal.tenant_id, project, principal.user_id)
+            rows = db.execute("""SELECT namespace_id FROM knowledge_namespaces
+                WHERE tenant_id=? AND project_id=? AND enabled=1
+                AND (owner_principal=? OR kind='shared') ORDER BY namespace_id""",
+                (principal.tenant_id, project, principal.user_id)).fetchall()
+            items = []
+            for row in rows:
+                namespace = row["namespace_id"]
+                try:
+                    _, ns = self._authorize(db, principal, project, namespace)
+                except AccessDenied:
+                    continue
+                items.append({"namespace_id": namespace, "kind": ns["kind"],
+                              "classification": next(k for k,v in _LEVELS.items() if v == ns["classification"])})
+            return {"items": items}
+
+    @staticmethod
+    def _metadata(row, namespace):
+        return {name: row[name] for name in ("namespace_id", "knowledge_id", "version", "author",
+                 "title", "content_hash", "created_at")} | {
+                 "classification": next(k for k,v in _LEVELS.items() if v == namespace["classification"]),
+                 "trust_level": "untrusted"}
+
+    def search(self, principal, project, namespace, query, *, limit=20, after=None):
+        """Search latest revisions literally within one authorized namespace.
+
+        SQLite lower() provides ASCII case-insensitivity, not semantic matching.
+        Metadata only. Live ID-ordered pages; no global counts or snippets.
+        """
+        _text(query, "query", 1024)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be 1–50")
+        if after is not None:
+            _identifier(after, "cursor")
+        with self.store._connect() as db:
+            db.execute("BEGIN")
+            key, ns = self._authorize(db, principal, project, namespace)
+            self.store._check_content(db, principal, project, query)
+            rows = db.execute("""SELECT r.namespace_id,r.knowledge_id,r.version,r.author,
+                r.title,r.content_hash,r.created_at FROM knowledge_revisions r
+                WHERE r.tenant_id=? AND r.project_id=? AND r.namespace_id=? AND r.knowledge_id>?
+                AND r.version=(SELECT MAX(v.version) FROM knowledge_revisions v
+                  WHERE v.tenant_id=r.tenant_id AND v.project_id=r.project_id
+                  AND v.namespace_id=r.namespace_id AND v.knowledge_id=r.knowledge_id)
+                AND (instr(lower(r.title),lower(?))>0 OR instr(lower(r.content),lower(?))>0)
+                ORDER BY r.knowledge_id LIMIT ?""", (*key, after or "", query, query, limit+1)).fetchall()
+            items = [self._metadata(r, ns) for r in rows[:limit]]
+            return {"items": items, "next_cursor": items[-1]["knowledge_id"] if len(rows)>limit else None}
+
+    def history(self, principal, project, namespace, knowledge_id, *, limit=20, after=0):
+        """Metadata for immutable revisions, with bounded ascending version pages."""
+        _identifier(knowledge_id, "knowledge_id")
+        _revision(after)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be 1–50")
+        with self.store._connect() as db:
+            db.execute("BEGIN")
+            key, ns = self._authorize(db, principal, project, namespace)
+            if not db.execute("""SELECT 1 FROM knowledge_items WHERE tenant_id=? AND project_id=?
+                AND namespace_id=? AND knowledge_id=?""", (*key, knowledge_id)).fetchone():
+                raise NotFound("knowledge unavailable")
+            rows = db.execute("""SELECT namespace_id,knowledge_id,version,author,title,content_hash,created_at
+                FROM knowledge_revisions WHERE tenant_id=? AND project_id=? AND namespace_id=?
+                AND knowledge_id=? AND version>? ORDER BY version LIMIT ?""",
+                (*key, knowledge_id, after, limit+1)).fetchall()
+            items = [self._metadata(r, ns) for r in rows[:limit]]
+            return {"items": items, "next_cursor": items[-1]["version"] if len(rows)>limit else None}
