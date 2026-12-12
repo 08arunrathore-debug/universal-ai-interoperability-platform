@@ -67,6 +67,8 @@ class TaskStore:
                     FOREIGN KEY(tenant_id, project_id, task_id) REFERENCES tasks(tenant_id, project_id, task_id)
                 );
                 CREATE INDEX IF NOT EXISTS task_outbox_pending ON task_outbox(delivered, lease_until, seq);
+                CREATE INDEX IF NOT EXISTS tasks_recovery_due
+                    ON tasks(tenant_id, project_id, deadline, task_id) WHERE status='running';
             """)
 
         self.costs = CostLedger(self._store)
@@ -323,6 +325,19 @@ class TaskStore:
             self._event(db, principal, project_id, task_id, row["revision"] + 1, status)
             return True
 
+    def _recover_running(self, db, principal, project_id, row, now):
+        """Fence one expired claim inside the caller's authorized transaction."""
+        if (row["status"] != "running" or row["deadline"] is None
+                or now <= row["deadline"] + 30):
+            raise Conflict("task has not expired or state changed")
+        task_id = row["task_id"]
+        db.execute("""UPDATE tasks SET status='failed', revision=revision+1, claim_token=NULL,
+            deadline=NULL, result=?, updated_at=? WHERE tenant_id=? AND project_id=? AND task_id=?""",
+            (json.dumps({"error_code":"unknown_outcome"}), _timestamp(),
+             principal.tenant_id, project_id, task_id))
+        self.costs.close(db, principal, project_id, task_id, state="unknown")
+        self._event(db, principal, project_id, task_id, row["revision"] + 1, "failed")
+
     def recover_expired(self, principal, project_id, task_id, *, expected_revision):
         """Mark an expired worker's outcome unknown; never requeue or repeat inference automatically."""
         _identifier(task_id, "task_id"); _revision(expected_revision)
@@ -330,15 +345,32 @@ class TaskStore:
             db.execute("BEGIN IMMEDIATE")
             self._store._authorize(db, principal, project_id, write=True,operation='task.manage')
             row = self._row(db, principal, project_id, task_id)
-            if (row["status"] != "running" or row["revision"] != expected_revision
-                    or row["deadline"] is None or time.time() <= row["deadline"] + 30):
+            if row["revision"] != expected_revision:
                 raise Conflict("task has not expired or state changed")
-            db.execute("""UPDATE tasks SET status='failed', revision=revision+1, claim_token=NULL,
-                result=?, updated_at=? WHERE tenant_id=? AND project_id=? AND task_id=?""",
-                (json.dumps({"error_code":"unknown_outcome"}), _timestamp(), principal.tenant_id, project_id, task_id))
-            self.costs.close(db, principal, project_id, task_id, state="unknown")
-            self._event(db, principal, project_id, task_id, row["revision"] + 1, "failed")
+            self._recover_running(db, principal, project_id, row, time.time())
             return self._record(self._row(db, principal, project_id, task_id))
+
+    def recover_due(self, principal, project_id, *, limit=50):
+        """Bounded, atomic sweep of visible expired tasks in one authorized project.
+
+        No caller-supplied clock, new execution, or external-action recovery.
+        Current document authorization is applied even if the requester is revoked.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("recovery limit must be between 1 and 100")
+        with self._store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._store._authorize(db, principal, project_id, write=True, operation="task.manage")
+            now = time.time()
+            rows = db.execute("""SELECT * FROM tasks
+                WHERE tenant_id=? AND project_id=? AND status='running'
+                AND deadline IS NOT NULL AND deadline<?
+                AND document_visible('task',tenant_id,project_id,task_id)
+                ORDER BY deadline,task_id LIMIT ?""",
+                (principal.tenant_id, project_id, now - 30, limit)).fetchall()
+            for row in rows:
+                self._recover_running(db, principal, project_id, row, now)
+            return {"recovered": len(rows), "limit": limit}
 
     def events(self, principal, project_id, *, limit=100, after=None):
         self._store._validate_page(limit, after)
