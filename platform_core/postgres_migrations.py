@@ -84,4 +84,72 @@ MIGRATIONS = (
                         REFERENCES uai_persistence.contexts(tenant_id, project_id, context_id)
                 )""",
     )),
+    Migration(3, (
+        """CREATE TABLE uai_persistence.applications (
+                    tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+                    application_id TEXT COLLATE "C" NOT NULL, name TEXT NOT NULL,
+                    client_kind TEXT COLLATE "C" NOT NULL CHECK(client_kind IN ('cursor','claude-code','codex','chatgpt','gemini','other')),
+                    transport TEXT COLLATE "C" NOT NULL CHECK(transport IN ('stdio','streamable-http')),
+                    status TEXT COLLATE "C" NOT NULL CHECK(status IN ('enabled','disabled')),
+                    registered_by TEXT COLLATE "C" NOT NULL, created_at TEXT COLLATE "C" NOT NULL,
+                    PRIMARY KEY(tenant_id,project_id,application_id),
+                    FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+                )""",
+        """CREATE TABLE uai_persistence.knowledge_namespaces (
+                    tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+                    namespace_id TEXT COLLATE "C" NOT NULL, kind TEXT COLLATE "C" NOT NULL CHECK(kind IN ('shared','private')),
+                    application_id TEXT COLLATE "C", owner_principal TEXT COLLATE "C",
+                    classification INTEGER NOT NULL CHECK(classification BETWEEN 0 AND 3),
+                    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision BIGINT NOT NULL CHECK(revision>0),
+                    PRIMARY KEY(tenant_id,project_id,namespace_id),
+                    UNIQUE(tenant_id,project_id,namespace_id,kind),
+                    UNIQUE(tenant_id,project_id,application_id),
+                    UNIQUE(tenant_id,project_id,owner_principal),
+                    CHECK((kind='shared' AND application_id IS NULL AND owner_principal IS NULL)
+                       OR (kind='private' AND application_id IS NOT NULL AND owner_principal IS NOT NULL)),
+                    FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id),
+                    FOREIGN KEY(tenant_id,project_id,application_id)
+                        REFERENCES uai_persistence.applications(tenant_id,project_id,application_id)
+                )""",
+        """CREATE UNIQUE INDEX knowledge_one_shared ON uai_persistence.knowledge_namespaces(tenant_id,project_id) WHERE kind='shared'""",
+        """CREATE TABLE uai_persistence.knowledge_grants (
+                    tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+                    namespace_id TEXT COLLATE "C" NOT NULL, principal_id TEXT COLLATE "C" NOT NULL,
+                    role TEXT COLLATE "C" CHECK(role IN ('viewer','writer')),
+                    revision BIGINT NOT NULL CHECK(revision>0),
+                    namespace_kind TEXT COLLATE "C" NOT NULL DEFAULT 'shared' CHECK(namespace_kind='shared'),
+                    PRIMARY KEY(tenant_id,project_id,namespace_id,principal_id),
+                    FOREIGN KEY(tenant_id,project_id,namespace_id,namespace_kind)
+                        REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind)
+                )""",
+        """CREATE TABLE uai_persistence.knowledge_items (
+                    tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+                    namespace_id TEXT COLLATE "C" NOT NULL, knowledge_id TEXT COLLATE "C" NOT NULL,
+                    PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
+                    FOREIGN KEY(tenant_id,project_id,namespace_id)
+                        REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id)
+                )""",
+        """CREATE TABLE uai_persistence.knowledge_revisions (
+                    tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+                    namespace_id TEXT COLLATE "C" NOT NULL, knowledge_id TEXT COLLATE "C" NOT NULL,
+                    version BIGINT NOT NULL CHECK(version>0), author TEXT COLLATE "C" NOT NULL,
+                    title TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT COLLATE "C" NOT NULL,
+                    created_at TEXT COLLATE "C" NOT NULL, request_key TEXT COLLATE "C" NOT NULL,
+                    request_hash TEXT COLLATE "C" NOT NULL,
+                    PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id,version),
+                    UNIQUE(tenant_id,project_id,namespace_id,author,request_key),
+                    FOREIGN KEY(tenant_id,project_id,namespace_id,knowledge_id)
+                        REFERENCES uai_persistence.knowledge_items(tenant_id,project_id,namespace_id,knowledge_id)
+                )""",
+        """CREATE TABLE uai_persistence.knowledge_audit (
+                    tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+                    namespace_id TEXT COLLATE "C" NOT NULL, event_id TEXT COLLATE "C" NOT NULL,
+                    actor_id TEXT COLLATE "C" NOT NULL, operation TEXT COLLATE "C" NOT NULL,
+                    resource_id TEXT COLLATE "C", resource_version BIGINT CHECK(resource_version>0),
+                    created_at TEXT COLLATE "C" NOT NULL,
+                    PRIMARY KEY(tenant_id,project_id,namespace_id,event_id),
+                    FOREIGN KEY(tenant_id,project_id,namespace_id)
+                        REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id)
+                )""",
+    )),
 )

@@ -58,20 +58,20 @@ class MigrationTests(unittest.TestCase):
 
     def test_dry_run_is_read_only_and_explicit_apply(self):
         result=self.m.migrate(expected_version=0)
-        self.assertEqual(result,{"version":0,"target_version":2,"pending":[1,2],"executed":False})
+        self.assertEqual(result,{"version":0,"target_version":3,"pending":[1,2,3],"executed":False})
         self.assertFalse(self.f.schema)
         self.assertIn("SERIALIZABLE READ ONLY",self.f.calls[0][0])
         self.assertFalse(any("advisory" in sql for sql,_ in self.f.calls))
         self.f.calls.clear()
         result=self.m.migrate(expected_version=0,execute=True)
-        self.assertEqual(result["applied"],[1,2])
+        self.assertEqual(result["applied"],[1,2,3])
         self.assertEqual(self.f.ledger,[(m.version,m.digest) for m in MIGRATIONS])
         statements=[sql for sql,_ in self.f.calls]
         self.assertLess(next(i for i,x in enumerate(statements) if "advisory" in x),
                         next(i for i,x in enumerate(statements) if "to_regnamespace" in x))
         self.assertIn("READ COMMITTED READ WRITE",statements[0])
-        self.assertEqual(self.m.status()["version"],2)
-        self.assertEqual(self.m.migrate(expected_version=2,execute=True)["applied"],[])
+        self.assertEqual(self.m.status()["version"],3)
+        self.assertEqual(self.m.migrate(expected_version=3,execute=True)["applied"],[])
         with self.assertRaises(MigrationConflict):self.m.migrate(expected_version=0,execute=True)
         self.assertEqual(self.f.closed,self.f.commits+self.f.rollbacks)
 
@@ -82,7 +82,7 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.f.schema);self.assertEqual(self.f.ledger,[])
         self.assertEqual(self.f.tables,set());self.assertEqual(self.f.rollbacks,1)
         self.f.fail=None
-        self.assertEqual(self.m.migrate(expected_version=0,execute=True)["version"],2)
+        self.assertEqual(self.m.migrate(expected_version=0,execute=True)["version"],3)
 
     def test_unknown_schema_and_history_drift_denied(self):
         self.f.schema=True
@@ -90,7 +90,7 @@ class MigrationTests(unittest.TestCase):
         self.f.schema=False
         self.m.migrate(expected_version=0,execute=True)
         original=list(self.f.ledger)
-        for history in ([],[(1,"bad")],original+[(3,"future")],[original[1]]):
+        for history in ([],[(1,"bad")],original+[(4,"future")],[original[1]]):
             self.f.ledger=history
             with self.assertRaises(MigrationConflict):self.m.status()
         self.f.ledger=original
@@ -104,7 +104,7 @@ class MigrationTests(unittest.TestCase):
         self.f.role="uai";self.f.version=140000
         with self.assertRaises(PersistenceError):self.m.status()
         self.f.version=160000
-        for v in (True,-1,3):
+        for v in (True,-1,4):
             with self.assertRaises(ValueError):self.m.migrate(expected_version=v)
         with self.assertRaises(ValueError):self.m.migrate(expected_version=0,execute=1)
         with self.assertRaises(RuntimeError):
@@ -112,6 +112,24 @@ class MigrationTests(unittest.TestCase):
                 self.assertIn("SERIALIZABLE READ WRITE",self.f.calls[-5][0])
                 raise RuntimeError("caller failure")
         self.assertFalse(self.f.schema)
+
+    def test_knowledge_upgrade_preserves_history_and_rolls_back(self):
+        from unittest.mock import patch
+        # Simulate an existing deployment running the original migrations.
+        with patch("platform_core.postgres_persistence.MIGRATIONS", MIGRATIONS[:2]):
+            self.m.migrate(expected_version=0,execute=True)
+        original=list(self.f.ledger)
+        tables=set(self.f.tables)
+        self.assertEqual(self.m.status(),{"version":2,"target_version":3,"pending":[3]})
+        self.f.fail="CREATE TABLE uai_persistence.knowledge_revisions"
+        with self.assertRaises(PersistenceError):
+            self.m.migrate(expected_version=2,execute=True)
+        self.assertEqual(self.f.ledger,original)
+        self.assertEqual(self.f.tables,tables)
+        self.f.fail=None
+        self.assertEqual(self.m.migrate(expected_version=2,execute=True)["applied"],[3])
+        self.assertEqual(self.f.ledger[:2],original)
+        self.assertIn("uai_persistence.knowledge_audit",self.f.tables)
 
     def test_sqlite_connection_semantics_preserved(self):
         import tempfile
@@ -148,8 +166,8 @@ class RealPostgresTests(unittest.TestCase):
             except MigrationConflict:return "conflict"
         with ThreadPoolExecutor(max_workers=2) as pool:
             results=list(pool.map(migrate,range(2)))
-        self.assertCountEqual(results,[2,"conflict"])
-        self.assertEqual(migrator.status()["version"],2)
+        self.assertCountEqual(results,[3,"conflict"])
+        self.assertEqual(migrator.status()["version"],3)
         with database.transaction() as conn:
             conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",("t","p"))
         with self.assertRaises(psycopg.errors.ForeignKeyViolation):
@@ -161,4 +179,20 @@ class RealPostgresTests(unittest.TestCase):
                 raise RuntimeError("rollback")
         with database.transaction(read_only=True) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0],1)
+        with database.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.applications VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                         ("t","p","app","Test","codex","stdio","enabled","operator","now"))
+            conn.execute("INSERT INTO uai_persistence.knowledge_namespaces VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                         ("t","p","private","private","app","service",1,1,1))
+            conn.execute("INSERT INTO uai_persistence.knowledge_namespaces VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                         ("t","p","shared","shared",None,None,1,1,1))
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with database.transaction() as conn:
+                conn.execute("""INSERT INTO uai_persistence.knowledge_grants
+                    (tenant_id,project_id,namespace_id,principal_id,role,revision)
+                    VALUES (%s,%s,%s,%s,%s,%s)""",("t","p","private","other","viewer",1))
+        with self.assertRaises(psycopg.errors.UniqueViolation):
+            with database.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.knowledge_namespaces VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                             ("t","p","duplicate","shared",None,None,1,1,1))
         # Intentionally no automatic DROP; operator disposes of dedicated database.

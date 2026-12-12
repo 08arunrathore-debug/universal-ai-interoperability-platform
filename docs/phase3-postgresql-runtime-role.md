@@ -44,3 +44,5 @@ privileges, schema drift and failed postconditions. Live PostgreSQL grant
 and denial acceptance requires an isolated database, reviewed Psycopg
 driver and separately provisioned role; it is not claimed here. SQLite is
 unchanged.
+
+Version 3 extends the context profile to verify the additional knowledge tables have no effective privileges. The separate [knowledge runtime profile](phase3-postgresql-knowledge-schema.md) is version-3 only and cannot access context rows or audit. Existing version-2 behavior is retained.
