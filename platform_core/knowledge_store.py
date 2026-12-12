@@ -335,6 +335,9 @@ class KnowledgeStore:
             source=db.execute("SELECT kind,source_id,source_version,binding FROM knowledge_sources WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",(*key,knowledge_id)).fetchone()
             if source:
                 result["source"]={"kind":source["kind"],"id":source["source_id"],"version":source["source_version"],"binding":source["binding"]}
+            retention=db.execute("SELECT expires_at FROM knowledge_retention WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",(*key,knowledge_id)).fetchone()
+            if retention:
+                result["expires_at"]=retention["expires_at"]
             return result
 
     def namespaces(self, principal, project):
@@ -365,13 +368,18 @@ class KnowledgeStore:
                  "classification": next(k for k,v in _LEVELS.items() if v == namespace["classification"]),
                  "trust_level": "untrusted"}
 
-    def search(self, principal, project, namespace, query, *, limit=20, after=None):
+    def browse(self, principal, project, namespace, *, limit=20, after=None):
+        """List currently authorized latest metadata, without a search term."""
+        return self.search(principal,project,namespace,"",limit=limit,after=after,_browse=True)
+
+    def search(self, principal, project, namespace, query, *, limit=20, after=None, _browse=False):
         """Search latest revisions literally within one authorized namespace.
 
         SQLite lower() provides ASCII case-insensitivity, not semantic matching.
         Metadata only. Live ID-ordered pages; no global counts or snippets.
         """
-        _text(query, "query", 1024)
+        if not _browse:
+            _text(query, "query", 1024)
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be 1–50")
         if after is not None:
@@ -379,7 +387,8 @@ class KnowledgeStore:
         with self.store._connect() as db:
             db.execute("BEGIN")
             key, ns = self._authorize(db, principal, project, namespace)
-            self.store._check_content(db, principal, project, query)
+            if not _browse:
+                self.store._check_content(db, principal, project, query)
             rows = db.execute("""SELECT r.namespace_id,r.knowledge_id,r.version,r.author,
                 r.title,r.content_hash,r.created_at FROM knowledge_revisions r
                 WHERE r.tenant_id=? AND r.project_id=? AND r.namespace_id=? AND r.knowledge_id>?
@@ -630,3 +639,34 @@ class KnowledgeStore:
                     "promotion_binding":binding}
         except (AccessDenied,NotFound,ContentRejected,IntegrityError):
             return None
+
+    def pending_promotions(self, principal, project, target, *, limit=20, after=None):
+        """Reviewer-only pending metadata; no source namespace or content disclosure."""
+        if type(limit) is not int or not 1<=limit<=50:
+            raise ValueError("limit must be 1–50")
+        if after is not None:
+            _identifier(after,"cursor")
+        with self.store._connect() as db:
+            db.execute("BEGIN")
+            # None is not a principal ID; requires actual independent reviewer grant.
+            key,_ = self._reviewer(db,principal,project,target,None)
+            rows=db.execute("""SELECT * FROM knowledge_promotions WHERE tenant_id=? AND project_id=?
+                AND target_namespace=? AND status='pending' AND promotion_id>? ORDER BY promotion_id""",
+                (*key,after or ""))
+            items=[]
+            for row in rows:
+                if row["requester"]==principal.user_id:
+                    continue
+                try:
+                    _,binding,classification=self._source(db,Principal(key[0],row["requester"]),project,
+                        row["source_namespace"],row["source_id"],row["source_version"],target)
+                    if binding!=row["binding_hash"] or classification!=row["classification"]:
+                        continue
+                    if not live(db,self.store,principal,project,(*key[:2],row["source_namespace"]),row["source_id"],classification):
+                        continue
+                except (AccessDenied,NotFound,ContentRejected,IntegrityError):
+                    continue
+                items.append(self._promotion_result(row))
+                if len(items)>limit:
+                    break
+            return {"items":items[:limit],"next_cursor":items[limit-1]["promotion_id"] if len(items)>limit else None}

@@ -17,7 +17,7 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_assets_have_security_headers_and_no_demo_credential(self):
         for path, mime in (("/setup", "text/html"), ("/setup-assets/setup.js", "text/javascript"),
-                           ("/setup-assets/setup.css", "text/css"), ("/setup-assets/executions.js", "text/javascript"), ("/setup-assets/actions.js", "text/javascript")):
+                           ("/setup-assets/setup.css", "text/css"), ("/setup-assets/executions.js", "text/javascript"), ("/setup-assets/actions.js", "text/javascript"), ("/setup-assets/knowledge.js", "text/javascript")):
             response = await self.client.get(path)
             self.assertEqual(response.status_code, 200)
             self.assertIn(mime, response.headers["content-type"])
@@ -93,3 +93,34 @@ class SetupDashboardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.json()["status"],"completed"); run.assert_awaited_once()
             self.assertEqual((await self.client.get(path,headers=headers)).json()["result"]["stdout"],"READY")
             self.assertEqual(len((await self.client.get("/v1/projects/my-project/actions",headers=headers)).json()["items"]),1)
+
+    async def test_knowledge_dashboard_assets_and_safe_rendering_contract(self):
+        page=(await self.client.get("/setup")).text
+        js=(await self.client.get("/setup-assets/knowledge.js")).text
+        from html.parser import HTMLParser
+        class IDs(HTMLParser):
+            def __init__(self):super().__init__();self.ids=[]
+            def handle_starttag(self,tag,attrs):
+                self.ids.extend(v for k,v in attrs if k=="id")
+        parser=IDs();parser.feed(page)
+        import re
+        self.assertEqual(len(parser.ids),len(set(parser.ids)))
+        self.assertTrue(set(re.findall(r'el\("(kb-[^"]+)"\)',js)).issubset(parser.ids))
+        self.assertIn('src="/setup-assets/knowledge.js"',page)
+        self.assertIn("textContent",js)
+        for forbidden in ("innerHTML","outerHTML","insertAdjacentHTML","localStorage","sessionStorage","document.cookie","eval("):
+            self.assertNotIn(forbidden,js)
+        self.assertIn("expected_revision:item.revision",js)
+        self.assertIn("binding_hash:item.binding_hash",js)
+        self.assertIn("pagehide",js)
+        self.assertNotIn("/purge",js)
+
+    async def test_knowledge_dashboard_javascript_syntax_when_node_available(self):
+        import shutil
+        import subprocess
+        node=shutil.which("node")
+        if node is None:
+            self.skipTest("optional Node.js syntax validation")
+        script=Path(__file__).resolve().parents[1]/"platform_core/static/knowledge.js"
+        result=subprocess.run([node,"--check",str(script)],capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)

@@ -122,3 +122,5 @@ KB.03: [Revision-bound promotion](kb03-knowledge-promotion.md) adds private-to-s
 KB.04: [Namespace-aware semantic retrieval](kb04-knowledge-semantic.md) implemented with explicit local embedding configuration and live promotion checks. Actual knowledge-model quality, retention and production vector storage remain open.
 
 KB.05: [Explicit ingestion and retention](kb05-knowledge-lifecycle.md) adds local source-bound imports, live source authorization and operator-only hold-aware logical deletion. No automatic ingestion, public deletion, full lineage or physical erasure claim.
+
+KB.06: [Knowledge workspace](kb06-knowledge-dashboard.md) adds shared/private UI, exact revision review, publishing, explicit ingestion, semantic controls and metadata-only review queue. No live browser/product acceptance or destructive browser retention operations.

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Strict
 
 from .context_store import AccessDenied, Conflict, NotFound
 from .knowledge_store import KnowledgeStore
+from .knowledge_lifecycle import KnowledgeLifecycle
 
 
 class KnowledgeWrite(BaseModel):
@@ -50,6 +51,15 @@ class PromotionRevoke(BaseModel):
     expected_revision: Annotated[int, Strict()]
 
 
+class KnowledgeImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: str
+    source_id: str
+    source_version: Annotated[int, Strict()]
+    request_key: str
+    consent: Annotated[bool, Strict()]
+
+
 class KnowledgeSemanticSearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str
@@ -59,6 +69,7 @@ class KnowledgeSemanticSearch(BaseModel):
 
 def register_knowledge_routes(app, store, principal_for, *, semantic=None):
     kb = KnowledgeStore(store)
+    lifecycle = KnowledgeLifecycle(kb)
     root = "/v1/projects/{project_id}/knowledge"
     ns = root + "/{namespace_id}"
 
@@ -92,6 +103,19 @@ def register_knowledge_routes(app, store, principal_for, *, semantic=None):
         return await call(authorization, "knowledge.read", kb.search, project_id, namespace_id,
                           body.query, limit=body.limit, after=body.after)
 
+    @app.get(ns + "/items")
+    async def knowledge_browse(project_id: str, namespace_id: str,
+                               limit: Annotated[int, Query(ge=1,le=50)] = 20, after: str | None = None,
+                               authorization: list[str] | None = Header(default=None)):
+        return await call(authorization,"knowledge.read",kb.browse,project_id,namespace_id,limit=limit,after=after)
+
+    @app.post(ns + "/ingest", status_code=201)
+    async def knowledge_ingest(project_id: str, namespace_id: str, body: KnowledgeImport,
+                               authorization: list[str] | None = Header(default=None)):
+        # Import is a separate deliberate permission, in addition to write scope.
+        return await call(authorization,("knowledge.write","knowledge.ingest"),lifecycle.ingest,project_id,namespace_id,
+                          body.kind,body.source_id,body.source_version,body.request_key,consent=body.consent)
+
     @app.post(ns + "/items", status_code=201)
     async def knowledge_publish(project_id: str, namespace_id: str, body: KnowledgeWrite,
                                 authorization: list[str] | None = Header(default=None)):
@@ -119,6 +143,13 @@ def register_knowledge_routes(app, store, principal_for, *, semantic=None):
                                 authorization: list[str] | None = Header(default=None)):
         return await call(authorization, "knowledge.read", kb.history, project_id, namespace_id,
                           knowledge_id, limit=limit, after=after)
+
+    @app.get(ns + "/promotions")
+    async def knowledge_pending_promotions(project_id: str, namespace_id: str,
+            limit: Annotated[int, Query(ge=1,le=50)] = 20, after: str | None = None,
+            authorization: list[str] | None = Header(default=None)):
+        return await call(authorization,"knowledge.approve",kb.pending_promotions,project_id,namespace_id,
+                          limit=limit,after=after)
 
     @app.post(ns + "/promotions", status_code=201)
     async def knowledge_promote_request(project_id: str, namespace_id: str, body: PromotionRequest,

@@ -182,7 +182,7 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
 
     @app.get("/setup-assets/{name}", include_in_schema=False)
     async def setup_asset(name: str):
-        media = {"setup.js": "text/javascript", "setup.css": "text/css", "executions.js": "text/javascript", "actions.js": "text/javascript"}
+        media = {"setup.js": "text/javascript", "setup.css": "text/css", "executions.js": "text/javascript", "actions.js": "text/javascript", "knowledge.js": "text/javascript"}
         if name not in media:
             raise HTTPException(404, "Not found")
         return FileResponse(setup_files / name, media_type=media[name], headers=setup_headers)
@@ -199,7 +199,9 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
     async def model_failure(request: Request, exc: GatewayUnavailable):
         return JSONResponse(status_code=503, content={"detail": "Model gateway unavailable"})
 
-    async def principal_for(authorization: list[str] | None, required_scope: str):
+    async def principal_for(authorization: list[str] | None, required_scope: str | tuple[str, ...]):
+        scopes = (required_scope,) if isinstance(required_scope,str) else required_scope
+        scope_label = " ".join(scopes)
         if not authorization or len(authorization) != 1 or len(authorization[0]) > 4103:
             raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
         match = _BEARER.fullmatch(authorization[0])
@@ -209,14 +211,14 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
             claims = await verifier.verify(match.group(1))
         except InsufficientScope:
             raise HTTPException(403, "Insufficient scope", headers={"WWW-Authenticate":
-                f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'}) from None
+                f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {scope_label}"'}) from None
         except InvalidToken:
             raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"}) from None
         except IntrospectionUnavailable:
             raise HTTPException(503, "Authentication service unavailable") from None
-        if required_scope not in claims.scopes:
+        if not all(scope in claims.scopes for scope in scopes):
             raise HTTPException(403, "Insufficient scope", headers={"WWW-Authenticate":
-                f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'})
+                f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {scope_label}"'})
         try:
             principal=await asyncio.to_thread(identities.resolve, claims.issuer, claims.subject)
             from .workload_identity import workload_required,require_matching_workload

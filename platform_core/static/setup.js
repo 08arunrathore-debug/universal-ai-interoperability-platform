@@ -3,6 +3,7 @@ const el = id => document.getElementById(id);
 let token = "", projects = [], cursor = null, generation = 0, admin = false, memberCursor = null;
 const message = text => { el("message").textContent = text; };
 function disconnect() {
+  if (typeof clearKnowledge === "function") clearKnowledge();
   if (typeof clearExecutions === "function") clearExecutions();
   generation++; token = ""; projects = []; cursor = null; admin = false; memberCursor = null;
   el("administration").hidden = true; el("membership-admin").hidden = true; el("members").replaceChildren();
@@ -76,6 +77,7 @@ el("connect").addEventListener("submit", event => {
   });
 });
 el("project").addEventListener("change", () => run(async () => {
+  if (typeof clearKnowledge === "function") clearKnowledge();
   el("role").textContent = "Role: " + projects.find(p => p.project_id === el("project").value).role;
   await loadApplications();
 }));
@@ -89,6 +91,7 @@ el("register").addEventListener("submit", event => {
 });
 
 async function loadProjects(selected = null) {
+  if (typeof clearKnowledge === "function") clearKnowledge();
   projects = []; el("project").replaceChildren();
   let after = null;
   do {
