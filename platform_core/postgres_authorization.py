@@ -20,6 +20,7 @@ _OPERATIONS = {
     "handoff.read": False, "handoff.write": True,
     "task.read": False, "task.submit": True, "task.approve": True, "task.cancel": True,
     "model.read": False, "model.execute": True, "agent.read": False, "agent.execute": True,
+    "task.execution.approve": True, "task.execution.claim": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")

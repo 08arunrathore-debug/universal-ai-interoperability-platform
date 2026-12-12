@@ -389,4 +389,34 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.model_deployments(tenant_id,project_id,model_id)
         )""",
     )),
+    Migration(12, (
+        """CREATE TABLE uai_persistence.execution_budgets (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            token_limit BIGINT NOT NULL CHECK(token_limit BETWEEN 1 AND 1000000000),
+            PRIMARY KEY(tenant_id,project_id),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE TABLE uai_persistence.execution_admissions (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, reviewer TEXT COLLATE "C" NOT NULL,
+            worker TEXT COLLATE "C" NOT NULL, binding TEXT COLLATE "C" NOT NULL,
+            deployment_binding TEXT COLLATE "C" NOT NULL, tokens INTEGER NOT NULL CHECK(tokens BETWEEN 1 AND 4096),
+            created_at TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,task_id),
+            UNIQUE(tenant_id,project_id,task_id,worker,binding),
+            CHECK(worker<>reviewer),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.execution_budgets(tenant_id,project_id),
+            FOREIGN KEY(tenant_id,project_id,task_id)
+                REFERENCES uai_persistence.task_intents(tenant_id,project_id,task_id)
+        )""",
+        """CREATE TABLE uai_persistence.execution_claims (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            task_id TEXT COLLATE "C" NOT NULL, worker TEXT COLLATE "C" NOT NULL,
+            binding TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL UNIQUE,
+            claimed_at TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,task_id),
+            FOREIGN KEY(tenant_id,project_id,task_id,worker,binding)
+                REFERENCES uai_persistence.execution_admissions(tenant_id,project_id,task_id,worker,binding)
+        )""",
+    )),
 )
