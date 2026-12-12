@@ -1,0 +1,35 @@
+name: Dependency lock candidate
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: github.head_ref == 'fix/p3-dependency-security' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --only-binary=:all: uv==0.13.13
+      - run: python scripts/refresh_dependency_locks.py --uv "$(command -v uv)"
+      - run: python scripts/check_dependency_locks.py
+      - run: |
+          if grep -E '^orjson==' dependency-locks/*.txt; then
+            echo "Vulnerable orjson remains in the candidate dependency graph"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reviewed-lock-candidate
+          path: |
+            dependency-locks/dev.txt
+            dependency-locks/orchestration.txt
+            dependency-locks/audit.txt
+            dependency-locks/manifest.json
+          if-no-files-found: error
+          retention-days: 3
