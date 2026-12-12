@@ -18,6 +18,7 @@ _OPERATIONS = {
     "knowledge.organization.read": False, "knowledge.organization.export": True,
     "artifact.read": False, "artifact.write": True,
     "handoff.read": False, "handoff.write": True,
+    "task.read": False, "task.submit": True, "task.approve": True, "task.cancel": True,
 }
 _ROLES = ("viewer", "writer")
 _TYPES = ("human", "service")
