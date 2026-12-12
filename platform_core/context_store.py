@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import sqlite3
 from uuid import uuid4
 
 from .content_policy import check_content
@@ -148,14 +147,9 @@ class ContextStore:
 
     @contextmanager
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        try:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys = ON")
-            with db:
-                yield db
-        finally:
-            db.close()
+        from .persistence import sqlite_connection
+        with sqlite_connection(self.path) as db:
+            yield db
 
     def provision_project(self, tenant_id, project_id):
         """Trusted administration only: create a project; does not grant access."""

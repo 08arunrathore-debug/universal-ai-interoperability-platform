@@ -1,0 +1,164 @@
+"""Transaction/ledger fixtures; optional real PostgreSQL in a disposable database."""
+from contextlib import contextmanager
+from copy import deepcopy
+import os
+import unittest
+
+from platform_core.postgres_migrations import MIGRATIONS
+from platform_core.postgres_persistence import (
+    MigrationConflict, PersistenceError, PostgresDatabase, PostgresTarget, SchemaMigrator)
+from platform_core.persistence import sqlite_connection
+
+
+class Rows:
+    def __init__(self,rows): self.rows=rows
+    def fetchone(self): return self.rows[0] if self.rows else None
+    def fetchall(self): return self.rows
+
+
+class Fixture:
+    def __init__(self):
+        self.schema=False;self.tables=set();self.ledger=[];self.calls=[];self.fail=None
+        self.closed=0;self.commits=0;self.rollbacks=0;self.role="uai";self.version=160000
+    def connect(self):return Connection(self)
+
+
+class Connection:
+    autocommit=True
+    def __init__(self,state):
+        self.s=state
+        self.info=type("Info",(),{"server_version":state.version,"transaction_status":0})()
+    @contextmanager
+    def transaction(self):
+        state=deepcopy((self.s.schema,self.s.tables,self.s.ledger))
+        try:yield
+        except BaseException:
+            self.s.schema,self.s.tables,self.s.ledger=state
+            self.s.rollbacks+=1;raise
+        else:self.s.commits+=1
+    def close(self):self.s.closed+=1
+    def execute(self,sql,params=()):
+        s=self.s;s.calls.append((sql,params))
+        if s.fail and s.fail in sql:raise RuntimeError("sensitive driver details")
+        if "current_database()" in sql:return Rows([("testdb",s.role)])
+        if "to_regnamespace" in sql:return Rows([("uai_persistence" if s.schema else None,)])
+        if "to_regclass" in sql:return Rows([(params[0] if params[0] in s.tables else None,)])
+        if sql.startswith("SELECT version,digest"):return Rows(list(s.ledger))
+        if sql.startswith("CREATE SCHEMA"):s.schema=True
+        if sql.startswith("CREATE TABLE"):s.tables.add(sql.split()[2])
+        if sql.startswith("INSERT INTO uai_persistence.schema_migrations"):s.ledger.append(tuple(params))
+        return Rows([])
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.f=Fixture()
+        self.db=PostgresDatabase(PostgresTarget("testdb","uai"),self.f.connect)
+        self.m=SchemaMigrator(self.db)
+
+    def test_dry_run_is_read_only_and_explicit_apply(self):
+        result=self.m.migrate(expected_version=0)
+        self.assertEqual(result,{"version":0,"target_version":2,"pending":[1,2],"executed":False})
+        self.assertFalse(self.f.schema)
+        self.assertIn("SERIALIZABLE READ ONLY",self.f.calls[0][0])
+        self.assertFalse(any("advisory" in sql for sql,_ in self.f.calls))
+        self.f.calls.clear()
+        result=self.m.migrate(expected_version=0,execute=True)
+        self.assertEqual(result["applied"],[1,2])
+        self.assertEqual(self.f.ledger,[(m.version,m.digest) for m in MIGRATIONS])
+        statements=[sql for sql,_ in self.f.calls]
+        self.assertLess(next(i for i,x in enumerate(statements) if "advisory" in x),
+                        next(i for i,x in enumerate(statements) if "to_regnamespace" in x))
+        self.assertIn("READ COMMITTED READ WRITE",statements[0])
+        self.assertEqual(self.m.status()["version"],2)
+        self.assertEqual(self.m.migrate(expected_version=2,execute=True)["applied"],[])
+        with self.assertRaises(MigrationConflict):self.m.migrate(expected_version=0,execute=True)
+        self.assertEqual(self.f.closed,self.f.commits+self.f.rollbacks)
+
+    def test_rollback_and_sanitized_failure(self):
+        self.f.fail="CREATE TABLE uai_persistence.context_revisions"
+        with self.assertRaises(PersistenceError) as caught:self.m.migrate(expected_version=0,execute=True)
+        self.assertNotIn("sensitive",str(caught.exception))
+        self.assertFalse(self.f.schema);self.assertEqual(self.f.ledger,[])
+        self.assertEqual(self.f.tables,set());self.assertEqual(self.f.rollbacks,1)
+        self.f.fail=None
+        self.assertEqual(self.m.migrate(expected_version=0,execute=True)["version"],2)
+
+    def test_unknown_schema_and_history_drift_denied(self):
+        self.f.schema=True
+        with self.assertRaises(MigrationConflict):self.m.migrate(expected_version=0,execute=True)
+        self.f.schema=False
+        self.m.migrate(expected_version=0,execute=True)
+        original=list(self.f.ledger)
+        for history in ([],[(1,"bad")],original+[(3,"future")],[original[1]]):
+            self.f.ledger=history
+            with self.assertRaises(MigrationConflict):self.m.status()
+        self.f.ledger=original
+        self.f.tables.remove("uai_persistence.contexts")
+        with self.assertRaises(MigrationConflict):self.m.status()
+
+    def test_target_pin_version_flags_and_transaction_rollback(self):
+        self.f.role="wrong"
+        with self.assertRaises(PersistenceError):self.m.migrate(expected_version=0,execute=True)
+        self.assertFalse(self.f.schema)
+        self.f.role="uai";self.f.version=140000
+        with self.assertRaises(PersistenceError):self.m.status()
+        self.f.version=160000
+        for v in (True,-1,3):
+            with self.assertRaises(ValueError):self.m.migrate(expected_version=v)
+        with self.assertRaises(ValueError):self.m.migrate(expected_version=0,execute=1)
+        with self.assertRaises(RuntimeError):
+            with self.db.transaction() as conn:
+                self.assertIn("SERIALIZABLE READ WRITE",self.f.calls[-5][0])
+                raise RuntimeError("caller failure")
+        self.assertFalse(self.f.schema)
+
+    def test_sqlite_connection_semantics_preserved(self):
+        import tempfile
+        from pathlib import Path
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"db"
+            with sqlite_connection(path) as db:
+                self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0],1)
+                db.execute("CREATE TABLE records(id TEXT PRIMARY KEY)")
+                db.execute("INSERT INTO records VALUES ('one')")
+            with self.assertRaises(RuntimeError):
+                with sqlite_connection(path) as db:
+                    db.execute("INSERT INTO records VALUES ('two')")
+                    raise RuntimeError("rollback")
+            with sqlite_connection(path) as db:
+                self.assertEqual([r["id"] for r in db.execute("SELECT id FROM records")],["one"])
+            with self.assertRaises(sqlite3.ProgrammingError):db.execute("SELECT 1")
+
+
+@unittest.skipUnless(os.environ.get("UAI_TEST_POSTGRES_DSN"),"optional disposable PostgreSQL integration")
+class RealPostgresTests(unittest.TestCase):
+    def test_fresh_migration_concurrency_constraints_and_rollback(self):
+        # Explicitly supplied dedicated EMPTY test database, never production.
+        import psycopg
+        from concurrent.futures import ThreadPoolExecutor
+        dsn=os.environ["UAI_TEST_POSTGRES_DSN"]
+        target=PostgresTarget(os.environ["UAI_TEST_POSTGRES_DB"],os.environ["UAI_TEST_POSTGRES_ROLE"])
+        database=PostgresDatabase(target,lambda:psycopg.connect(dsn,autocommit=True))
+        migrator=SchemaMigrator(database)
+        self.assertEqual(migrator.status()["version"],0,"fresh disposable database required")
+        def migrate(_):
+            try:return migrator.migrate(expected_version=0,execute=True)["version"]
+            except MigrationConflict:return "conflict"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(migrate,range(2)))
+        self.assertCountEqual(results,[2,"conflict"])
+        self.assertEqual(migrator.status()["version"],2)
+        with database.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",("t","p"))
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with database.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,%s)",("other","p","u","writer"))
+        with self.assertRaises(RuntimeError):
+            with database.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",("t","rollback"))
+                raise RuntimeError("rollback")
+        with database.transaction(read_only=True) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0],1)
+        # Intentionally no automatic DROP; operator disposes of dedicated database.
