@@ -40,11 +40,11 @@ class DispatchTests(AttemptFixture,unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def preview(self):
+    def dispatch_preview(self):
         return self.dispatch.preview(self.r,"p",self.ident,self.claim["claim_id"])
 
     def consent(self):
-        self.binding=self.preview()["dispatch_binding"]
+        self.binding=self.dispatch_preview()["dispatch_binding"]
         self.dispatch.approve(self.r,"p",self.ident,self.claim["claim_id"],dispatch_binding=self.binding,consent=True)
 
     def execute(self,binding=None,actor=None):
@@ -52,7 +52,7 @@ class DispatchTests(AttemptFixture,unittest.TestCase):
             dispatch_binding=binding or self.binding))
 
     def test_explicit_consent_and_only_one_inference(self):
-        self.binding=self.preview()["dispatch_binding"]
+        self.binding=self.dispatch_preview()["dispatch_binding"]
         with self.assertRaises(AccessDenied):
             self.execute()
         self.assertEqual(self.client.calls,[])
@@ -70,7 +70,7 @@ class DispatchTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(len(self.client.calls),1)
 
     def test_reviewer_and_worker_identity(self):
-        preview=self.preview()
+        preview=self.dispatch_preview()
         with self.assertRaises(AccessDenied):
             self.dispatch.approve(self.a,"p",self.ident,self.claim["claim_id"],
                 dispatch_binding=preview["dispatch_binding"],consent=True)
