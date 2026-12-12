@@ -119,8 +119,8 @@ class OrganizationKnowledgeAdmin:
     def _transaction(self,tenant,*,read_only=False):
         _identifier(tenant,"tenant")
         with self._tx(read_only=read_only) as conn:
-            if SchemaMigrator._ledger(conn)!=7:
-                raise PersistenceError("version-7 schema required")
+            if SchemaMigrator._ledger(conn) not in (7,8):
+                raise PersistenceError("version-7 or version-8 schema required")
             yield conn
 
     def provision(self,tenant,project,namespace,curator,title,*,classification,consent):

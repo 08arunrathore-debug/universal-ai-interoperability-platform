@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_runtime_role import (
-    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, RuntimeRoleError,
-    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES, _ORG_TABLES,
+    ContextRuntimeRole, KnowledgeRuntimeRole, PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole, DocumentRuntimeRole, RuntimeRoleError,
+    _TABLES, _SEQUENCE, _KNOWLEDGE_TABLES, _PROMOTION_TABLES, _RETENTION_TABLES, _ORG_TABLES, _DOCUMENT_TABLES,
 )
 
 
@@ -215,3 +215,21 @@ class RuntimeRoleTests(unittest.TestCase):
         self.fixture.grants.add(("TABLE","uai_persistence.organization_exports","INSERT"))
         with self.assertRaises(RuntimeRoleError):
             reader.configure()
+
+    def test_v8_document_role(self):
+        self.ledger.return_value=8
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES+("knowledge_sources",)+_ORG_TABLES+_DOCUMENT_TABLES]
+        for role in (self.role,KnowledgeRuntimeRole(self.db,"runtime"),PromotionRuntimeRole(self.db,"runtime"),IngestionRuntimeRole(self.db,"runtime"),OrganizationRuntimeRole(self.db,"runtime")):
+            self.fixture.grants.clear()
+            self.assertTrue(role.configure(execute=True)["verified"])
+            self.assertFalse(any(resource.split(".")[-1] in _DOCUMENT_TABLES for _,resource,_ in self.fixture.grants))
+        self.fixture.grants.clear()
+        role=DocumentRuntimeRole(self.db,"runtime")
+        self.assertTrue(role.configure(execute=True)["verified"])
+        self.assertIn(("TABLE","uai_persistence.context_revisions","SELECT"),self.fixture.grants)
+        self.assertNotIn(("TABLE","uai_persistence.context_revisions","INSERT"),self.fixture.grants)
+        for table in _DOCUMENT_TABLES:
+            self.assertIn(("TABLE","uai_persistence."+table,"INSERT"),self.fixture.grants)
+        self.fixture.grants.add(("TABLE","uai_persistence.handoffs","DELETE"))
+        with self.assertRaises(RuntimeRoleError):
+            role.configure()

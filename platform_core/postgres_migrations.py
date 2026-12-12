@@ -268,4 +268,37 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.knowledge_revisions(tenant_id,project_id,namespace_id,knowledge_id,version)
         )""",
     )),
+    Migration(8, (
+        """CREATE TABLE uai_persistence.artifacts (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            artifact_id TEXT COLLATE "C" NOT NULL, author TEXT COLLATE "C" NOT NULL,
+            title TEXT NOT NULL, content BYTEA NOT NULL CHECK(octet_length(content) BETWEEN 1 AND 1048576),
+            content_hash TEXT COLLATE "C" NOT NULL, created_at TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,artifact_id),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE INDEX artifacts_recent ON uai_persistence.artifacts
+            (tenant_id,project_id,created_at DESC,artifact_id DESC)""",
+        """CREATE TABLE uai_persistence.handoffs (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            handoff_id TEXT COLLATE "C" NOT NULL, author TEXT COLLATE "C" NOT NULL,
+            summary TEXT NOT NULL, instructions TEXT NOT NULL,
+            created_at TEXT COLLATE "C" NOT NULL, binding_hash TEXT COLLATE "C" NOT NULL,
+            PRIMARY KEY(tenant_id,project_id,handoff_id),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE INDEX handoffs_recent ON uai_persistence.handoffs
+            (tenant_id,project_id,created_at DESC,handoff_id DESC)""",
+        """CREATE TABLE uai_persistence.handoff_context_refs (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            handoff_id TEXT COLLATE "C" NOT NULL, position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 99),
+            context_id TEXT COLLATE "C" NOT NULL, version BIGINT NOT NULL CHECK(version>0),
+            PRIMARY KEY(tenant_id,project_id,handoff_id,position),
+            UNIQUE(tenant_id,project_id,handoff_id,context_id,version),
+            FOREIGN KEY(tenant_id,project_id,handoff_id)
+                REFERENCES uai_persistence.handoffs(tenant_id,project_id,handoff_id),
+            FOREIGN KEY(tenant_id,project_id,context_id,version)
+                REFERENCES uai_persistence.context_revisions(tenant_id,project_id,context_id,version)
+        )""",
+    )),
 )
