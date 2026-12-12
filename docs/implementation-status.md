@@ -112,3 +112,5 @@ Enterprise deployment and compliance claims require actual infrastructure, opera
 ## Proposed knowledge-base extension
 
 See [federated knowledge bases](federated-knowledge-roadmap.md) for separate authenticated tool-private and shared project knowledge, approved promotion and revocation. This is a proposed extension, not implemented functionality or a change to the original 82-task completion count.
+
+KB.01: [Local knowledge namespace foundation](kb01-namespace-foundation.md) added. Separate private/shared namespaces, dedicated service principals, scoped grants and immutable revisions are implemented at the trusted store layer; no MCP/API exposure or real-host acceptance yet. The original 82-task denominator remains unchanged.
