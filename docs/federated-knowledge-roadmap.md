@@ -112,3 +112,5 @@ Existing evidence: [semantic memory](semantic-memory.md),
 ## Implementation evidence
 
 KB.01: [local namespace foundation](kb01-namespace-foundation.md) adds dedicated service-principal bindings, explicit shared grants, immutable revisions and scoped audit. Transport integration, native provider memory, promotion and semantic indexing remain pending.
+
+KB.02: [knowledge retrieval and transport integration](kb02-knowledge-retrieval.md) adds authorized discovery, literal metadata search, history, get, publish and update on stdio, HTTP MCP and REST. Independent products, promotion and semantic indexing remain pending.

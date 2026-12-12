@@ -39,6 +39,9 @@ _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9._~+/-]+=*)\Z")
 _STATE_KEY = "uai_verified_identity"
 _TOOL_SCOPES = {
     "project_list": "project.read", "application_check_in": "application.connect",
+    "knowledge_namespaces": "knowledge.read", "knowledge_search": "knowledge.read",
+    "knowledge_get": "knowledge.read", "knowledge_history": "knowledge.read",
+    "knowledge_publish": "knowledge.write", "knowledge_update": "knowledge.write",
     "context_get": "context.read", "context_list_page": "context.read", "context_search": "context.read", "context_search_page": "context.read",
     "context_publish": "context.write", "context_semantic_index": "context.write", "context_semantic_search": "context.read",
     "artifact_get": "artifact.read", "artifact_list": "artifact.read", "artifact_publish": "artifact.write",
@@ -314,6 +317,9 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
             raise ValueError("Access denied")
         return bound[0]
 
+    from .knowledge_transport import register_remote
+    register_remote(server, store, identity)
+
     @server.tool(structured_output=True)
     async def project_list(ctx: Context, limit: Annotated[int, Strict()] = 100,
                            after: str | None = None) -> dict[str, Any]:
@@ -506,7 +512,8 @@ def create_remote_app(store: ContextStore, identities: IdentityMap, verifier: To
                              "bearer_methods_supported": ["header"],
                              "scopes_supported": list(dict.fromkeys([base_scope, "project.read", "context.read", "context.write",
                                                                      "artifact.read", "artifact.write",
-                                                                     "handoff.read", "handoff.write", "application.connect"]))},
+                                                                     "handoff.read", "handoff.write", "application.connect",
+                                                                      "knowledge.read", "knowledge.write"]))},
                             headers=headers)
 
     app.routes.insert(0, Route(metadata_path, endpoint=metadata, methods=["GET"]))

@@ -386,7 +386,7 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json(), {"resource": "https://mcp.example/mcp",
                 "authorization_servers": ["https://issuer.example"], "bearer_methods_supported": ["header"],
                 "scopes_supported": ["mcp", "project.read", "context.read", "context.write", "artifact.read", "artifact.write",
-                                     "handoff.read", "handoff.write", "application.connect"]})
+                                     "handoff.read", "handoff.write", "application.connect", "knowledge.read", "knowledge.write"]})
             self.assertEqual(self.calls, [])
             self.assertNotIn("test-secret", response.text)
             self.assertEqual((await client.get(path, headers={"Host": "evil.example"})).status_code, 421)
