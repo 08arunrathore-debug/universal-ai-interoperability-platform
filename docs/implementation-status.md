@@ -132,3 +132,5 @@ KB.08 partial: [Optional organization collections](kb08-organization-knowledge.m
 PostgreSQL persistence foundation (partial): [isolated versioned PostgreSQL schema and transaction boundaries](phase3-postgresql-persistence.md) adds native project/identity/policy/context/audit DDL, locked CAS migration ledger, and extracted unchanged SQLite connection helper. No application backend switch, imported data, reviewed driver lock or live PostgreSQL acceptance yet.
 
 PostgreSQL runtime role (partial): [fixed operator-only context runtime privilege profile](phase3-postgresql-runtime-role.md) adds read-only grant planning, explicit transactional grants and fail-closed privilege inspection. No live role acceptance, tenant isolation or application backend switch.
+
+PostgreSQL authorization (partial): [transaction-local context authorization](phase3-postgresql-authorization.md) adds current membership, suspension, archival, project RBAC/ABAC, context labels and bounded publication DLP checks using the version-2 schema. SQL-shaped fixtures only; no context CRUD, policy mutation, API switch, RLS or live server acceptance.
