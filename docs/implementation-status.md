@@ -126,3 +126,5 @@ KB.05: [Explicit ingestion and retention](kb05-knowledge-lifecycle.md) adds loca
 KB.06: [Knowledge workspace](kb06-knowledge-dashboard.md) adds shared/private UI, exact revision review, publishing, explicit ingestion, semantic controls and metadata-only review queue. No live browser/product acceptance or destructive browser retention operations.
 
 KB.07 partial: [Knowledge acceptance harness](kb07-knowledge-acceptance.md) verifies synthetic independent SDK principals, pinned sharing and revocation, and a disposable offline SQLite snapshot. No actual product or production PostgreSQL/pgvector acceptance claim.
+
+KB.08 partial: [Optional organization collections](kb08-organization-knowledge.md) implements local source-bound cross-project reads with explicit grants and revocation. No private promotion re-export, cross-tenant access, physical residency or production governance claim.

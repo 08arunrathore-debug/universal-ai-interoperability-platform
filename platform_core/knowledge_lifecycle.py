@@ -213,7 +213,13 @@ class KnowledgeLifecycle:
                 WHERE p.tenant_id=knowledge_vectors.tenant_id AND p.project_id=knowledge_vectors.project_id
                 AND p.target_namespace=knowledge_vectors.namespace_id AND p.promotion_id=knowledge_vectors.knowledge_id
                 AND p.source_namespace=? AND p.source_id=?))""",(*key,ident,namespace,ident)).fetchone()[0]
+            org_count=db.execute("""SELECT count(*) FROM organization_exports e JOIN organization_collections c
+                USING(tenant_id,project_id,collection_id) WHERE e.tenant_id=? AND e.project_id=?
+                AND c.namespace_id=? AND e.source_id=?""",(*key,ident)).fetchone()[0]
             if execute:
+                db.execute("""DELETE FROM organization_exports WHERE tenant_id=? AND project_id=? AND source_id=?
+                    AND collection_id IN (SELECT collection_id FROM organization_collections
+                    WHERE tenant_id=? AND project_id=? AND namespace_id=?)""",(*key[:2],ident,*key))
                 for ref in refs:
                     target=(*key[:2],ref["target_namespace"])
                     db.execute("DELETE FROM knowledge_vectors WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",(*target,ref["promotion_id"]))
@@ -227,4 +233,4 @@ class KnowledgeLifecycle:
                 db.execute("UPDATE knowledge_retention SET purged=1,revision=revision+1 WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",(*key,ident))
                 self.kb._audit(db,key,"knowledge-operator","knowledge.purged",ident,expected_revision+1)
             return {"executed":execute,"revisions":len(revisions),"promotions":len(refs),"vectors":vectors,
-                    "revision":expected_revision+int(execute)}
+                    "revision":expected_revision+int(execute),"organization_exports":org_count}
