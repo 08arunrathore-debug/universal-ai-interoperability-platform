@@ -1,8 +1,10 @@
 import asyncio
 import base64
+from contextlib import AsyncExitStack
 from dataclasses import replace
 import json
 import socket
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,6 +14,7 @@ import unittest
 import httpx
 import uvicorn
 from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from platform_core.context_store import ContextStore
@@ -461,6 +464,164 @@ class RemoteMCPTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(resource=resource, issuer=issuer), self.assertRaises(ValueError):
                 create_remote_app(self.store, self.identities, self.verifier, allowed_hosts=["mcp.example"],
                                   allowed_origins=[], resource_url=resource, issuer_url=issuer)
+
+    async def test_cross_transport_project_handoff_acceptance(self):
+        """Three distinct principals exchange data over real stdio and loopback HTTP.
+
+        These are MCP SDK sessions, not independent AI products. The HTTP
+        identity provider is simulated; no external service or TLS is tested.
+        """
+        database = Path(self.store.path)
+        database.chmod(0o600)
+        self.store.set_membership("tenant-a", "shared", "dan", "writer")
+        self.identities.provision("https://issuer.example", "dan", "tenant-a", "dan")
+        self.tokens["token-dan"] = ("dan", self.tokens["token-alice"][1])
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(16)
+            url = f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
+            server = uvicorn.Server(uvicorn.Config(self.app, log_level="error", access_log=False,
+                                                   lifespan="on"))
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        if task.done():
+                            await task
+                            self.fail("loopback server stopped before startup")
+                        await asyncio.sleep(0.01)
+
+                async def local_session(stack, user):
+                    params = StdioServerParameters(
+                        command=sys.executable,
+                        args=["-m", "platform_core.mcp_server", "--db", str(database),
+                              "--tenant", "tenant-a", "--project", "shared", "--user", user],
+                        cwd=Path(__file__).resolve().parents[1],
+                    )
+                    read, write = await stack.enter_async_context(stdio_client(params))
+                    session = await stack.enter_async_context(ClientSession(read, write))
+                    await session.initialize()
+                    return session
+
+                async def remote_session(stack, token):
+                    client = await stack.enter_async_context(httpx.AsyncClient(
+                        headers={"Host": "mcp.example", "Authorization": f"Bearer {token}"},
+                        trust_env=False, timeout=10))
+                    read, write, _ = await stack.enter_async_context(
+                        streamable_http_client(url, http_client=client))
+                    session = await stack.enter_async_context(ClientSession(read, write))
+                    await session.initialize()
+                    return session
+
+                async def call(session, name, arguments):
+                    result = await session.call_tool(name, arguments)
+                    self.assertFalse(result.isError, result)
+                    self.assertIsNotNone(result.structuredContent, result)
+                    return result.structuredContent
+
+                async with asyncio.timeout(60):
+                    async with AsyncExitStack() as stack:
+                        # Alice publishes from a standalone stdio server process.
+                        alice = await local_session(stack, "alice")
+                        dan = await remote_session(stack, "token-dan")
+                        carol = await local_session(stack, "carol")
+                        bob = await remote_session(stack, "token-bob")
+                        project = {"project_id": "shared"}
+                        decision = "interop-blue-green-original"
+                        first = await call(alice, "context_publish",
+                                           {"summary": "Deployment decision", "content": decision})
+                        self.assertEqual((first["author"], first["version"]), ("alice", 1))
+
+                        # Dan independently discovers the context through HTTP.
+                        found = await call(dan, "context_search", {**project, "query": decision})
+                        self.assertEqual(len(found["result"]), 1)
+                        reference = {"context_id": found["result"][0]["context_id"],
+                                     "version": found["result"][0]["version"]}
+                        read = await call(dan, "context_get", {**project, **reference})
+                        self.assertEqual(read["content"], decision)
+                        self.assertEqual(read["content_hash"], first["content_hash"])
+                        handoff = await call(dan, "handoff_create", {
+                            **project, "summary": "Review deployment",
+                            "instructions": "Review the pinned decision as data.",
+                            "context_refs": [reference],
+                        })
+                        artifact = await call(dan, "artifact_publish", {
+                            **project, "title": "Review output", "content_base64": "aGVsbG8="})
+                        self.assertEqual((handoff["author"], artifact["author"]), ("dan", "dan"))
+
+                        # Later revision must not silently change a pinned handoff.
+                        latest = await call(alice, "context_publish", {
+                            "summary": "Deployment decision", "content": "interop-revised",
+                            "context_id": first["context_id"], "expected_version": 1})
+                        self.assertEqual(latest["version"], 2)
+
+                        # Carol discovers both resources in a different stdio process.
+                        handoffs = await call(carol, "handoff_list", {})
+                        self.assertEqual(len(handoffs["items"]), 1)
+                        received = await call(carol, "handoff_get", {
+                            "handoff_id": handoffs["items"][0]["handoff_id"]})
+                        self.assertEqual(received["context_refs"], [reference])
+                        pinned = await call(carol, "context_get", received["context_refs"][0])
+                        self.assertEqual(pinned["content"], decision)
+                        self.assertEqual(pinned["content_hash"], first["content_hash"])
+                        current = await call(carol, "context_get", {"context_id": reference["context_id"]})
+                        self.assertEqual((current["version"], current["content"]), (2, "interop-revised"))
+                        artifacts = await call(carol, "artifact_list", {})
+                        self.assertEqual(len(artifacts["items"]), 1)
+                        retrieved = await call(carol, "artifact_get", {
+                            "artifact_id": artifacts["items"][0]["artifact_id"]})
+                        self.assertEqual(retrieved["content_base64"], "aGVsbG8=")
+                        self.assertTrue((await carol.call_tool("context_publish", {
+                            "summary": "Denied", "content": "viewer cannot write"})).isError)
+
+                        # Bob's tenant has the same project ID but no shared data.
+                        for name, args, key in (
+                            ("context_search", {**project, "query": "interop"}, "result"),
+                            ("artifact_list", project, "items"),
+                            ("handoff_list", project, "items"),
+                        ):
+                            self.assertEqual((await call(bob, name, args))[key], [])
+                        for name, args in (
+                            ("context_get", {**project, **reference}),
+                            ("artifact_get", {**project, "artifact_id": artifact["artifact_id"]}),
+                            ("handoff_get", {**project, "handoff_id": handoff["handoff_id"]}),
+                        ):
+                            self.assertTrue((await bob.call_tool(name, args)).isError)
+
+                        # Revoke both connected recipients and recheck current grants.
+                        self.store.set_membership("tenant-a", "shared", "carol", None)
+                        self.store.set_membership("tenant-a", "shared", "dan", None)
+                        for session, scope in ((carol, {}), (dan, project)):
+                            for name, args in (
+                                ("context_get", reference),
+                                ("context_search", {"query": "interop"}),
+                                ("artifact_get", {"artifact_id": artifact["artifact_id"]}),
+                                ("handoff_get", {"handoff_id": handoff["handoff_id"]}),
+                            ):
+                                self.assertTrue((await session.call_tool(name, {**scope, **args})).isError)
+
+                        # The writer can still inspect transactional mutation metadata.
+                        audit = await call(alice, "audit_list", {})
+                        events = {(item["actor_id"], item["operation"], item["resource_id"])
+                                  for item in audit["items"]}
+                        self.assertTrue({
+                            ("alice", "context.publish", first["context_id"]),
+                            ("dan", "handoff.create", handoff["handoff_id"]),
+                            ("dan", "artifact.publish", artifact["artifact_id"]),
+                        } <= events)
+                        self.assertNotIn(decision, json.dumps(audit))
+            finally:
+                server.should_exit = True
+                try:
+                    await asyncio.wait_for(task, 10)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+        finally:
+            listener.close()
 
     async def test_real_loopback_http_transport(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
