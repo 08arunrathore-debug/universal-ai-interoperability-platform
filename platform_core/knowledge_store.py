@@ -101,6 +101,13 @@ class KnowledgeStore:
                     PRIMARY KEY(tenant_id,project_id,target_namespace,principal_id),
                     FOREIGN KEY(tenant_id,project_id,target_namespace) REFERENCES knowledge_namespaces(tenant_id,project_id,namespace_id)
                 );
+                CREATE TABLE IF NOT EXISTS knowledge_vectors (
+                    tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, namespace_id TEXT NOT NULL,
+                    knowledge_id TEXT NOT NULL, version INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                    binding TEXT NOT NULL, chunk_index INTEGER NOT NULL, vector TEXT NOT NULL,
+                    PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id,fingerprint,chunk_index),
+                    FOREIGN KEY(tenant_id,project_id,namespace_id) REFERENCES knowledge_namespaces(tenant_id,project_id,namespace_id)
+                );
             """)
 
     @staticmethod
@@ -207,6 +214,11 @@ class KnowledgeStore:
                 (*key, expected_revision))
             if result.rowcount != 1:
                 raise Conflict("namespace revision changed or unavailable")
+            db.execute("DELETE FROM knowledge_vectors WHERE tenant_id=? AND project_id=? AND namespace_id=?", key)
+            db.execute("""DELETE FROM knowledge_vectors WHERE tenant_id=? AND project_id=?
+                AND EXISTS (SELECT 1 FROM knowledge_promotions p WHERE p.tenant_id=knowledge_vectors.tenant_id
+                AND p.project_id=knowledge_vectors.project_id AND p.target_namespace=knowledge_vectors.namespace_id
+                AND p.promotion_id=knowledge_vectors.knowledge_id AND p.source_namespace=?)""",key)
             self._audit(db, key, "knowledge-operator", "namespace.revoke", namespace, expected_revision+1)
             return expected_revision+1
 
@@ -277,6 +289,8 @@ class KnowledgeStore:
             db.execute("INSERT INTO knowledge_revisions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                        (*key, knowledge_id, version, principal.user_id, title, content, _digest(content),
                         _now(), request_key, request_hash))
+            db.execute("DELETE FROM knowledge_vectors WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",
+                       (*key,knowledge_id))
             self._audit(db, key, principal.user_id, "knowledge.publish", knowledge_id, version)
             row = db.execute("""SELECT * FROM knowledge_revisions WHERE tenant_id=? AND project_id=?
                 AND namespace_id=? AND knowledge_id=? AND version=?""", (*key, knowledge_id, version)).fetchone()
@@ -553,6 +567,8 @@ class KnowledgeStore:
                 raise Conflict("promotion state changed")
             db.execute("""UPDATE knowledge_promotions SET status='revoked',revision=revision+1
                 WHERE tenant_id=? AND project_id=? AND target_namespace=? AND promotion_id=?""",(*key,promotion_id))
+            db.execute("DELETE FROM knowledge_vectors WHERE tenant_id=? AND project_id=? AND namespace_id=? AND knowledge_id=?",
+                       (*key,promotion_id))
             self._audit(db,key,principal.user_id,"promotion.revoked",promotion_id,expected_revision+1)
             return self._promotion_result(self._promotion(db,key,promotion_id))
 

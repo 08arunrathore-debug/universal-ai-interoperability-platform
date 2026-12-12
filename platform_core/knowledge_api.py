@@ -50,7 +50,14 @@ class PromotionRevoke(BaseModel):
     expected_revision: Annotated[int, Strict()]
 
 
-def register_knowledge_routes(app, store, principal_for):
+class KnowledgeSemanticSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str
+    limit: Annotated[int, Strict()] = 10
+    mode: str = "semantic"
+
+
+def register_knowledge_routes(app, store, principal_for, *, semantic=None):
     kb = KnowledgeStore(store)
     root = "/v1/projects/{project_id}/knowledge"
     ns = root + "/{namespace_id}"
@@ -135,3 +142,20 @@ def register_knowledge_routes(app, store, principal_for):
                                body: PromotionRevoke, authorization: list[str] | None = Header(default=None)):
         return await call(authorization,"knowledge.share",kb.revoke_promotion,project_id,namespace_id,
                           promotion_id,expected_revision=body.expected_revision)
+
+    @app.post(ns + "/semantic-index/{knowledge_id}")
+    async def knowledge_semantic_index(project_id: str, namespace_id: str, knowledge_id: str,
+                                       authorization: list[str] | None = Header(default=None)):
+        if semantic is None:
+            await principal_for(authorization,"knowledge.write")
+            raise HTTPException(503,"Knowledge semantic memory is not configured")
+        return await call(authorization,"knowledge.write",semantic.index,project_id,namespace_id,knowledge_id)
+
+    @app.post(ns + "/semantic-search")
+    async def knowledge_semantic_search(project_id: str, namespace_id: str, body: KnowledgeSemanticSearch,
+                                        authorization: list[str] | None = Header(default=None)):
+        if semantic is None:
+            await principal_for(authorization,"knowledge.read")
+            raise HTTPException(503,"Knowledge semantic memory is not configured")
+        return await call(authorization,"knowledge.read",semantic.search,project_id,namespace_id,
+                          body.query,limit=body.limit,mode=body.mode)
