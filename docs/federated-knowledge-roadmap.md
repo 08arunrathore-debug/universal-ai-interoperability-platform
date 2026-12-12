@@ -122,3 +122,5 @@ KB.04: [namespace-aware semantic retrieval](kb04-knowledge-semantic.md) adds exp
 KB.05: [explicit source-bound ingestion and retention](kb05-knowledge-lifecycle.md) adds private context/handoff/task imports, live dependency checks and operator-only expiry/purge with holds and vector/reference cleanup. Transport ingestion, dashboard, full derived lineage and physical erasure remain outstanding.
 
 KB.06: [knowledge workspace](kb06-knowledge-dashboard.md) integrates authorized browse, revision inspection, local indexing, explicit REST ingestion and review queue into /setup. Retention mutation and provisioning remain trusted local operator tasks; live browser and host acceptance remain pending.
+
+KB.07 (partial): [synthetic host acceptance and snapshot drill](kb07-knowledge-acceptance.md) adds separate service identities, operator-approved sharing, cross-tool SDK exchange/denial coverage and offline SQLite backup evidence. Actual AI hosts, pgvector and production recovery/load acceptance remain unverified.
