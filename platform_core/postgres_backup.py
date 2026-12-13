@@ -73,9 +73,11 @@ class PostgresArchiveTools:
         except (OSError, subprocess.SubprocessError):
             raise RecoveryError("PostgreSQL archive command failed or outcome unknown") from None
 
-    def dump(self, target, archive):
+    def dump(self, target, archive, version):
+        # Schema-scoped dumps do not automatically include extension dependencies.
+        extension = ["--extension=vector"] if version >= 9 else []
         self._run(self._dump, ["--format=custom", "--schema=uai_persistence",
-                               "--no-owner", "--no-privileges", "--no-tablespaces",
+                               *extension, "--no-owner", "--no-privileges", "--no-tablespaces",
                                "--file=" + str(archive)], target)
 
     def restore(self, target, archive):
@@ -205,7 +207,7 @@ def backup(database, destination, key, *, expected_version, tools, writers_fence
         with tempfile.TemporaryDirectory(prefix="uai-pg-backup-", dir=destination.parent) as tmp:
             archive = _private_file(Path(tmp) / "archive")
             sealed = _private_file(Path(tmp) / "sealed")
-            tools.dump(database.target, archive)
+            tools.dump(database.target, archive, before.version)
             verify_manifest(database, before, key=manifest_key, max_rows=max_rows)
             _seal(archive, sealed, {"source": database.target.database,
                                    "version": before.version, "major": before.server_major,
