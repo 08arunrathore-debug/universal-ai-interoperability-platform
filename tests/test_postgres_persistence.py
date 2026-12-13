@@ -998,6 +998,57 @@ class RealPostgresTests(unittest.TestCase):
                 restore_fenced(held,sealed,key,tools=tools,isolated=True)
             with self.assertRaisesRegex(RecoveryError,"held restore"):
                 backup_fenced(held,Path(tmp)/"held.enc",key,tools=tools,writers_fenced=True)
+            # A fresh target-specific release is required even if the archive
+            # carries a previously valid release receipt.
+            from platform_core.postgres_held_recovery_release import release_held
+            fresh_evidence=ReleaseEvidence("operator-ci","reviewer-ci","d"*64,"e"*64,"f"*64)
+            kwargs={"source_database":restored.target.database,"isolated":True,"consent":True}
+            with self.assertRaises(ValueError):
+                release_held(held,clone,fenced,key,fresh_evidence,
+                    source_database=restored.target.database,isolated=True)
+            with self.assertRaises(RecoveryError):
+                release_held(held,clone,fenced,b"x"*32,fresh_evidence,**kwargs)
+            with self.assertRaisesRegex(RecoveryError,"fresh target-specific evidence"):
+                release_held(held,clone,fenced,key,evidence,**kwargs)
+            with held.transaction(read_only=True) as conn:
+                self.assertIsNotNone(conn.execute(
+                    "SELECT pg_catalog.to_regnamespace('uai_recovery_hold')").fetchone()[0])
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.memberships").fetchone()[0],1)
+                old_receipt=conn.execute("SELECT manifest_digest FROM uai_recovery_fence.release_receipt").fetchone()[0]
+                old_history=conn.execute("""SELECT event_id,operation,resource_id
+                    FROM uai_persistence.audit_events WHERE tenant_id='t' AND project_id='p'
+                    ORDER BY seq""").fetchall()
+            released=release_held(held,clone,fenced,key,fresh_evidence,**kwargs)
+            self.assertTrue(released["hold_removed"])
+            self.assertEqual(released["newly_fenced_projects"],1)
+            self.assertEqual(released["memberships_removed"],1)
+            self.assertFalse(released["production_activated"])
+            self.assertFalse(released["connect_granted"])
+            self.assertFalse(released["historical_projects_released"])
+            with held.transaction(read_only=True) as conn:
+                self.assertIsNone(conn.execute(
+                    "SELECT pg_catalog.to_regnamespace('uai_recovery_hold')").fetchone()[0])
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_recovery_fence.historical_projects").fetchone()[0],2)
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.memberships").fetchone()[0],0)
+                self.assertNotEqual(conn.execute("SELECT manifest_digest FROM uai_recovery_fence.release_receipt").fetchone()[0],old_receipt)
+                self.assertEqual(conn.execute("""SELECT event_id,operation,resource_id
+                    FROM uai_persistence.audit_events WHERE tenant_id='t' AND project_id='p'
+                    ORDER BY seq""").fetchall(),old_history)
+                self.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_context',current_database(),'CONNECT')").fetchone()[0])
+                self.assertEqual(_verify_release_gate(conn),len(_SCOPED))
+            for project in ("p","fresh-ci"):
+                with self.assertRaises(psycopg.Error):
+                    with held.transaction() as conn:
+                        conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,'writer','writer')",(project,))
+            with self.assertRaises(RecoveryError):
+                release_held(held,clone,fenced,key,fresh_evidence,**kwargs)
+            with held.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.projects VALUES ('t','third-ci')")
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','third-ci','fresh-user','writer')")
+            self.assertTrue(ContextRuntimeRole(held,"uai_ci_context").configure(execute=True)["executed"])
+            third=backup_fenced(held,Path(tmp)/"third.enc",key,tools=tools,writers_fenced=True)
+            self.assertNotEqual(third.fence_digest,fenced.fence_digest)
+            print("Native PostgreSQL fresh-evidence held restore release and expanded replay fences verified")
         print("Native PostgreSQL fence-aware encrypted backup/restore and durable offline hold verified")
 
 

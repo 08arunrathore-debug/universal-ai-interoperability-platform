@@ -53,42 +53,47 @@ def capture_manifest(database, *, expected_version, key, max_rows=100000):
         raise ValueError("bounded row limit required")
     try:
         with database.transaction(read_only=True) as conn:
-            if SchemaMigrator._ledger(conn) != expected_version:
-                raise RecoveryVerificationError("schema version mismatch")
-            # Never silently fingerprint only the rows visible under RLS.
-            conn.execute("SET LOCAL row_security = off")
-            conn.execute("SET LOCAL TimeZone = 'UTC'")
-            conn.execute("SET LOCAL DateStyle = 'ISO, YMD'")
-            conn.execute("SET LOCAL IntervalStyle = 'iso_8601'")
-            conn.execute("SET LOCAL extra_float_digits = 3")
-            conn.execute("SET LOCAL bytea_output = 'hex'")
-            major = conn.info.server_version // 10000
-            digest = hmac.new(key, b"uai-postgres-logical-manifest-v1\0", hashlib.sha256)
-            digest.update(f"{expected_version}:{major}\n".encode("ascii"))
-            remaining = max_rows
-            for table in _tables(expected_version):
-                # Identifiers are drawn only from reviewed migration constants.
-                rows = conn.execute(
-                    "SELECT pg_catalog.sha256(pg_catalog.convert_to("
-                    "pg_catalog.to_jsonb(t)::text, 'UTF8')) AS row_digest FROM "
-                    + table + " AS t ORDER BY row_digest LIMIT %s",
-                    (remaining + 1,),
-                ).fetchall()
-                if len(rows) > remaining:
-                    raise RecoveryVerificationError("recovery verification row limit exceeded")
-                digest.update(table.encode("ascii") + b"\0")
-                digest.update(len(rows).to_bytes(8, "big"))
-                for row in rows:
-                    if len(row) != 1 or not isinstance(row[0], (bytes, memoryview)) or len(row[0]) != 32:
-                        raise RecoveryVerificationError("invalid recovery row digest")
-                    digest.update(row[0])
-                remaining -= len(rows)
-            manifest = RecoveryManifest(expected_version, major, digest.hexdigest())
-        return manifest
+            return _capture_connection(conn,expected_version,key,max_rows)
     except RecoveryVerificationError:
         raise
     except Exception:
         raise RecoveryVerificationError("PostgreSQL recovery verification failed") from None
+
+
+def _capture_connection(conn, expected_version, key, max_rows):
+    """Internal snapshot helper for an already isolated operator transaction."""
+    if SchemaMigrator._ledger(conn) != expected_version:
+        raise RecoveryVerificationError("schema version mismatch")
+    # Never silently fingerprint only the rows visible under RLS.
+    conn.execute("SET LOCAL row_security = off")
+    conn.execute("SET LOCAL TimeZone = 'UTC'")
+    conn.execute("SET LOCAL DateStyle = 'ISO, YMD'")
+    conn.execute("SET LOCAL IntervalStyle = 'iso_8601'")
+    conn.execute("SET LOCAL extra_float_digits = 3")
+    conn.execute("SET LOCAL bytea_output = 'hex'")
+    major = conn.info.server_version // 10000
+    digest = hmac.new(key, b"uai-postgres-logical-manifest-v1\0", hashlib.sha256)
+    digest.update(f"{expected_version}:{major}\n".encode("ascii"))
+    remaining = max_rows
+    for table in _tables(expected_version):
+        # Identifiers are drawn only from reviewed migration constants.
+        rows = conn.execute(
+            "SELECT pg_catalog.sha256(pg_catalog.convert_to("
+            "pg_catalog.to_jsonb(t)::text, 'UTF8')) AS row_digest FROM "
+            + table + " AS t ORDER BY row_digest LIMIT %s",
+            (remaining + 1,),
+        ).fetchall()
+        if len(rows) > remaining:
+            raise RecoveryVerificationError("recovery verification row limit exceeded")
+        digest.update(table.encode("ascii") + b"\0")
+        digest.update(len(rows).to_bytes(8, "big"))
+        for row in rows:
+            if len(row) != 1 or not isinstance(row[0], (bytes, memoryview)) or len(row[0]) != 32:
+                raise RecoveryVerificationError("invalid recovery row digest")
+            digest.update(row[0])
+        remaining -= len(rows)
+    manifest = RecoveryManifest(expected_version, major, digest.hexdigest())
+    return manifest
 
 
 def verify_manifest(database, manifest, *, key, max_rows=100000):
