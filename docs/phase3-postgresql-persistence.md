@@ -223,3 +223,44 @@ runtime CONNECT. CI uses no production data. Scheduled/off-host backup,
 PITR, sequence/privilege reconciliation, migration rehearsal, durable
 recovery fencing, key escrow/rotation and measured disaster drills remain
 pending.
+
+## Offline migration rollback rehearsal
+
+The operator-only `platform_core.postgres_migration_rehearsal.rehearse` helper
+requires a distinct isolated clone, an authenticated logical baseline from
+the encrypted backup, the same independently protected backup key, and at
+least one pending bundled migration. Do not point it at an active database.
+Verify the actual endpoint identity separately; name inequality is not a
+substitute for fencing. Keep the source and clone fenced throughout and
+prevent privileged/inherited connections. Example:
+
+```python
+from platform_core.postgres_migration_rehearsal import rehearse
+
+# Restore a supported older-version encrypted archive to an isolated clone.
+# manifest is the result of restore() and backup_key is the same protected key.
+report = rehearse(clone, manifest, backup_key,
+                  source_database="original_db", isolated=True)
+# Report confirms the rehearsal rolled back, not that production was upgraded.
+```
+
+The helper verifies owner-only direct CONNECT privileges, no other sessions,
+the same PostgreSQL major version, absence of unexpected future bundled
+relations and the authenticated baseline. It runs the normal migration DDL
+and ledger verification inside one transaction under the same migration
+advisory lock. A private sentinel forces transaction rollback. A fresh
+transaction must observe the original ledger, absence of future relations and
+the same logical row manifest before a success report is returned.
+No arbitrary SQL, automatic retry, production upgrade, downgrade or cutover.
+A rejected rehearsal or connection loss is not permission to retry blindly;
+keep the clone isolated and inspect it.
+
+The manifest does not cover sequences, arbitrary schema objects, privilege
+drift, external systems or physical state. This helper is not a complete
+rollback guarantee for future migrations with nontransactional/external
+effects; such migrations require independent review and acceptance.
+Five fixture regressions and an actual disposable v17-to-v18 PostgreSQL
+rehearsal followed by a normal committed migration are included in CI.
+Production-sized restore/rehearsal, full schema/sequence/grant reconciliation,
+quarantine of historical execution state, and measured recovery drills
+remain pending.

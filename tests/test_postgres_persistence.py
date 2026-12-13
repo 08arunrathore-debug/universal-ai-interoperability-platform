@@ -764,6 +764,36 @@ class RealPostgresTests(unittest.TestCase):
                 restore(restored, sealed, key, tools=tools, isolated=True)
             print("Native PostgreSQL encrypted dump/restore and logical manifest verified")
 
+        # Build an authentic older schema in another disposable CI database.
+        # Rehearse the pending migration and verify that the old rows and
+        # ledger survive rollback; then prove the normal commit still works.
+        from unittest.mock import patch
+        from platform_core.postgres_backup import _keys
+        from platform_core.postgres_recovery_verification import capture_manifest
+        from platform_core.postgres_migration_rehearsal import rehearse
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE DATABASE uai_ci_rehearsal TEMPLATE template0")
+            conn.execute("REVOKE CONNECT ON DATABASE uai_ci_rehearsal FROM PUBLIC")
+        clone = PostgresDatabase(PostgresTarget("uai_ci_rehearsal", "uai_ci_owner"),
+            lambda: psycopg.connect(make_conninfo(dsn, dbname="uai_ci_rehearsal"), autocommit=True))
+        with patch("platform_core.postgres_persistence.MIGRATIONS", MIGRATIONS[:17]):
+            SchemaMigrator(clone).migrate(expected_version=0, execute=True)
+        with clone.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('rehearsal-ci','preserved')")
+        key = os.urandom(32)
+        baseline = capture_manifest(clone, expected_version=17, key=_keys(key)[1])
+        report = rehearse(clone, baseline, key, source_database="uai_ci_test", isolated=True)
+        self.assertEqual(report["rehearsed"], [18])
+        self.assertTrue(report["rolled_back"])
+        self.assertEqual(SchemaMigrator(clone).status()["version"], 17)
+        with clone.transaction(read_only=True) as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT pg_catalog.to_regclass('uai_persistence.knowledge_derived_sources')").fetchone()[0])
+            self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0],1)
+        self.assertEqual(SchemaMigrator(clone).migrate(expected_version=17, execute=True)["version"],18)
+        print("Native PostgreSQL v17 to v18 rollback rehearsal and subsequent migration verified")
+
+
 
 class RecoveryFixtureConnection(Connection):
     def execute(self, sql, params=()):
@@ -849,3 +879,78 @@ class RecoveryManifestTests(unittest.TestCase):
             self.manifest(max_rows=1000001)
         with self.assertRaises(ValueError):
             self.verify(self.db, RecoveryManifest(18, 16, "invalid"), key=self.key)
+
+
+class MigrationRehearsalTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        from platform_core.postgres_backup import _keys
+        from platform_core.postgres_recovery_verification import capture_manifest
+        from platform_core.postgres_migration_rehearsal import rehearse
+        self.rehearse = rehearse
+        self.f = Fixture()
+        self.f.recovery_rows = {"uai_persistence.projects": [b"a"*32]}
+        self.db = PostgresDatabase(PostgresTarget("testdb", "uai"),
+                                   lambda: RecoveryFixtureConnection(self.f))
+        with patch("platform_core.postgres_persistence.MIGRATIONS", MIGRATIONS[:17]):
+            SchemaMigrator(self.db).migrate(expected_version=0, execute=True)
+        self.key = b"k"*32
+        self.manifest = capture_manifest(self.db, expected_version=17, key=_keys(self.key)[1])
+        mock = patch("platform_core.postgres_migration_rehearsal._check_isolated_connection")
+        self.isolation = mock.start()
+        self.addCleanup(mock.stop)
+
+    def run_rehearsal(self):
+        return self.rehearse(self.db, self.manifest, self.key,
+                             source_database="source", isolated=True)
+
+    def test_rehearsal_rolls_back_shared_migration_path(self):
+        original = list(self.f.ledger)
+        tables = set(self.f.tables)
+        rollbacks = self.f.rollbacks
+        report = self.run_rehearsal()
+        self.assertEqual(report, {"baseline_version":17,"target_version":18,
+            "rehearsed":[18],"rolled_back":True,"baseline_verified":True})
+        self.assertEqual(self.f.rollbacks,rollbacks+1)
+        self.assertEqual(self.f.ledger,original)
+        self.assertEqual(self.f.tables,tables)
+        self.assertEqual(self.isolation.call_count,3)
+        self.assertEqual(SchemaMigrator(self.db).migrate(expected_version=17,execute=True)["version"],18)
+
+    def test_failed_migration_and_sanitized_error(self):
+        from platform_core.recovery import RecoveryError
+        self.f.fail = "CREATE TABLE uai_persistence.knowledge_derived_sources"
+        with self.assertRaises(RecoveryError) as caught:
+            self.run_rehearsal()
+        self.assertNotIn("sensitive",str(caught.exception))
+        self.assertEqual(len(self.f.ledger),17)
+
+    def test_wrong_key_and_changed_baseline_fail_before_ddl(self):
+        from platform_core.recovery import RecoveryError
+        self.f.calls.clear()
+        with self.assertRaises(RecoveryError):
+            self.rehearse(self.db,self.manifest,b"x"*32,source_database="source",isolated=True)
+        self.f.recovery_rows["uai_persistence.projects"] = [b"b"*32]
+        with self.assertRaises(RecoveryError):
+            self.run_rehearsal()
+        self.assertFalse(any(sql.startswith("CREATE TABLE") for sql,_ in self.f.calls))
+
+    def test_future_relation_or_open_target_rejected(self):
+        from platform_core.recovery import RecoveryError
+        self.f.tables.add("uai_persistence.knowledge_derived_sources")
+        with self.assertRaises(RecoveryError):
+            self.run_rehearsal()
+        self.f.tables.remove("uai_persistence.knowledge_derived_sources")
+        self.isolation.side_effect=RecoveryError("not isolated")
+        with self.assertRaises(RecoveryError):
+            self.run_rehearsal()
+        self.assertEqual(len(self.f.ledger),17)
+
+    def test_explicit_isolation_distinct_name_and_pending_version(self):
+        from platform_core.postgres_recovery_verification import RecoveryManifest
+        for kwargs in ({"source_database":"source"},{"source_database":"testdb","isolated":True}):
+            with self.assertRaises(ValueError):
+                self.rehearse(self.db,self.manifest,self.key,**kwargs)
+        with self.assertRaises(ValueError):
+            self.rehearse(self.db,RecoveryManifest(18,16,"a"*64),self.key,
+                          source_database="source",isolated=True)
