@@ -71,13 +71,14 @@ class MetricsTests(unittest.TestCase):
                 metrics._bandit_results(response(payload,code),["x"])
 
     def test_radon_empty_inventory_only_for_block_free_source(self):
-        for source in ("x=1", "# comment", "", "if True:\n    x=1"):
-            with self.subTest(source=source):
-                self.assertEqual(metrics._radon_results(response({}),source.split("\n")),[])
-        for source in ("def f():\n    pass", "async def f():\n    pass",
-                       "class C:\n    pass", "def broken("):
-            with self.subTest(source=source),self.assertRaises(metrics.AnalyzerError):
-                metrics._radon_results(response({}),source.split("\n"))
+        for payload in ({},{"review.py":[]}):
+            for source in ("x=1", "# comment", "", "if True:\n    x=1"):
+                with self.subTest(source=source,payload=payload):
+                    self.assertEqual(metrics._radon_results(response(payload),source.split("\n")),[])
+            for source in ("def f():\n    pass", "async def f():\n    pass",
+                           "class C:\n    pass", "def broken("):
+                with self.subTest(source=source,payload=payload),self.assertRaises(metrics.AnalyzerError):
+                    metrics._radon_results(response(payload),source.split("\n"))
 
     def test_invalid_radon_inventory_rejected(self):
         for payload in ({"review.py":{"error":"private"}},{"wrong.py":[]},
