@@ -362,3 +362,61 @@ activation authority. Seven fixture regressions and a disposable PostgreSQL
 test of clean comparison, index/column privilege/sequence drift and explicit
 test-only remediation are included. Production recovery release and historical
 replay fencing remain pending.
+
+## Controlled release gate for new project scopes (version 18)
+
+Recovery does not reopen any historical project. After restoring, quarantining
+and reconciling against an independently migrated reference, an operator may
+install a permanent recovery fence in the owner-only
+`uai_recovery_fence` schema. Keep the original archive and all external
+evidence. Both database endpoints, old hosts and external credentials must
+remain independently fenced. Use a freshly authenticated post-quarantine
+manifest and two distinct operator/reviewer identities. Evidence digests must
+refer to independently reviewed records of old-host fencing, upstream effect
+reconciliation and identity/credential rotation. The code validates receipt
+shape and distinct identifiers, not the authenticity of those external reviews.
+
+```python
+from platform_core.postgres_recovery_release import ReleaseEvidence, arm_release
+
+evidence = ReleaseEvidence(operator_id, reviewer_id, hosts_sha256,
+                           effects_sha256, credentials_sha256)
+report = arm_release(restored, reference, quarantined_manifest, backup_key,
+                     evidence, isolated=True, consent=True)
+assert report["gate_armed"] and not report["production_activated"]
+```
+
+The gate checks reconciliation and the authenticated logical manifest, then
+atomically records historical project keys and a manifest-bound release receipt.
+Owner-only SECURITY DEFINER triggers with fixed search path deny INSERT, UPDATE
+and DELETE touching historical keys on every version-18 project-scoped table.
+ALWAYS-enabled statement triggers reject TRUNCATE. Historical memberships stay
+absent and deny-all policies and disabled deployments remain in place.
+Existing claims, credential uses and pending deliveries remain historical
+records, not runnable instructions. New project scopes may be provisioned only
+under new independently approved identities, credentials and IDs. The runtime
+role grant helper requires the verified receipt, inventory, trigger definitions,
+ACLs and historical authorization fence before issuing any ordinary grants.
+It does not grant database CONNECT or configure production routing. An
+unprivileged runtime must still use application-level authorization; direct
+SQL SELECT on platform tables is not a tenant privacy boundary. Privileged
+owners can change DDL and must remain trusted and independently controlled.
+
+This is a deliberately conservative new-scope release gate, not in-place
+resumption of old projects or automated migration of their data. Do not reuse
+old project IDs, reintroduce old worker credentials or automatically resubmit
+historical requests under new IDs. No upstream outcome is inferred from
+local records. A future release design must address any separately required
+historical read-only export, cross-project data import, cluster-level access
+controls and production cutover. The existing v1 encrypted backup format
+cannot include the fence schema and now refuses a release-gated database
+rather than omit it. Fence-aware backup/restore and successful disaster drills
+are mandatory before production activation; never remove the fence to obtain
+a backup. The new triggers also mean the pre-release clean reference
+comparison is not a post-release schema verification mechanism; use the gate
+verification and independent catalog review.
+
+Tests cover explicit evidence/consent, rejected reconciliation and manifest,
+historical write denial, fresh scope creation, blocked grant on trigger
+tampering and archive refusal. A real disposable PostgreSQL test is included.
+No live release is performed.
