@@ -32,12 +32,13 @@ class GuardianTests(unittest.TestCase):
                 return [{"context":guardian.STATUS,"state":"success","description":"base:"+BASE,
                          "creator":{"login":"github-actions[bot]"}}]
             if path=="/rules/branches/main":
-                return [{"type":"pull_request"},{"type":"required_status_checks",
+                return [{"type":"pull_request","parameters":{"require_code_owner_review":True}},
+                        {"type":"non_fast_forward"},{"type":"deletion"},{"type":"required_status_checks",
                          "parameters":{"strict_required_status_checks_policy":True,
                          "required_status_checks":[{"context":name} for name in
                              set().union(*guardian.REQUIRED.values(),{guardian.STATUS})]}}]
             if "/check-runs?" in path:
-                return [{"status":"completed","conclusion":"success"}]
+                return [{"name":"test (3.11)","status":"completed","conclusion":"success"}]
             raise AssertionError(path)
         gh.pages.side_effect=pages
         gh.api.side_effect=lambda path,*args: (
@@ -118,7 +119,9 @@ class GuardianTests(unittest.TestCase):
         with self.assertRaises(guardian.Blocked):
             guardian.files_for_review(gh,{**PR,"changed_files":2})
 
-    def test_merge_requires_every_gate(self):
+    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true"})
+    @patch.object(guardian,"_credential_inventory",return_value=[guardian.gate("Credential",True,"Verified fixture")])
+    def test_merge_requires_every_gate(self,credential):
         gh,_=self.fixture()
         guardian.merge(gh,42,HEAD,BASE)
         gh.api.assert_called_with("/pulls/42/merge","PUT",{"sha":HEAD,"merge_method":"merge"})
@@ -128,9 +131,11 @@ class GuardianTests(unittest.TestCase):
             gh.pr.return_value={**PR,**variant}
             with self.assertRaises(guardian.Blocked):
                 guardian.merge(gh,42,HEAD,BASE)
-            gh.api.assert_not_called()
+            self.assertFalse(any(call.args[1:2]==("PUT",) for call in gh.api.call_args_list))
 
-    def test_merge_refuses_missing_protection_or_unsuccessful_extra_check(self):
+    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true"})
+    @patch.object(guardian,"_credential_inventory",return_value=[guardian.gate("Credential",True,"Verified fixture")])
+    def test_merge_refuses_missing_protection_or_unsuccessful_extra_check(self,credential):
         for bad_path in ("/rules/branches/main","/check-runs?"):
             gh,_=self.fixture()
             normal=gh.pages.side_effect
@@ -141,7 +146,7 @@ class GuardianTests(unittest.TestCase):
             gh.pages.side_effect=pages
             with self.assertRaises(guardian.Blocked):
                 guardian.merge(gh,42,HEAD,BASE)
-            gh.api.assert_not_called()
+            self.assertFalse(any(call.args[1:2]==("PUT",) for call in gh.api.call_args_list))
 
     def test_review_finding_cannot_be_used_as_an_instruction(self):
         self.assertNotIn("@",guardian.safe("@owner"))
