@@ -169,29 +169,35 @@ def _open_archive(source, plain, archive, key):
     return meta
 
 
+def _check_isolated_connection(conn, major, *, require_empty):
+    """Check direct database isolation; inherited/privileged access is operator-fenced."""
+    if conn.info.server_version // 10000 != major:
+        raise RecoveryError("restore PostgreSQL major version mismatch")
+    # Database owner only; no PUBLIC or other direct CONNECT grants.
+    owner_only = conn.execute(
+        "SELECT d.datdba = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)"
+        " AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode("
+        "coalesce(d.datacl, pg_catalog.acldefault('d',d.datdba))) a"
+        " WHERE a.privilege_type='CONNECT' AND a.grantee<>d.datdba)"
+        " FROM pg_catalog.pg_database d WHERE d.datname=pg_catalog.current_database()"
+    ).fetchone()
+    if not owner_only or owner_only[0] is not True:
+        raise RecoveryError("restore target requires owner-only direct CONNECT privileges")
+    if require_empty and conn.execute("SELECT pg_catalog.to_regnamespace('uai_persistence')").fetchone()[0] is not None:
+        raise RecoveryError("restore target already contains platform schema")
+    if conn.execute(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity"
+        " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
+    ).fetchone()[0] != 0:
+        raise RecoveryError("restore target has other database sessions")
+
+
+
 def _isolated_target(database, source_name, major):
     if database.target.database == source_name:
         raise RecoveryError("restore requires a distinct database name")
     with database.transaction(read_only=True) as conn:
-        if conn.info.server_version // 10000 != major:
-            raise RecoveryError("restore PostgreSQL major version mismatch")
-        # Database owner only; no PUBLIC or other direct CONNECT grants.
-        owner_only = conn.execute(
-            "SELECT d.datdba = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)"
-            " AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode("
-            "coalesce(d.datacl, pg_catalog.acldefault('d',d.datdba))) a"
-            " WHERE a.privilege_type='CONNECT' AND a.grantee<>d.datdba)"
-            " FROM pg_catalog.pg_database d WHERE d.datname=pg_catalog.current_database()"
-        ).fetchone()
-        if not owner_only or owner_only[0] is not True:
-            raise RecoveryError("restore target requires owner-only direct CONNECT privileges")
-        if conn.execute("SELECT pg_catalog.to_regnamespace('uai_persistence')").fetchone()[0] is not None:
-            raise RecoveryError("restore target already contains platform schema")
-        if conn.execute(
-            "SELECT count(*) FROM pg_catalog.pg_stat_activity"
-            " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
-        ).fetchone()[0] != 0:
-            raise RecoveryError("restore target has other database sessions")
+        _check_isolated_connection(conn, major, require_empty=True)
 
 
 def backup(database, destination, key, *, expected_version, tools, writers_fenced=False,
