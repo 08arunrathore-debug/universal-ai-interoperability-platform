@@ -151,3 +151,75 @@ The recovery module does not create backups, restore data, change privileges
 or enable application serving. PostgreSQL dump/restore tooling, migration
 rehearsal, offline quarantine, measured RPO/RTO and production disaster
 recovery drills remain separate pending work.
+
+## Encrypted PostgreSQL custom archives (offline operator only)
+
+`platform_core.postgres_backup` adds an opt-in bounded AES-256-GCM archive
+format with encrypted source database name, migration version, server major
+and keyed logical row manifest. Two domain-separated keys are derived from a
+random 32-byte operator backup key; each backup has a fresh random nonce.
+The source manifest is captured before dumping and checked again before
+publication. The source must remain offline/fenced throughout (the two
+checks alone cannot prove no intervening changes). Files use private
+mode-0600 paths, temporary private directories and atomic no-overwrite
+publication. The archive limit is 512 MiB, with streaming cryptography;
+use an operator-controlled filesystem quota and enough space for temporary
+plaintext and ciphertext. Deletion is not secure erasure.
+
+Use reviewed PostgreSQL client binaries compatible with the server, matching
+pgvector packages, authenticated libpq service files and a separately
+protected password file (both mode 0600 in private directories). The
+service endpoints must independently match the trusted connection factories;
+database and role names alone do not authenticate servers. No credentials
+or commands are accepted through application APIs. Configure authenticated
+TLS verify-full or a trusted local Unix socket. Example trusted operator code:
+
+```python
+from platform_core.postgres_backup import PostgresArchiveTools, backup, restore
+
+# source/target are separately verified PostgresDatabase instances.
+# source_tools and target_tools are separately configured PostgresArchiveTools
+# using absolute reviewed pg_dump/pg_restore paths, private service and passfiles.
+# backup_key is a random 32-byte key, protected separately from archive copies.
+backup(source, "/private/postgres.enc", backup_key,
+       expected_version=18, tools=source_tools, writers_fenced=True)
+# Pre-create a dedicated fresh target database with a DISTINCT name; revoke
+# PUBLIC and all non-owner direct CONNECT grants. Stop workers, fence hosts,
+# restrict network and inherited role access; no other sessions may exist.
+restore(target, "/private/postgres.enc", backup_key,
+        tools=target_tools, isolated=True)
+```
+
+The default adapter runs fixed argument lists, no shell, bounded timeouts
+and no interactive password prompt. It dumps the platform schema in custom
+format, explicitly including the vector extension from migration 9 onward.
+Restore authenticates the entire archive before invoking the tool, rejects
+same-name, existing-schema, wrong-major, non-owner/open-CONNECT and
+concurrently connected targets, and uses a single transaction without
+cleanup, database creation, ownership or source privilege restoration.
+Trusted tool configuration and endpoint fencing are mandatory; privileged
+roles can bypass direct CONNECT restrictions. A successful logical manifest
+comparison is not proof of complete schema or sequence equivalence.
+Never use an archive from an untrusted producer: PostgreSQL restore can
+execute SQL embedded in a dump.
+
+Wrong key, tampering and invalid format prevent the restore command.
+A failed command or post-restore verification may leave an unknown or
+committed but unverified target: keep it isolated; do not retry in place.
+Restore does not grant runtime privileges, enable application serving,
+quarantine individual historical tasks, reconcile external effects or
+activate any restored identity. The operator must separately verify
+schema, extension versions, sequences, constraints, grants, current
+identity/credential revocations, task/lease fencing and upstream effects
+before cutover. No automatic production database backup or restore occurs.
+
+The added fixture tests cover authenticated envelope roundtrip, wrong
+key/tamper/truncation, no overwrite, explicit fencing, failure handling,
+fresh nonce and fixed subprocess arguments. The dedicated disposable
+PostgreSQL CI job additionally exercises native pg_dump and pg_restore
+against the pinned container, restores to a newly created isolated fixture
+database, checks exact logical rows and denies a second restore and
+runtime CONNECT. CI uses no production data. Scheduled/off-host backup,
+PITR, sequence/privilege reconciliation, migration rehearsal, durable
+recovery fencing, key escrow/rotation and measured disaster drills remain
+pending.

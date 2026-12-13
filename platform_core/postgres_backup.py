@@ -1,0 +1,251 @@
+"""Trusted operator-only PostgreSQL archive encryption and offline restore.
+
+Requires fenced writers and independently trusted database/CLI configurations.
+Never creates databases, grants runtime access, retries or activates recovery.
+"""
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from .identity_cli import _existing_private_path
+from .postgres_persistence import PostgresDatabase, PostgresTarget
+from .postgres_recovery_verification import capture_manifest, verify_manifest, RecoveryManifest
+from .recovery import RecoveryError, _destination, _publish
+
+_MAGIC = b"UAIPPG01"
+_MAX = 512 * 1024 * 1024
+_META_MAX = 4096
+_CHUNK = 65536
+_HEADER_SIZE = len(_MAGIC) + 12
+
+
+def _keys(key):
+    if type(key) is not bytes or len(key) != 32:
+        raise ValueError("32-byte private backup key required")
+    return tuple(hmac.new(key, domain, hashlib.sha256).digest() for domain in
+                 (b"uai-pg-backup-encryption-v1", b"uai-pg-backup-manifest-v1"))
+
+
+def _private_file(path):
+    path.touch(mode=0o600, exist_ok=False)
+    return path
+
+
+class PostgresArchiveTools:
+    """Fixed pg_dump/pg_restore commands with trusted libpq service configuration.
+
+    Operator supplies reviewed absolute executable paths and private service and
+    password files. Service endpoint, server authentication and equivalence to
+    the independently configured PostgresDatabase are operator trust boundaries.
+    """
+    def __init__(self, *, pg_dump, pg_restore, service, service_file, password_file,
+                 timeout_seconds=120):
+        paths = (Path(pg_dump), Path(pg_restore))
+        if any(not p.is_absolute() or not p.is_file() or not os.access(p, os.X_OK) for p in paths):
+            raise ValueError("trusted absolute PostgreSQL tool paths required")
+        if not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", service):
+            raise ValueError("explicit libpq service required")
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 600:
+            raise ValueError("bounded tool timeout required")
+        self._dump, self._restore = map(str, paths)
+        self._env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PGSERVICE": service,
+                     "PGSERVICEFILE": str(_existing_private_path(service_file)),
+                     "PGPASSFILE": str(_existing_private_path(password_file)),
+                     "PGCONNECT_TIMEOUT": "5"}
+        self._timeout = timeout_seconds
+
+    def _run(self, executable, args, target):
+        if not isinstance(target, PostgresTarget):
+            raise TypeError("explicit trusted PostgreSQL target required")
+        # Explicit database and user override service defaults. No shell, DSN,
+        # password, arbitrary SQL, or caller-supplied command flags.
+        try:
+            subprocess.run([executable, "--no-password",
+                            "--dbname=" + target.database, "--username=" + target.role,
+                            *args], env=self._env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=self._timeout, check=True)
+        except (OSError, subprocess.SubprocessError):
+            raise RecoveryError("PostgreSQL archive command failed or outcome unknown") from None
+
+    def dump(self, target, archive, version):
+        # Schema-scoped dumps do not automatically include extension dependencies.
+        extension = ["--extension=vector"] if version >= 9 else []
+        self._run(self._dump, ["--format=custom", "--schema=uai_persistence",
+                               *extension, "--no-owner", "--no-privileges", "--no-tablespaces",
+                               "--file=" + str(archive)], target)
+
+    def restore(self, target, archive):
+        self._run(self._restore, ["--single-transaction", "--exit-on-error",
+                                  "--no-owner", "--no-privileges", "--no-tablespaces",
+                                  str(archive)], target)
+
+
+def _seal(archive, output, metadata, key):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    archive = _existing_private_path(archive)
+    size = archive.stat().st_size
+    if not 5 <= size <= _MAX:
+        raise RecoveryError("archive size outside recovery bounds")
+    meta = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if not 1 <= len(meta) <= _META_MAX:
+        raise RecoveryError("invalid backup metadata")
+    header = _MAGIC + os.urandom(12)
+    enc = Cipher(algorithms.AES(key), modes.GCM(header[len(_MAGIC):])).encryptor()
+    enc.authenticate_additional_data(header)
+    with archive.open("rb") as source, output.open("wb") as sealed:
+        if source.read(5) != b"PGDMP":
+            raise RecoveryError("PostgreSQL custom archive required")
+        source.seek(0)
+        sealed.write(header)
+        sealed.write(enc.update(len(meta).to_bytes(4, "big") + meta))
+        remaining = size
+        while remaining:
+            chunk = source.read(min(_CHUNK, remaining))
+            if not chunk:
+                raise RecoveryError("archive changed during encryption")
+            remaining -= len(chunk)
+            sealed.write(enc.update(chunk))
+        if source.read(1):
+            raise RecoveryError("archive changed during encryption")
+        sealed.write(enc.finalize())
+        sealed.write(enc.tag)
+
+
+def _open_archive(source, plain, archive, key):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    size = source.stat().st_size
+    if not _HEADER_SIZE + 16 + 9 < size <= _HEADER_SIZE + 16 + 4 + _META_MAX + _MAX:
+        raise RecoveryError("invalid encrypted archive size")
+    with source.open("rb") as encrypted, plain.open("wb") as out:
+        header = encrypted.read(_HEADER_SIZE)
+        if len(header) != _HEADER_SIZE or not header.startswith(_MAGIC):
+            raise RecoveryError("unsupported PostgreSQL backup format")
+        encrypted.seek(-16, os.SEEK_END)
+        tag = encrypted.read(16)
+        encrypted.seek(_HEADER_SIZE)
+        dec = Cipher(algorithms.AES(key), modes.GCM(header[len(_MAGIC):], tag)).decryptor()
+        dec.authenticate_additional_data(header)
+        remaining = size - _HEADER_SIZE - 16
+        try:
+            while remaining:
+                chunk = encrypted.read(min(_CHUNK, remaining))
+                if not chunk:
+                    raise RecoveryError("truncated encrypted archive")
+                remaining -= len(chunk)
+                out.write(dec.update(chunk))
+            out.write(dec.finalize())
+        except InvalidTag:
+            raise RecoveryError("backup authentication failed") from None
+    # No parsing or restore invocation until the entire ciphertext is authenticated.
+    with plain.open("rb") as verified, archive.open("wb") as out:
+        length = int.from_bytes(verified.read(4), "big")
+        if not 1 <= length <= _META_MAX:
+            raise RecoveryError("invalid backup metadata")
+        meta = json.loads(verified.read(length))
+        if (type(meta) is not dict or set(meta) != {"source", "version", "major", "digest"}
+                or not isinstance(meta["source"], str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
+                or type(meta["version"]) is not int or type(meta["major"]) is not int
+                or not isinstance(meta["digest"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", meta["digest"])):
+            raise RecoveryError("invalid backup metadata")
+        first = verified.read(5)
+        if first != b"PGDMP":
+            raise RecoveryError("invalid custom archive")
+        out.write(first)
+        total = len(first)
+        while chunk := verified.read(_CHUNK):
+            total += len(chunk)
+            if total > _MAX:
+                raise RecoveryError("archive exceeds recovery bounds")
+            out.write(chunk)
+    return meta
+
+
+def _isolated_target(database, source_name, major):
+    if database.target.database == source_name:
+        raise RecoveryError("restore requires a distinct database name")
+    with database.transaction(read_only=True) as conn:
+        if conn.info.server_version // 10000 != major:
+            raise RecoveryError("restore PostgreSQL major version mismatch")
+        # Database owner only; no PUBLIC or other direct CONNECT grants.
+        owner_only = conn.execute(
+            "SELECT d.datdba = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)"
+            " AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode("
+            "coalesce(d.datacl, pg_catalog.acldefault('d',d.datdba))) a"
+            " WHERE a.privilege_type='CONNECT' AND a.grantee<>d.datdba)"
+            " FROM pg_catalog.pg_database d WHERE d.datname=pg_catalog.current_database()"
+        ).fetchone()
+        if not owner_only or owner_only[0] is not True:
+            raise RecoveryError("restore target requires owner-only direct CONNECT privileges")
+        if conn.execute("SELECT pg_catalog.to_regnamespace('uai_persistence')").fetchone()[0] is not None:
+            raise RecoveryError("restore target already contains platform schema")
+        if conn.execute(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity"
+            " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
+        ).fetchone()[0] != 0:
+            raise RecoveryError("restore target has other database sessions")
+
+
+def backup(database, destination, key, *, expected_version, tools, writers_fenced=False,
+           max_rows=100000):
+    """Seal a custom archive and matching logical manifest; never overwrite."""
+    if not isinstance(database, PostgresDatabase) or writers_fenced is not True:
+        raise ValueError("trusted PostgreSQL source and explicit writer fencing required")
+    encryption_key, manifest_key = _keys(key)
+    try:
+        destination = _destination(destination)
+        before = capture_manifest(database, expected_version=expected_version,
+                                  key=manifest_key, max_rows=max_rows)
+        with tempfile.TemporaryDirectory(prefix="uai-pg-backup-", dir=destination.parent) as tmp:
+            archive = _private_file(Path(tmp) / "archive")
+            sealed = _private_file(Path(tmp) / "sealed")
+            tools.dump(database.target, archive, before.version)
+            verify_manifest(database, before, key=manifest_key, max_rows=max_rows)
+            _seal(archive, sealed, {"source": database.target.database,
+                                   "version": before.version, "major": before.server_major,
+                                   "digest": before.digest}, encryption_key)
+            _publish(sealed, destination)
+        return before
+    except RecoveryError:
+        raise
+    except Exception:
+        raise RecoveryError("PostgreSQL backup rejected or publication outcome unknown") from None
+
+
+def restore(database, source, key, *, tools, isolated=False, max_rows=100000):
+    """Authenticate, restore once to isolated target, then verify logical rows.
+
+    Failures may leave a committed but unverified database; keep it isolated.
+    No automated cleanup, retry, activation or grants are performed.
+    """
+    if not isinstance(database, PostgresDatabase) or isolated is not True:
+        raise ValueError("trusted PostgreSQL target and explicit isolation required")
+    encryption_key, manifest_key = _keys(key)
+    try:
+        source = _existing_private_path(source)
+        with tempfile.TemporaryDirectory(prefix="uai-pg-restore-", dir=source.parent) as tmp:
+            plain = _private_file(Path(tmp) / "plain")
+            archive = _private_file(Path(tmp) / "archive")
+            meta = _open_archive(source, plain, archive, encryption_key)
+            manifest = RecoveryManifest(meta["version"], meta["major"], meta["digest"])
+            from .postgres_migrations import MIGRATIONS
+            if not 1 <= manifest.version <= len(MIGRATIONS):
+                raise RecoveryError("unsupported backup schema version")
+            if type(max_rows) is not int or not 1 <= max_rows <= 1000000:
+                raise ValueError("bounded row limit required")
+            _isolated_target(database, meta["source"], manifest.server_major)
+            tools.restore(database.target, archive)
+            verify_manifest(database, manifest, key=manifest_key, max_rows=max_rows)
+        return manifest
+    except RecoveryError:
+        raise
+    except Exception:
+        raise RecoveryError("PostgreSQL restore rejected or outcome unknown; keep target isolated") from None
