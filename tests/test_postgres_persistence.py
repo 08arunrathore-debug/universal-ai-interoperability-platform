@@ -1164,7 +1164,13 @@ class RealPostgresTests(unittest.TestCase):
         assert_held(failed)
         after=state()
         # PostgreSQL sequence consumption is intentionally not rolled back.
-        self.assertGreater(after.pop("sequence")[0],before.pop("sequence")[0])
+        # A sequence restored with is_called=false consumes last_value on its
+        # first nextval(), so last_value need not increase on that invocation.
+        # The fence manifest uses both fields; compare the actual next value.
+        old_last,old_called=before.pop("sequence")
+        new_last,new_called=after.pop("sequence")
+        self.assertTrue(new_called)
+        self.assertGreater(new_last+int(new_called),old_last+int(old_called))
         self.assertEqual(after,before)
         with failed.transaction(read_only=True) as conn:
             _verify_release_gate(conn)
