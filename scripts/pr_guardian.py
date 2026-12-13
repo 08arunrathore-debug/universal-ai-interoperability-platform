@@ -12,9 +12,11 @@ import urllib.request
 import urllib.parse
 
 if __package__:
+    from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
+    from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
@@ -35,7 +37,6 @@ MODEL_DIGEST = "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72
 CATEGORIES = ("business_logic", "correctness", "security", "performance",
               "maintainability", "tests", "architecture")
 MAX_FILES = 16
-MAX_PATCH = 14000
 POLICY = Path(__file__).resolve().parents[1] / ".github/review/guardian-policy.md"
 
 
@@ -155,13 +156,18 @@ def files_for_review(gh,pr):
         path=f["filename"]
         if (not isinstance(path,str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,250}",path)
                 or ".." in path.split("/") or not f.get("patch")
-                or len(f["patch"])>MAX_PATCH or f["status"]=="renamed"):
+                or not isinstance(f["patch"],str) or len(f["patch"].encode("utf-8"))>MAX_PATCH
+                or f["status"]=="renamed"):
             raise ReviewDiagnostic("PATCH_SCOPE",path if isinstance(path,str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,250}",path) else None)
         # GitHub can truncate a patch: require all added and removed lines.
-        patch=f["patch"].splitlines()
+        patch=f["patch"].split("\n")
         if sum(x.startswith("+") for x in patch)!=f["additions"] or sum(
                 x.startswith("-") for x in patch)!=f["deletions"]:
             raise ReviewDiagnostic("PATCH_INCOMPLETE",path)
+    try:
+        plan_reviews(files)
+    except PatchError:
+        raise ReviewDiagnostic("PATCH_BUDGET") from None
     return files
 
 
@@ -261,14 +267,14 @@ def _base_context(gh,pr,f):
         return ""
 
 
-def _review_prompt(gh,pr,f):
+def _review_prompt(pr,f,base_context):
     path=f["filename"]
-    base_context=_base_context(gh,pr,f)
     if contains_secret(f["patch"]) or contains_secret(base_context):
         raise ReviewDiagnostic("CONTEXT_SECRET",path)
     return json.dumps({"title":redact_secrets(pr["title"])[:300],
         "description":redact_secrets(pr["body"] or "")[:2000],
-        "file":path,"patch":f["patch"],"base_context":base_context},ensure_ascii=True)
+        "file":path,"patch":f["patch"],"base_context":base_context,
+        "chunk_index":f["chunk_index"],"chunk_total":f["chunk_total"]},ensure_ascii=False)
 
 
 def _review_response(response,path,patch):
@@ -288,9 +294,9 @@ def _review_response(response,path,patch):
     return validate_review(value,path,patch)
 
 
-def _review_file(gh,pr,f,policy):
+def _review_file(pr,f,policy,base_context):
     path=f["filename"]
-    prompt=_review_prompt(gh,pr,f)
+    prompt=_review_prompt(pr,f,base_context)
     try:
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
             "model":MODEL,"stream":False,"format":REVIEW_SCHEMA,
@@ -301,19 +307,39 @@ def _review_file(gh,pr,f,policy):
     return _review_response(response,path,f["patch"])
 
 
+def _review_chunks(pr,chunks,policy,contexts):
+    findings=[]; uncertain=False; diagnostics=[]
+    for f in chunks:
+        path=f["filename"]
+        suffix=f" (chunk {f['chunk_index']}/{f['chunk_total']})"
+        try:
+            part,unsure=_review_file(pr,f,policy,contexts[path])
+            findings.extend(part); uncertain|=unsure
+        except DiagnosticBase as exc:
+            diagnostics.append(exc.message()+suffix)
+        except Exception:
+            diagnostics.append(ReviewDiagnostic("INTERNAL_REVIEW",path).message()+suffix)
+    return findings,uncertain,diagnostics
+
+
 def ai_review(gh,pr,files):
     _verify_model()
     policy=POLICY.read_text()
-    findings=[]; uncertain=False; diagnostics=[]
+    contexts={}; accepted=[]; diagnostics=[]
     for f in files:
-        try:
-            part,unsure=_review_file(gh,pr,f,policy)
-            findings.extend(part); uncertain|=unsure
-        except DiagnosticBase as exc:
-            diagnostics.append(exc.message())
-        except Exception:
-            diagnostics.append(ReviewDiagnostic("INTERNAL_REVIEW",f["filename"]).message())
-    return findings,uncertain,diagnostics
+        path=f["filename"]
+        base_context=_base_context(gh,pr,f)
+        if contains_secret(f["patch"]) or contains_secret(base_context):
+            diagnostics.append(ReviewDiagnostic("CONTEXT_SECRET",path).message())
+        else:
+            contexts[path]=base_context
+            accepted.append(f)
+    try:
+        chunks=plan_reviews(accepted)
+    except PatchError:
+        return [],False,diagnostics+[ReviewDiagnostic("PATCH_BUDGET").message()]
+    findings,uncertain,errors=_review_chunks(pr,chunks,policy,contexts)
+    return findings,uncertain,diagnostics+errors
 
 
 def safe(value):
