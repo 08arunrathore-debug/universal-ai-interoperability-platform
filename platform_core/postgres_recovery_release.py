@@ -91,6 +91,13 @@ def _verify_release_gate(conn, role=None):
         WHERE n.nspname=%s AND c.relkind IN ('r','p','v','m','f','S')""",(_NAMESPACE,)).fetchall()
     if {tuple(r) for r in relations}!={("historical_projects","r",True,True),("release_receipt","r",True,True)}:
         raise RecoveryError("recovery fence relations or ACL changed")
+    if conn.execute("""SELECT 1 FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) acl
+        WHERE n.nspname=%s AND a.attnum>0 AND acl.grantee<>c.relowner LIMIT 1""",
+        (_NAMESPACE,)).fetchone():
+        raise RecoveryError("recovery sidecar column ACL changed")
     receipt=conn.execute("""SELECT manifest_digest,operator,reviewer,hosts_digest,
         effects_digest,credentials_digest FROM uai_recovery_fence.release_receipt
         WHERE singleton=1""").fetchall()
@@ -115,6 +122,12 @@ def _verify_release_gate(conn, role=None):
             WHERE (m.tenant_id,m.project_id)=(h.tenant_id,h.project_id)) LIMIT 1""",
         (_DENY,_SUBJECTS)).fetchone():
         raise RecoveryError("historical authorization fence changed")
+    for table in ("agents","model_deployments","connector_credentials","applications"):
+        condition="x.status='enabled'" if table=="applications" else "x.enabled=1"
+        if conn.execute("SELECT 1 FROM uai_persistence."+table+
+            " x JOIN uai_recovery_fence.historical_projects h USING (tenant_id,project_id)"
+            " WHERE "+condition+" LIMIT 1").fetchone():
+            raise RecoveryError("historical execution configuration changed")
     proc=conn.execute("""SELECT p.prosrc,p.prosecdef,p.proconfig,
         p.proowner=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user),
         NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl,
