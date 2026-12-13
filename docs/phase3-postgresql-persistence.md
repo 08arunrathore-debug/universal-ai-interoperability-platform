@@ -313,3 +313,52 @@ grants. The disposable PostgreSQL archive integration also checks real
 quarantine, preserved completed outcomes, cancelled pending intent,
 denial after membership reintroduction and source isolation. Production
 cutover and independently assessed recovery release remain outstanding.
+
+## Read-only restored schema, privilege and sequence reconciliation (version 18)
+
+An operator can compare a quarantined restore against a separately created,
+empty database migrated with the reviewed version-18 migrations and trusted
+matching PostgreSQL and pgvector packages. Both endpoints must remain isolated
+and independently authenticated; distinct names alone do not establish this.
+The reference must not originate from the recovery archive or a potentially
+compromised source. Use equivalent locale and server configuration.
+
+```python
+from platform_core.postgres_recovery_reconciliation import reconcile
+
+report = reconcile(restored, reference, isolated=True)
+# A matching report is necessary but never sufficient for recovery release.
+assert report["reconciled"] and not report["activation_allowed"]
+```
+
+Read-only transactions verify the ledger, direct database isolation, and the
+restored quarantine fence. Bounded, order-independent catalog fingerprints
+compare relation properties, column definitions, constraints, indexes, user
+triggers, routine definitions/attributes, types, extensions, RLS policies and
+sequence configuration/ownership. Effective ACL comparisons cover schema,
+relations/sequences, columns, routines, types, database and default grants.
+Owner identities are normalized; unexpected nonowner role grants are counted.
+The audit identity sequence is checked without consuming a value: the next
+candidate must exceed the greatest existing audit ID and remain within its
+bounds. The report provides category-level drift and a minimum safe next
+candidate, not arbitrary SQL or sensitive catalog definitions.
+
+No automatic repair, setval, privilege grant, policy change or release is
+performed. The archive intentionally omits source privileges, so restore may
+reinstate default PUBLIC routine EXECUTE (notably the outbox trigger function).
+Compare against the trusted reference and explicitly review/revoke any unwanted
+grant before rerunning reconciliation. Never copy live source ACLs blindly.
+An unsafe sequence requires an independently reviewed operator repair on the
+isolated database; sequence changes can have nontransactional effects.
+Do not rewind a sequence to reuse historical IDs or lower a safe sequence.
+
+The comparison is not exhaustive: aggregate internals, operator classes,
+collation versions, underlying extension binaries, database-wide objects
+outside the platform namespace, cluster roles/memberships, inherited access,
+physical integrity, external identity/credential state and upstream effects
+require separate review. An empty or wrong reference is not a trust anchor
+without independently verified migration provenance. No success report grants
+activation authority. Seven fixture regressions and a disposable PostgreSQL
+test of clean comparison, index/column privilege/sequence drift and explicit
+test-only remediation are included. Production recovery release and historical
+replay fencing remain pending.

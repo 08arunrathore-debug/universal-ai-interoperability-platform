@@ -838,6 +838,75 @@ class RealPostgresTests(unittest.TestCase):
         self.assertEqual(SchemaMigrator(clone).migrate(expected_version=17, execute=True)["version"],18)
         print("Native PostgreSQL v17 to v18 rollback rehearsal and subsequent migration verified")
 
+        # The independently migrated clone supplies the empty v18 reference.
+        from platform_core.postgres_recovery_reconciliation import reconcile
+        with clone.transaction() as conn:
+            conn.execute("DELETE FROM uai_persistence.projects WHERE tenant_id='rehearsal-ci'")
+        initial = reconcile(restored, clone, isolated=True)
+        if initial["schema_drift"]:
+            # Safe diagnostic: these are generated disposable fixture catalogs,
+            # not production data or credentials. Keep the comparison strict.
+            from platform_core.postgres_recovery_reconciliation import _SCHEMA
+            from collections import Counter
+            for category in initial["schema_drift"]:
+                with clone.transaction(read_only=True) as conn:
+                    expected = Counter(conn.execute(_SCHEMA[category]).fetchall())
+                with restored.transaction(read_only=True) as conn:
+                    observed = Counter(conn.execute(_SCHEMA[category]).fetchall())
+                print("Reference-only",category,repr(expected-observed),flush=True)
+                print("Restore-only",category,repr(observed-expected),flush=True)
+        self.assertEqual(initial["schema_drift"], [])
+        self.assertTrue(initial["sequence_safe"])
+        self.assertFalse(initial["activation_allowed"])
+        # The archive intentionally omitted privileges. Reconcile the known
+        # trigger-function PUBLIC default using an explicit operator revoke.
+        with restored.transaction() as conn:
+            conn.execute("REVOKE ALL ON FUNCTION uai_persistence.capture_execution_event() FROM PUBLIC")
+        clean = reconcile(restored, clone, isolated=True)
+        self.assertEqual(clean["schema_drift"], [])
+        self.assertEqual(clean["privilege_drift"], [])
+        self.assertTrue(clean["reconciled"])
+        # A real semantic constraint change must still be flagged.
+        with restored.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.knowledge_vectors DROP CONSTRAINT knowledge_vectors_embedding_check")
+            conn.execute("""ALTER TABLE uai_persistence.knowledge_vectors
+                ADD CONSTRAINT knowledge_vectors_embedding_check CHECK(
+                uai_persistence.vector_dims(embedding) BETWEEN 1 AND 4097
+                AND uai_persistence.vector_norm(embedding)>0)""")
+        self.assertIn("constraints",reconcile(restored,clone,isolated=True)["schema_drift"])
+        with restored.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.knowledge_vectors DROP CONSTRAINT knowledge_vectors_embedding_check")
+            conn.execute("""ALTER TABLE uai_persistence.knowledge_vectors
+                ADD CONSTRAINT knowledge_vectors_embedding_check CHECK(
+                uai_persistence.vector_dims(embedding) BETWEEN 1 AND 4096
+                AND uai_persistence.vector_norm(embedding)>0)""")
+        self.assertTrue(reconcile(restored,clone,isolated=True)["reconciled"])
+
+        # Inject independent schema, sequence and column privilege drift on
+        # the disposable restore only. Reconciliation itself must not repair.
+        with restored.transaction() as conn:
+            conn.execute("CREATE INDEX ci_unexpected ON uai_persistence.projects(project_id)")
+            conn.execute("GRANT SELECT(project_id) ON uai_persistence.projects TO uai_ci_context")
+            conn.execute("SELECT pg_catalog.setval('uai_persistence.audit_events_seq_seq',1,false)")
+        drift = reconcile(restored, clone, isolated=True)
+        self.assertIn("indexes",drift["schema_drift"])
+        self.assertIn("column",drift["privilege_drift"])
+        self.assertGreater(drift["unexpected_nonowner_grants"],0)
+        self.assertFalse(drift["sequence_safe"])
+        self.assertFalse(drift["reconciled"])
+        with restored.transaction(read_only=True) as conn:
+            self.assertEqual(tuple(conn.execute(
+                "SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone()),(1,False))
+        # Test-only explicit remediation; no automatic grants or setval.
+        with restored.transaction() as conn:
+            conn.execute("DROP INDEX uai_persistence.ci_unexpected")
+            conn.execute("REVOKE SELECT(project_id) ON uai_persistence.projects FROM uai_ci_context")
+            conn.execute("SELECT pg_catalog.setval('uai_persistence.audit_events_seq_seq',%s,false)",
+                         (drift["sequence_minimum"],))
+        self.assertTrue(reconcile(restored,clone,isolated=True)["reconciled"])
+        print("Native PostgreSQL schema, privilege and sequence reconciliation verified")
+
+
 
 
 class RecoveryFixtureConnection(Connection):
