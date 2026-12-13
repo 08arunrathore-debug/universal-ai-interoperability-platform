@@ -51,13 +51,12 @@ not an admin override. It requires all of the following:
    tokens are short-lived and need a separate minting integration, not a
    static stored installation token. Do not use an admin token or the default
    Actions token for merge: push CI must run after a merge.
-3. Under Settings > Secrets and variables > Actions > Variables, set
-   `GUARDIAN_AUTOMERGE` to `true` only after the rules and credential are
-   configured and the review smoke test passes.
-4. Add the `guardian-automerge` label to a specific eligible PR to authorize
-   unattended merge. Without the label, the merge controller refuses to merge.
-   For a newly labeled PR whose CI has already completed, dispatch the
-   Guardian workflow from main with its PR number. No merge on fork/draft PRs.
+3. Automatic merge is enabled by default for all eligible PRs; no per-PR
+   label or opt-in is required. Set `GUARDIAN_AUTOMERGE=false` to pause
+   unattended merges. Missing credentials and unverified rules always block.
+4. For an eligible PR whose CI has already completed, dispatch the Guardian
+   workflow from main with its PR number if no fresh review exists.
+   No merge on fork/draft PRs.
    Security, workflow, dependency, recovery, authorization and other
    sensitive changes always require manual review and merge.
 
@@ -194,8 +193,8 @@ chunk. Chunking cannot prove cross-file or cross-chunk business correctness.
 
 ## Automatic merge configuration (current)
 
-PR comments enumerate required CI, the review result, PR authorization,
-repository opt-in, sensitive paths, mergeability, current base, extra
+PR comments enumerate required CI, the review result, automatic merge state,
+sensitive paths, mergeability, current base, extra
 checks, required main rules, independent review, the protected environment,
 no-bypass attestation and credential verification state. Configuration
 blockers do not masquerade as AI findings. The review job cannot see the
@@ -249,11 +248,12 @@ Repository administrator setup (do not share any token in a PR or chat):
    presence, identity, repository permissions evidence, required endpoint
    read access, main-only environment policy, active rules and PR gates.
    Resolve every configuration failure; PR-specific blockers can be
-   expected for a sensitive, unreviewed or unlabeled PR.
-6. Only after the configuration and live review are verified set
-   `GUARDIAN_AUTOMERGE=true`. Add `guardian-automerge` to the intended
-   ordinary PR. Rerun Guardian in review mode if CI already finished.
-   The merge job repeats all checks, including actual protected credential
+   expected for a sensitive or unreviewed PR.
+6. Automatic merge is enabled by default for all eligible ordinary PRs.
+   No label or per-PR opt-in is required. Use `GUARDIAN_AUTOMERGE=false`
+   to pause; leave it unset or set it to `true` to enable it. Rerun
+   Guardian in review mode if CI already finished. The merge job repeats
+   all checks, including actual protected credential
    access, and GitHub atomically enforces branch rules when merging.
 
 The repository administrator must configure credentials, rulesets and
