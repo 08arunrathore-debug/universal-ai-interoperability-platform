@@ -66,6 +66,7 @@ jobs:
     # to allow the normal post-merge push workflows to run.
     if: needs.review.outputs.eligible == 'true' && vars.GUARDIAN_AUTOMERGE == 'true'
     needs: review
+    environment: guardian-merge
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
