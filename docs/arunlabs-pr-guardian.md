@@ -51,13 +51,12 @@ not an admin override. It requires all of the following:
    tokens are short-lived and need a separate minting integration, not a
    static stored installation token. Do not use an admin token or the default
    Actions token for merge: push CI must run after a merge.
-3. Under Settings > Secrets and variables > Actions > Variables, set
-   `GUARDIAN_AUTOMERGE` to `true` only after the rules and credential are
-   configured and the review smoke test passes.
-4. Add the `guardian-automerge` label to a specific eligible PR to authorize
-   unattended merge. Without the label, the merge controller refuses to merge.
-   For a newly labeled PR whose CI has already completed, dispatch the
-   Guardian workflow from main with its PR number. No merge on fork/draft PRs.
+3. Automatic merge is enabled by default for all eligible PRs; no per-PR
+   label or opt-in is required. Set `GUARDIAN_AUTOMERGE=false` to pause
+   unattended merges. Missing credentials and unverified rules always block.
+4. For an eligible PR whose CI has already completed, dispatch the Guardian
+   workflow from main with its PR number if no fresh review exists.
+   No merge on fork/draft PRs.
    Security, workflow, dependency, recovery, authorization and other
    sensitive changes always require manual review and merge.
 
@@ -101,9 +100,8 @@ after updating the PR and passing CI. Manual dispatch is also the fallback
 when GitHub does not associate a workflow_run with a PR. A merge request
 will not start merely because a label was added after CI finished.
 
-All model calls are local to an ephemeral hosted runner. Large patches,
-binary changes, unavailable source, missing models and ungrounded output
-are conservatively rejected. AI output never becomes executable instructions.
+All model calls are local to an ephemeral hosted runner. Patches outside the complete bounded inventory, binary changes, unavailable
+source, missing models and ungrounded output are conservatively rejected. AI output never becomes executable instructions.
 The current rollout does not install Ruff, Bandit, Radon, mypy, Gitleaks,
 or coverage gates. Add reviewed pinned tools and baseline policies in a
 separate PR before extending auto-merge to higher-risk code. GitHub settings,
@@ -148,3 +146,119 @@ cyclomatic complexity or measured runtime performance. External linters,
 coverage baselines, full secret scanning and dependency vulnerability
 analysis remain separate checks. Existing required CI is unchanged.
 Nine deterministic-analysis and gate integration regressions are included.
+
+
+## Review diagnostics and lifecycle
+
+The Guardian distinguishes waiting for required CI, review running, review
+passed, changes required, and review passed with independent manual merge
+required. The check status remains pending until review actually finishes.
+The Actions job summary includes the same report as the PR comment.
+
+Failures use stable sanitized diagnostic codes, including MODEL_UNAVAILABLE,
+MODEL_TIMEOUT, MODEL_HTTP, MODEL_RESPONSE, MODEL_TRUNCATED, MODEL_INCOMPLETE,
+REVIEW_JSON, REVIEW_SCHEMA, REVIEW_EVIDENCE, CONTEXT_SECRET, PATCH_SCOPE,
+PATCH_INCOMPLETE, SOURCE_UNAVAILABLE, STATIC_ANALYSIS, MODEL_SETUP and
+INTERNAL_REVIEW. File-scoped failures identify the affected file. Raw provider
+errors, model output and response bodies are not logged or copied into comments.
+Completed findings from other files remain visible if one file cannot be
+reviewed. A failure or incomplete result still prevents unattended merging.
+
+The local model is requested to return JSON constrained by the review schema.
+The Guardian independently validates every category and finding against the
+patch; constrained output is not a substitute for evidence validation.
+A successful workflow run is not proof that every review passed: inspect the
+commit status, PR comment and Actions job summary. No automatic merge policy
+has been relaxed.
+
+
+## Bounded chunked reviews
+
+Complete unified diffs up to 96,000 UTF-8 bytes per file and 192,000 bytes
+across the PR are supported, subject to the existing 16-file limit and an
+overall maximum of 24 review chunks. Each chunk is at most 6,000 bytes,
+preserves every original diff line and its old/new coordinates, and
+carries its index and total. Hunk counts and GitHub's added/removed line
+inventory are checked before any approval. A single oversized line,
+truncated patch, malformed hunk or exceeded chunk budget requires manual
+review. Deterministic checks still analyze whole bounded source snapshots
+(maximum 65,536 bytes); chunking is not a bypass for those limits.
+
+The pinned model uses a 16,384-token context with a conservative 12,000-byte
+combined policy/prompt bound. Each request is limited to 180 seconds and
+the job to 90 minutes. A failed, truncated, uncertain or unreviewed chunk
+prevents unattended merging. Successfully validated findings from other
+chunks are retained with global line locations; failures identify the
+chunk. Chunking cannot prove cross-file or cross-chunk business correctness.
+
+## Automatic merge configuration (current)
+
+PR comments enumerate required CI, the review result, automatic merge state,
+sensitive paths, mergeability, current base, extra
+checks, required main rules, independent review, the protected environment,
+no-bypass attestation and credential verification state. Configuration
+blockers do not masquerade as AI findings. The review job cannot see the
+merge secret and reports its credential state as unverified. The protected
+merge job rechecks the full inventory with its actual credential immediately
+before using the exact-head merge API.
+
+Repository administrator setup (do not share any token in a PR or chat):
+
+1. Create a dedicated GitHub account with repository Write access only.
+   It must not be the repository owner or have Admin/Maintain or ruleset
+   bypass privileges. Create a short-lived fine-grained PAT for only this
+   repository: Contents write, Actions read, Pull requests read, Checks read,
+   Commit statuses read, Metadata read. GitHub must actually grant the
+   Contents write permission; a read-only audit cannot prove it.
+2. Create environment `guardian-merge` with a custom deployment branch
+   policy consisting of exactly one branch pattern, `main` (no tag rules
+   or wildcards). Put the PAT in its environment secret
+   `GUARDIAN_MERGE_TOKEN`, not a repository-wide secret.
+3. In an active main ruleset require a PR, block force pushes and deletion,
+   require all 14 existing CI job contexts and
+   `ArunLabs PR Guardian / review`, require the branch to be up to date,
+   and choose GitHub Actions as the expected check source where supported.
+   Do not grant the bot or its role a bypass. Dismiss stale reviews on push.
+   Require at least one independent approving review globally, or enable
+   required CODEOWNERS review to permit ordinary PRs to merge unattended.
+   In the latter case add a real independent reviewer with Write access,
+   distinct from the merge bot, and append the following exact final block
+   to `.github/CODEOWNERS` (replace the placeholder with their GitHub login;
+   do not commit a placeholder as an owner):
+
+   ```text
+   /.github/ @INDEPENDENT_REVIEWER
+   /scripts/ @INDEPENDENT_REVIEWER
+   /tests/test_pr_guardian* @INDEPENDENT_REVIEWER
+   /docs/arunlabs-pr-guardian.md @INDEPENDENT_REVIEWER
+   ```
+
+   GitHub must recognize the reviewer as an eligible code owner. The
+   reviewer cannot approve their own PR. Guardian-related paths always
+   require manual merge independently of these repository rules.
+4. Set repository Actions variable `GUARDIAN_MERGE_ACTOR` to the dedicated
+   bot login, and `GUARDIAN_REVIEWER` to the independent reviewer login
+   when using the CODEOWNERS option. After inspecting actual bypass actors
+   and expected check sources, set `GUARDIAN_RULES_VERIFIED=true` as an
+   administrator attestation (not API proof of bypass settings).
+5. After the workflow lands on main, manually run ArunLabs PR Guardian
+   from main with mode `audit-configuration` and an open PR number.
+   Inspect the **Protected merge configuration and eligibility** Actions
+   summary. This mode is read-only and never merges. It checks credential
+   presence, identity, repository permissions evidence, required endpoint
+   read access, main-only environment policy, active rules and PR gates.
+   Resolve every configuration failure; PR-specific blockers can be
+   expected for a sensitive or unreviewed PR.
+6. Automatic merge is enabled by default for all eligible ordinary PRs.
+   No label or per-PR opt-in is required. Use `GUARDIAN_AUTOMERGE=false`
+   to pause; leave it unset or set it to `true` to enable it. Rerun
+   Guardian in review mode if CI already finished. The merge job repeats
+   all checks, including actual protected credential
+   access, and GitHub atomically enforces branch rules when merging.
+
+The repository administrator must configure credentials, rulesets and
+reviewer identity through GitHub. The workflow does not create credentials,
+change rulesets or grant itself permissions. A read-only audit verifies
+observable settings but does not prove write scope, bypass exclusion or
+actual review quality. The first approved merge and main push CI must be
+observed before considering unattended merge operational.

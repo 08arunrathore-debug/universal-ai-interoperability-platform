@@ -12,8 +12,14 @@ import urllib.request
 import urllib.parse
 
 if __package__:
+    from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
+    from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
+    from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
+    from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
+    from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
+    from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
 REQUIRED = {
@@ -33,11 +39,14 @@ MODEL_DIGEST = "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72
 CATEGORIES = ("business_logic", "correctness", "security", "performance",
               "maintainability", "tests", "architecture")
 MAX_FILES = 16
-MAX_PATCH = 14000
 POLICY = Path(__file__).resolve().parents[1] / ".github/review/guardian-policy.md"
 
 
 class Blocked(RuntimeError):
+    pass
+
+
+class ReviewDiagnostic(DiagnosticBase, Blocked):
     pass
 
 
@@ -135,7 +144,7 @@ def ci_state(gh, pr):
 def sensitive(path):
     return (path.startswith((".github/", "scripts/", "dependency-locks/", "contracts/"))
             or any(word in path.lower() for word in
-                   ("auth", "credential", "recovery", "migration", "persistence",
+                   ("guardian", "auth", "credential", "recovery", "migration", "persistence",
                     "approval", "execution", "dispatch", "outbox", "policy", "vault",
                     "identity", "security", "sandbox", "billing", "cost", "registry"))
             or path in ("pyproject.toml","requirements.txt","Dockerfile"))
@@ -144,18 +153,23 @@ def sensitive(path):
 def files_for_review(gh,pr):
     files=gh.pages("/pulls/"+str(pr["number"])+"/files")
     if len(files)!=pr["changed_files"] or not files or len(files)>MAX_FILES:
-        raise Blocked("PR file inventory exceeds automated review scope")
+        raise ReviewDiagnostic("PATCH_SCOPE")
     for f in files:
         path=f["filename"]
         if (not isinstance(path,str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,250}",path)
                 or ".." in path.split("/") or not f.get("patch")
-                or len(f["patch"])>MAX_PATCH or f["status"]=="renamed"):
-            raise Blocked("binary, renamed, oversized or unavailable patch; manual review required")
+                or not isinstance(f["patch"],str) or len(f["patch"].encode("utf-8"))>MAX_PATCH
+                or f["status"]=="renamed"):
+            raise ReviewDiagnostic("PATCH_SCOPE",path if isinstance(path,str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,250}",path) else None)
         # GitHub can truncate a patch: require all added and removed lines.
-        patch=f["patch"].splitlines()
+        patch=f["patch"].split("\n")
         if sum(x.startswith("+") for x in patch)!=f["additions"] or sum(
                 x.startswith("-") for x in patch)!=f["deletions"]:
-            raise Blocked("patch is incomplete")
+            raise ReviewDiagnostic("PATCH_INCOMPLETE",path)
+    try:
+        plan_reviews(files)
+    except PatchError:
+        raise ReviewDiagnostic("PATCH_BUDGET") from None
     return files
 
 
@@ -188,7 +202,9 @@ def static_checks(gh,pr,files):
                 findings.extend(i.report(path) for i in new_python_issues(
                     before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
             except (SyntaxError,ValueError):
-                raise Blocked("Python syntax or source analysis failed") from None
+                raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
+            except Exception:
+                raise ReviewDiagnostic("SOURCE_UNAVAILABLE",path) from None
     if len(findings)>100:
         raise Blocked("deterministic finding inventory exceeds bound")
     return findings
@@ -218,7 +234,7 @@ def validate_review(value, path, patch):
             or not isinstance(value["checks"],dict) or set(value["checks"])!=set(CATEGORIES)
             or any(v not in ("pass","concern","uncertain") for v in value["checks"].values())
             or not isinstance(value["findings"],list) or len(value["findings"])>12):
-        raise Blocked("AI review is incomplete or malformed")
+        raise ReviewDiagnostic("REVIEW_SCHEMA",path)
     findings=[]
     for f in value["findings"]:
         if (not isinstance(f,dict) or set(f)!={"severity","evidence","explanation","suggestion"}
@@ -226,42 +242,108 @@ def validate_review(value, path, patch):
                 or not all(isinstance(f[k],str) and 0<len(f[k])<=600 for k in
                            ("evidence","explanation","suggestion"))
                 or f["evidence"] not in patch):
-            raise Blocked("AI review finding is not grounded in the patch")
+            raise ReviewDiagnostic("REVIEW_EVIDENCE",path)
         findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),"origin":"AI",**f})
     uncertain=any(v!="pass" for v in value["checks"].values())
     return findings,uncertain
 
 
-def ai_review(gh,pr,files):
-    tags=request("http://127.0.0.1:11434/api/tags",timeout=10)
-    if not any(m["name"]==MODEL and m["digest"]==MODEL_DIGEST for m in tags["models"]):
-        raise Blocked("pinned local review model unavailable")
-    policy=POLICY.read_text()
-    findings=[]; uncertain=False
-    for f in files:
-        # Provide surrounding trusted base source when it fits. The model
-        # must mark uncertain when the diff and context are insufficient.
-        base_context=""
-        if f["status"]!="added":
-            try:
-                base_context=source_text(gh,f["filename"],pr["base"]["sha"])
-                if len(base_context)>6000:
-                    base_context=""
-            except Exception:
-                base_context=""
-        if contains_secret(f["patch"]) or contains_secret(base_context):
-            raise Blocked("review context contains credential pattern")
-        prompt=json.dumps({"title":redact_secrets(pr["title"])[:300],"description":redact_secrets(pr["body"] or "")[:2000],
-                           "file":f["filename"],"patch":f["patch"],
-                           "base_context":base_context},ensure_ascii=True)
+def _verify_model():
+    try:
+        tags=request("http://127.0.0.1:11434/api/tags",timeout=10)
+        if not any(m["name"]==MODEL and m["digest"]==MODEL_DIGEST for m in tags["models"]):
+            raise ReviewDiagnostic("MODEL_UNAVAILABLE")
+    except DiagnosticBase:
+        raise
+    except Exception:
+        raise ReviewDiagnostic("MODEL_UNAVAILABLE") from None
+
+
+def _base_context(gh,pr,f):
+    if f["status"]=="added":
+        return ""
+    try:
+        source=source_text(gh,f["filename"],pr["base"]["sha"])
+        return source if len(source.encode("utf-8"))<=2000 else ""
+    except Exception:
+        return ""
+
+
+def _review_prompt(pr,f,base_context):
+    path=f["filename"]
+    if contains_secret(f["patch"]) or contains_secret(base_context):
+        raise ReviewDiagnostic("CONTEXT_SECRET",path)
+    return json.dumps({"title":redact_secrets(pr["title"])[:300],
+        "description":redact_secrets(pr["body"] or "")[:2000],
+        "file":path,"patch":f["patch"],"base_context":base_context,
+        "chunk_index":f["chunk_index"],"chunk_total":f["chunk_total"]},ensure_ascii=False)
+
+
+def _review_response(response,path,patch):
+    if not isinstance(response,dict):
+        raise ReviewDiagnostic("MODEL_RESPONSE",path)
+    if response.get("done_reason")=="length":
+        raise ReviewDiagnostic("MODEL_TRUNCATED",path)
+    if response.get("done") is not True or response.get("done_reason")!="stop":
+        raise ReviewDiagnostic("MODEL_INCOMPLETE",path)
+    message=response.get("message")
+    if not isinstance(message,dict) or not isinstance(message.get("content"),str):
+        raise ReviewDiagnostic("MODEL_RESPONSE",path)
+    try:
+        value=json.loads(message["content"])
+    except (ValueError,TypeError):
+        raise ReviewDiagnostic("REVIEW_JSON",path) from None
+    return validate_review(value,path,patch)
+
+
+def _review_file(pr,f,policy,base_context):
+    path=f["filename"]
+    prompt=_review_prompt(pr,f,base_context)
+    if len((policy+prompt).encode("utf-8"))>12000:
+        raise ReviewDiagnostic("PATCH_BUDGET",path)
+    try:
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
-            "model":MODEL,"stream":False,"format":"json","options":{"temperature":0,"num_ctx":8192,"num_predict":1200},
+            "model":MODEL,"stream":False,"format":REVIEW_SCHEMA,
+            "options":{"temperature":0,"num_ctx":16384,"num_predict":1600},
             "messages":[{"role":"system","content":policy},{"role":"user","content":prompt}]})
-        if response.get("done") is not True or response.get("done_reason")!="stop":
-            raise Blocked("local review did not finish")
-        part,unsure=validate_review(json.loads(response["message"]["content"]),f["filename"],f["patch"])
-        findings.extend(part); uncertain|=unsure
-    return findings,uncertain
+    except Exception as exc:
+        raise request_diagnostic(exc,path) from None
+    return _review_response(response,path,f["patch"])
+
+
+def _review_chunks(pr,chunks,policy,contexts):
+    findings=[]; uncertain=False; diagnostics=[]
+    for f in chunks:
+        path=f["filename"]
+        suffix=f" (chunk {f['chunk_index']}/{f['chunk_total']})"
+        try:
+            part,unsure=_review_file(pr,f,policy,contexts[path])
+            findings.extend(part); uncertain|=unsure
+        except DiagnosticBase as exc:
+            diagnostics.append(exc.message()+suffix)
+        except Exception:
+            diagnostics.append(ReviewDiagnostic("INTERNAL_REVIEW",path).message()+suffix)
+    return findings,uncertain,diagnostics
+
+
+def ai_review(gh,pr,files):
+    _verify_model()
+    policy=POLICY.read_text()
+    contexts={}; accepted=[]; diagnostics=[]
+    for f in files:
+        path=f["filename"]
+        base_context=_base_context(gh,pr,f)
+        if contains_secret(f["patch"]) or contains_secret(base_context):
+            diagnostics.append(ReviewDiagnostic("CONTEXT_SECRET",path).message())
+        else:
+            contexts[path]=base_context
+            accepted.append(f)
+    try:
+        chunks=plan_reviews(accepted)
+    except PatchError:
+        return [],False,diagnostics+[ReviewDiagnostic("PATCH_BUDGET").message()]
+    findings,uncertain,errors=_review_chunks(pr,chunks,policy,contexts)
+    return findings,uncertain,diagnostics+errors
 
 
 def safe(value):
@@ -269,24 +351,35 @@ def safe(value):
     return redact_secrets(str(value)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
 
 
-def report(gh,pr,problems,findings,passed,*,pending=False):
-    sha=pr["head"]["sha"]; base=pr["base"]["sha"]
-    current=gh.pr(pr["number"])
-    if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
-        raise Blocked("head or base changed during review")
+def _review_state(passed,pending,phase):
     state="pending" if pending and not passed else ("success" if passed else "failure")
-    heading={"pending":"Waiting for required CI — merge blocked","success":"Review passed","failure":"Merge blocked / manual review required"}[state]
+    heading={"pending":"Waiting for required CI — merge blocked",
+             "success":"Review passed","failure":"Merge blocked / manual review required"}[state]
+    if phase=="reviewing" and state=="pending":
+        heading="AI and deterministic review running — merge blocked"
+    elif phase=="manual" and passed:
+        heading="Review passed — independent manual merge required"
+    return state,heading
+
+
+def _render_report(sha,base,heading,problems,findings,gates=()):
     lines=[MARKER,"## ArunLabs PR Guardian","",
-           "Head: "+sha+" · Base: "+base,
-           "**"+heading+"**",""]
+           "Head: "+sha+" · Base: "+base,"**"+heading+"**",""]
     lines+=["- "+safe(p) for p in problems]
+    if gates:
+        lines+=["","### Automatic merge conditions"]
+        lines+=["- "+safe(item.message()) for item in gates]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
                 "Location: "+safe(f["line"])+" · Source: "+safe(f.get("origin","AI")),
                 "Finding: "+safe(f["explanation"]),
                 "Suggestion: "+safe(f["suggestion"])]
     lines+=["","AI review is advisory evidence, not proof of correctness. Existing CI and protected branch rules remain authoritative."]
-    body="\n".join(lines)[:60000]
+    return "\n".join(lines)[:60000]
+
+
+def _publish_report(gh,pr,body,state):
+    sha=pr["head"]["sha"]; base=pr["base"]["sha"]
     comments=gh.pages("/issues/"+str(pr["number"])+"/comments")
     existing=next((c for c in comments if c["user"]["login"]=="github-actions[bot]"
                    and c["body"].startswith(MARKER)),None)
@@ -297,6 +390,29 @@ def report(gh,pr,problems,findings,passed,*,pending=False):
     gh.api("/statuses/"+sha,"POST",{"state":state,
         "context":STATUS,"description":"base:"+base,
         "target_url":"https://github.com/"+gh.repo+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]})
+
+
+def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
+    sha=pr["head"]["sha"]; base=pr["base"]["sha"]
+    current=gh.pr(pr["number"])
+    if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
+        raise Blocked("head or base changed during review")
+    state,heading=_review_state(passed,pending,phase)
+    gates=inspect_gates(gh,pr,required=set().union(*REQUIRED.values(),{STATUS}),
+        status_context=STATUS,sensitive=sensitive,
+        enabled=auto_merge_enabled(os.environ.get("GUARDIAN_AUTOMERGE","")),review_state=state)
+    try:
+        ci=ci_state(gh,pr)
+        gates.insert(0,gate("Required CI inventory",not ci,"; ".join(ci) if ci else "All required workflows and jobs passed."))
+    except Exception:
+        gates.insert(0,unknown("Required CI inventory","Could not verify workflow/job results."))
+    body=_render_report(sha,base,heading,problems,findings,gates)
+    summary=os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary,"a",encoding="utf-8") as out:
+            out.write(body+"\n\n")
+    print("Guardian review state:",state,"|",phase or "final",flush=True)
+    _publish_report(gh,pr,body,state)
 
 
 def review(gh,number):
@@ -320,60 +436,108 @@ def review(gh,number):
             if any(f["severity"]=="critical" for f in findings):
                 problems.append("AI review withheld because a credential pattern was detected.")
             else:
-                ai_findings,uncertain=ai_review(gh,pr,files)
+                ai_findings,uncertain,diagnostics=ai_review(gh,pr,files)
                 findings.extend(ai_findings)
+                problems.extend(diagnostics)
                 if uncertain:
                     problems.append("At least one review category is uncertain or has concerns.")
                 if any(f["severity"] in ("critical","high","medium") for f in ai_findings):
                     problems.append("Blocking AI findings require review and correction.")
+        except DiagnosticBase as exc:
+            problems.append(exc.message())
         except Exception:
-            problems.append("Automated review incomplete or unavailable; manual review required.")
+            problems.append(ReviewDiagnostic("INTERNAL_REVIEW").message())
     passed=not problems
-    report(gh,pr,problems+manual,findings,passed)
+    if manual and passed:
+        report(gh,pr,problems+manual,findings,passed,phase="manual")
+    else:
+        report(gh,pr,problems+manual,findings,passed)
     if passed and not manual:
         with open(os.environ["GITHUB_OUTPUT"],"a") as out:
             out.write("eligible=true\nnumber="+str(number)+"\nhead="+pr["head"]["sha"]+
                       "\nbase="+pr["base"]["sha"]+"\n")
 
 
-def merge(gh,number,head,base):
-    # No implicit or admin bypass. A dedicated repo-limited credential is
-    # required so normal push CI runs on main after merging.
-    pr=gh.pr(number)
-    if (pr["head"]["sha"]!=head or pr["base"]["sha"]!=base or pr["mergeable"] is not True
-            or pr["mergeable_state"]!="clean" or not any(
-                x["name"]=="guardian-automerge" for x in pr["labels"])):
-        raise Blocked("PR not currently authorized and clean")
-    if ci_state(gh,pr):
-        raise Blocked("CI no longer all green")
-    if any(sensitive(f["filename"]) for f in files_for_review(gh,pr)):
-        raise Blocked("sensitive files require manual merge")
-    statuses=gh.pages("/commits/"+head+"/statuses")
-    latest=next((s for s in statuses if s["context"]==STATUS),None)
-    if not latest or latest["state"]!="success" or latest["description"]!="base:"+base or latest["creator"]["login"]!="github-actions[bot]":
-        raise Blocked("fresh trusted review status missing")
-    rules=gh.pages("/rules/branches/main")
+def _fresh_review_state(gh,pr):
+    try:
+        latest=next((s for s in gh.pages("/commits/"+pr["head"]["sha"]+"/statuses")
+                     if s["context"]==STATUS),None)
+        if (latest and latest["description"]=="base:"+pr["base"]["sha"] and
+                latest["creator"]["login"]=="github-actions[bot]"):
+            return latest["state"]
+    except Exception:
+        pass
+    return "unverified"
+
+
+def _credential_inventory(gh,pr):
+    if not gh.token:
+        return [gate("Protected merge credential",False,"GUARDIAN_MERGE_TOKEN is missing.")]
+    result=credential_gates(gh,os.environ.get("GUARDIAN_MERGE_ACTOR",""),
+                           lambda:request("https://api.github.com/user",token=gh.token))
+    try:
+        gh.pr(pr["number"])
+        gh.api("/actions/runs?per_page=1")
+        gh.api("/commits/"+pr["head"]["sha"]+"/check-runs?per_page=1")
+        gh.api("/commits/"+pr["head"]["sha"]+"/statuses?per_page=1")
+        gh.api("/rules/branches/main")
+        gh.api("/branches/main")
+        result.append(gate("Credential read access",True,"Required repository read endpoints responded."))
+    except Exception:
+        result.append(unknown("Credential read access","One or more required endpoints could not be read."))
+    return result
+
+
+def _merge_inventory(gh,pr,head,base,*,credential_client=None):
     required=set().union(*REQUIRED.values(),{STATUS})
-    actual=set()
-    for r in rules:
-        if r["type"]=="required_status_checks" and r["parameters"].get("strict_required_status_checks_policy") is True:
-            actual.update(c["context"] for c in r["parameters"]["required_status_checks"])
-    if not required.issubset(actual) or not any(r["type"]=="pull_request" for r in rules):
-        raise Blocked("strict active branch ruleset does not require every gate")
-    # Check all latest reported check runs, not merely the named required jobs.
-    merge_head=pr.get("merge_commit_sha")
-    if not isinstance(merge_head,str) or not SHA.fullmatch(merge_head):
-        raise Blocked("merge test commit unavailable")
-    checks=gh.pages("/commits/"+head+"/check-runs?filter=latest","check_runs")
-    if merge_head!=head:
-        checks+=gh.pages("/commits/"+merge_head+"/check-runs?filter=latest","check_runs")
-    if any(c["status"]!="completed" or c["conclusion"]!="success" for c in checks):
-        raise Blocked("additional check not successful")
-    latest_contexts={}
-    for s in statuses:
-        latest_contexts.setdefault(s["context"],s["state"])
-    if any(v!="success" for v in latest_contexts.values()):
-        raise Blocked("additional commit status not successful")
+    result=inspect_gates(gh,pr,required=required,status_context=STATUS,sensitive=sensitive,
+        enabled=auto_merge_enabled(os.environ.get("GUARDIAN_AUTOMERGE","")),
+        review_state=_fresh_review_state(gh,pr))
+    # Replace the review-job placeholder with protected-job evidence.
+    result=[item for item in result if item.name!="Protected merge credential"]
+    result.append(gate("Exact reviewed commit",pr["head"]["sha"]==head and pr["base"]["sha"]==base,
+                       "Head and base must match the reviewed revisions."))
+    try:
+        problems=ci_state(gh,pr)
+        result.append(gate("Required CI inventory",not problems,
+                           "; ".join(problems) if problems else "All required workflows and jobs passed."))
+    except Exception:
+        result.append(unknown("Required CI inventory","Could not verify required workflow/job results."))
+    try:
+        files_for_review(gh,pr)
+        result.append(gate("Complete bounded diff",True,"All changed-file patches validated."))
+    except Exception:
+        result.append(gate("Complete bounded diff",False,"Diff inventory incomplete or outside review budget."))
+    result.extend(_credential_inventory(credential_client or gh,pr))
+    return result
+
+
+def _write_gate_summary(gates):
+    summary=os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary,"a",encoding="utf-8") as out:
+            out.write("## Protected merge configuration and eligibility\n\n")
+            for item in gates:
+                out.write("- "+safe(item.message())+"\n")
+    print("Guardian merge gates:",sum(item.passed for item in gates),"/",len(gates),"passed",flush=True)
+
+
+def audit_configuration(gh,number):
+    # Read-only: even a clean audit must never merge or modify branch settings.
+    reader=GitHub(os.environ["GH_READ_TOKEN"])
+    pr=reader.pr(number)
+    gates=_merge_inventory(reader,pr,pr["head"]["sha"],pr["base"]["sha"],credential_client=gh)
+    _write_gate_summary(gates)
+    return all(item.passed for item in gates)
+
+
+def merge(gh,number,head,base):
+    pr=gh.pr(number)
+    gates=_merge_inventory(gh,pr,head,base)
+    _write_gate_summary(gates)
+    if not all(item.passed for item in gates):
+        raise Blocked("merge gate inventory contains blockers; see Actions summary")
+    # Strict GitHub rules remain authoritative at the final compare-and-merge.
     if gh.api("/branches/main")["commit"]["sha"]!=base:
         raise Blocked("main advanced; fresh review required")
     result=gh.api("/pulls/"+str(number)+"/merge","PUT",{"sha":head,"merge_method":"merge"})
@@ -383,7 +547,11 @@ def merge(gh,number,head,base):
 
 
 def main():
-    gh=GitHub(os.environ["GH_TOKEN"])
+    gh=GitHub(os.environ.get("GH_TOKEN",""))
+    if sys.argv[1]=="audit-configuration":
+        if not audit_configuration(gh,int(sys.argv[2])):
+            raise Blocked("configuration audit reported blocked or unverified gates")
+        return
     if sys.argv[1]=="merge":
         merge(gh,int(sys.argv[2]),sys.argv[3],sys.argv[4])
         return
@@ -399,14 +567,14 @@ def main():
         pr=gh.pr(number)
         if os.environ["GITHUB_EVENT_NAME"]!="workflow_dispatch" and pr["head"]["sha"]!=run["head_sha"]:
             return
-        if sys.argv[1]=="preflight":
+        if sys.argv[1]=="setup-failed":
+            report(gh,pr,[ReviewDiagnostic("MODEL_SETUP").message()],[],False)
+        elif sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
             if problems:
                 report(gh,pr,problems,[],False,pending=getattr(problems,"pending",False))
             else:
-                gh.api("/statuses/"+pr["head"]["sha"],"POST",{"state":"pending",
-                    "context":STATUS,"description":"base:"+pr["base"]["sha"],
-                    "target_url":"https://github.com/"+gh.repo+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]})
+                report(gh,pr,[],[],False,pending=True,phase="reviewing")
                 with open(os.environ["GITHUB_OUTPUT"],"a") as out:
                     out.write("ready=true\n")
         else:
