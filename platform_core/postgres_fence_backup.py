@@ -56,50 +56,54 @@ def _verify_hold(conn):
 
 def _fence_digest(database, *, key, held=False, max_rows=100000):
     with database.transaction(read_only=True) as conn:
-        conn.execute("SET LOCAL row_security = off")
-        if held:
-            _verify_hold(conn)
-        elif _hold_present(conn):
-            raise RecoveryError("held restore cannot be backed up as a released source")
-        _verify_release_gate(conn)
-        if type(max_rows) is not int or not 1<=max_rows<=1000000:
-            raise ValueError("bounded row limit required")
-        digest=hmac.new(key,b"uai-pg-fence-manifest-v2\0",hashlib.sha256)
-        # Exact owner-only sidecar rows, including immutable receipt and scope keys.
-        remaining=max_rows
-        for table in ("historical_projects","release_receipt"):
-            rows=conn.execute(
-                "SELECT pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.to_jsonb(t)::text,'UTF8'))"
-                " AS row_digest FROM uai_recovery_fence."+table+" t ORDER BY row_digest LIMIT %s",
-                (remaining+1,)).fetchall()
-            if not rows or len(rows)>remaining:
-                raise RecoveryError("invalid fence row inventory or bound")
-            digest.update(table.encode("ascii")+b"\0"+len(rows).to_bytes(8,"big"))
-            for row in rows:
-                if len(row)!=1 or not isinstance(row[0],(bytes,memoryview)) or len(row[0])!=32:
-                    raise RecoveryError("invalid fence row digest")
-                digest.update(row[0])
-            remaining-=len(rows)
-        # Include platform catalog fingerprints (including ALWAYS trigger
-        # definitions) and non-consuming sequence state. ACLs are deliberately
-        # omitted by pg_dump; gate ACL checks and hold are verified separately.
-        schema={name:_schema_fingerprint(name,_bounded(conn,sql))
-                for name,sql in _SCHEMA.items()}
-        sidecar_schema={name:_schema_fingerprint(name,_bounded(conn,sql.replace(
-            "'uai_persistence'","'uai_recovery_fence'"))) for name,sql in _SCHEMA.items()}
-        seq=conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone()
-        highest=conn.execute("SELECT coalesce(max(seq),0) FROM uai_persistence.audit_events").fetchone()
-        config=conn.execute("""SELECT seqincrement,seqmax,seqmin,seqcycle,seqcache
-            FROM pg_catalog.pg_sequence WHERE seqrelid=
-            'uai_persistence.audit_events_seq_seq'::regclass""").fetchone()
-        if (not seq or not highest or not config or config[0]!=1 or config[2]!=1
-                or config[3] or config[4]!=1 or type(seq[0]) is not int
-                or type(seq[1]) is not bool or type(highest[0]) is not int
-                or not highest[0]<seq[0]+int(seq[1])<=config[1]):
-            raise RecoveryError("unsafe audit sequence state")
-        digest.update(json.dumps({"schema":schema,"sidecar_schema":sidecar_schema,"sequence":list(seq)},
-            sort_keys=True,separators=(",",":")).encode("ascii"))
-        return digest.hexdigest()
+        return _fence_digest_connection(conn,key=key,held=held,max_rows=max_rows)
+
+
+def _fence_digest_connection(conn, *, key, held=False, max_rows=100000):
+    conn.execute("SET LOCAL row_security = off")
+    if held:
+        _verify_hold(conn)
+    elif _hold_present(conn):
+        raise RecoveryError("held restore cannot be backed up as a released source")
+    _verify_release_gate(conn)
+    if type(max_rows) is not int or not 1<=max_rows<=1000000:
+        raise ValueError("bounded row limit required")
+    digest=hmac.new(key,b"uai-pg-fence-manifest-v2\0",hashlib.sha256)
+    # Exact owner-only sidecar rows, including immutable receipt and scope keys.
+    remaining=max_rows
+    for table in ("historical_projects","release_receipt"):
+        rows=conn.execute(
+            "SELECT pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.to_jsonb(t)::text,'UTF8'))"
+            " AS row_digest FROM uai_recovery_fence."+table+" t ORDER BY row_digest LIMIT %s",
+            (remaining+1,)).fetchall()
+        if not rows or len(rows)>remaining:
+            raise RecoveryError("invalid fence row inventory or bound")
+        digest.update(table.encode("ascii")+b"\0"+len(rows).to_bytes(8,"big"))
+        for row in rows:
+            if len(row)!=1 or not isinstance(row[0],(bytes,memoryview)) or len(row[0])!=32:
+                raise RecoveryError("invalid fence row digest")
+            digest.update(row[0])
+        remaining-=len(rows)
+    # Include platform catalog fingerprints (including ALWAYS trigger
+    # definitions) and non-consuming sequence state. ACLs are deliberately
+    # omitted by pg_dump; gate ACL checks and hold are verified separately.
+    schema={name:_schema_fingerprint(name,_bounded(conn,sql))
+            for name,sql in _SCHEMA.items()}
+    sidecar_schema={name:_schema_fingerprint(name,_bounded(conn,sql.replace(
+        "'uai_persistence'","'uai_recovery_fence'"))) for name,sql in _SCHEMA.items()}
+    seq=conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone()
+    highest=conn.execute("SELECT coalesce(max(seq),0) FROM uai_persistence.audit_events").fetchone()
+    config=conn.execute("""SELECT seqincrement,seqmax,seqmin,seqcycle,seqcache
+        FROM pg_catalog.pg_sequence WHERE seqrelid=
+        'uai_persistence.audit_events_seq_seq'::regclass""").fetchone()
+    if (not seq or not highest or not config or config[0]!=1 or config[2]!=1
+            or config[3] or config[4]!=1 or type(seq[0]) is not int
+            or type(seq[1]) is not bool or type(highest[0]) is not int
+            or not highest[0]<seq[0]+int(seq[1])<=config[1]):
+        raise RecoveryError("unsafe audit sequence state")
+    digest.update(json.dumps({"schema":schema,"sidecar_schema":sidecar_schema,"sequence":list(seq)},
+        sort_keys=True,separators=(",",":")).encode("ascii"))
+    return digest.hexdigest()
 
 
 def _capture(database, platform_key, fence_key, *, held=False, max_rows=100000):
