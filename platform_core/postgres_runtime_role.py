@@ -187,7 +187,11 @@ class ContextRuntimeRole:
                 if execute and conn.execute(
                         "SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
                         ("recovery.quarantined",)).fetchone():
-                    raise RuntimeRoleError("quarantined restore cannot receive runtime grants")
+                    from .postgres_recovery_release import _verify_release_gate
+                    try:
+                        _verify_release_gate(conn, self.role)
+                    except Exception:
+                        raise RuntimeRoleError("quarantined restore cannot receive runtime grants without a verified release gate") from None
                 missing = self._inspect(conn)
                 if execute:
                     # PostgresTarget validates the role against a strict identifier grammar.
