@@ -3,6 +3,7 @@ import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
 import re
+import sqlite3
 import time
 from urllib.parse import urlsplit
 
@@ -72,6 +73,9 @@ class WorkloadMiddleware:
             principal=await asyncio.to_thread(self.registry.resolve,scope.get('uaip.verified_peer'))
         except AccessDenied:
             response=JSONResponse({'detail':'Workload authentication required'},status_code=401,headers={'Cache-Control':'no-store'})
+            return await response(scope,receive,send)
+        except (sqlite3.Error,OSError):
+            response=JSONResponse({'detail':'Workload authentication unavailable'},status_code=503,headers={'Cache-Control':'no-store'})
             return await response(scope,receive,send)
         token=_current_workload.set(principal)
         try: await self.app(scope,receive,send)
