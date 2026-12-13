@@ -114,7 +114,9 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
         match=_BEARER.fullmatch(authorization[0])
         if not match:
             raise HTTPException(401,"Invalid credentials",headers={"WWW-Authenticate":"Bearer"})
-        challenge={"WWW-Authenticate":f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'}
+        required=(required_scope,) if isinstance(required_scope,str) else required_scope
+        scope_text=" ".join(required)
+        challenge={"WWW-Authenticate":f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {scope_text}"'}
         try:
             claims=await verifier.verify(match.group(1))
         except InsufficientScope:
@@ -123,7 +125,7 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
             raise HTTPException(401,"Invalid credentials",headers={"WWW-Authenticate":"Bearer"}) from None
         except IntrospectionUnavailable:
             raise HTTPException(503,"Authentication service unavailable") from None
-        if required_scope not in claims.scopes:
+        if not all(scope in claims.scopes for scope in required):
             raise HTTPException(403,"Insufficient scope",headers=challenge)
         try:
             principal=bindings.resolve(claims.issuer,claims.subject)
