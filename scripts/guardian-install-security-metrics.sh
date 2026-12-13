@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-dir="$RUNNER_TEMP/guardian-security-metrics"
-test ! -e "$dir"
+umask 077
+dir="$(mktemp -d "$RUNNER_TEMP/guardian-security-metrics.XXXXXX")"
 python -m venv "$dir"
 "$dir/bin/python" -m pip --isolated install --disable-pip-version-check \
   --index-url https://pypi.org/simple --require-hashes --only-binary=:all: \
