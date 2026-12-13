@@ -706,6 +706,139 @@ class RealPostgresTests(unittest.TestCase):
             self._backup_roundtrip(database, dsn)
         if os.environ.get("UAI_TEST_POSTGRES_LIVE_VAULT")=="1":
             asyncio.run(self._live_vault_broker(database,roles["broker"],writer,reviewer,worker))
+        if os.environ.get("UAI_TEST_POSTGRES_NATIVE_HTTP")=="1":
+            asyncio.run(self._native_http_checks(database,roles,writer,reviewer,worker))
+
+    async def _native_http_checks(self,database,roles,writer,reviewer,worker):
+        import base64
+        import json
+        import sqlite3
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        import httpx
+        from platform_core.context_store import ContextStore, Principal
+        from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
+        from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield json.dumps(claims).encode()
+
+        issuer="https://issuer.example"
+        scopes="platform.access context.read context.write artifact.read artifact.write handoff.read handoff.write"
+        claims={"active":True,"iss":issuer,"sub":"writer-sub","aud":"native-api",
+                "scope":scopes,"token_type":"Bearer","exp":time.time()+3600,
+                "tenant_id":"untrusted-tenant"}
+        calls=[]
+        def introspect(request):
+            calls.append(request.method)
+            return httpx.Response(200,stream=Stream())
+        verifier=TokenVerifier(IntrospectionConfig(
+            endpoint=issuer+"/introspect",client_id="fixture",client_secret="fixture",
+            issuer=issuer,audience="native-api",required_scope="platform.access"),
+            transport=httpx.MockTransport(introspect))
+        with database.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('http-other','p')")
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES ('http-other','p','other','writer')")
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('http-other','other',2,'human')")
+        other=Principal("http-other","other")
+        bindings=NativeHumanBindings({(issuer,"writer-sub"):writer,(issuer,"reviewer-sub"):reviewer,
+                                      (issuer,"worker-sub"):worker,(issuer,"other-sub"):other})
+        with tempfile.TemporaryDirectory() as tmp:
+            audit=ContextStore(Path(tmp)/"audit.sqlite")
+            app=create_postgres_app(roles["context"],roles["document"],bindings,verifier,audit_store=audit)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                        base_url="https://native.example") as client:
+                headers={"Authorization":"Bearer fixture-access"}
+                root="/v1/projects/p"
+                async def get(path,expected):
+                    response=await client.get(root+path,headers=headers)
+                    self.assertEqual(response.status_code,expected,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    return response.json()
+                async def post(path,body,expected):
+                    response=await client.post(root+path,headers=headers,json=body)
+                    self.assertEqual(response.status_code,expected,response.text)
+                    return response.json()
+
+                self.assertEqual((await client.get(root+"/contexts")).status_code,401)
+                self.assertEqual((await client.get(root+"/contexts",headers=[
+                    ("Authorization","Bearer fixture-access"),("Authorization","Bearer second")])).status_code,401)
+                claims["scope"]="platform.access"
+                await get("/contexts",403)
+                claims["scope"]=scopes
+                claims["sub"]="unknown-sub"
+                await get("/contexts",403)
+                claims["sub"]="worker-sub"
+                await get("/contexts",404)
+                claims["sub"]="writer-sub"
+                first=await post("/contexts",{"summary":"Native HTTP fixture","content":"original revision"},201)
+                cid=first["context_id"]
+                path="/contexts/"+cid
+                self.assertEqual(first["tenant_id"],"t")
+                self.assertEqual(first["author"],writer.user_id)
+                await post("/contexts",{"summary":"Native HTTP fixture","content":"changed revision",
+                    "context_id":cid,"expected_version":1},201)
+                await post("/contexts",{"summary":"Native HTTP fixture","content":"stale",
+                    "context_id":cid,"expected_version":1},409)
+                self.assertEqual((await get(path+"?version=1",200))["content"],"original revision")
+                self.assertEqual((await get(path,200))["content"],"changed revision")
+                found=await get("/context-search?q=Native%20HTTP%20fixture",200)
+                self.assertIn(cid,[item["context_id"] for item in found["items"]])
+                self.assertNotIn("content",found["items"][0])
+                artifact=await post("/artifacts",{"title":"Fixture bytes",
+                    "content_base64":base64.b64encode(b"fixture bytes").decode()},201)
+                self.assertNotIn("content",artifact)
+                aid=artifact["artifact_id"]
+                self.assertEqual(base64.b64decode((await get("/artifacts/"+aid,200))["content_base64"]),
+                                 b"fixture bytes")
+                handoff=await post("/handoffs",{"summary":"Fixture handoff","instructions":"reviewed",
+                    "context_refs":[{"context_id":cid,"version":1}]},201)
+                hid=handoff["handoff_id"]
+                self.assertEqual((await get("/handoffs/"+hid,200))["context_refs"],
+                                 [{"context_id":cid,"version":1}])
+                self.assertIn(aid,[item["artifact_id"] for item in (await get("/artifacts",200))["items"]])
+                self.assertIn(hid,[item["handoff_id"] for item in (await get("/handoffs",200))["items"]])
+                claims["sub"]="other-sub"
+                for denied in (path,"/artifacts/"+aid,"/handoffs/"+hid):
+                    await get(denied,404)
+                self.assertEqual((await get("/contexts",200))["items"],[])
+                claims["sub"]="reviewer-sub"
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE tenant_id='t' AND project_id='p' AND user_id=%s",(reviewer.user_id,))
+                await get(path,200)
+                await post("/contexts",{"summary":"Denied","content":"viewer write"},404)
+                with database.transaction() as conn:
+                    conn.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','context',%s,3,1)",(cid,))
+                await get(path,404)
+                await get("/handoffs/"+hid,404)
+                self.assertNotIn(cid,[item["context_id"] for item in
+                    (await get("/context-search?q=Native%20HTTP%20fixture",200))["items"]])
+                claims["sub"]="writer-sub"
+                with database.transaction() as conn:
+                    conn.execute("DELETE FROM uai_persistence.document_labels WHERE tenant_id='t' AND project_id='p' AND resource_id=%s",(cid,))
+                    conn.execute("INSERT INTO uai_persistence.principal_suspensions (tenant_id,user_id) VALUES ('t',%s)",(writer.user_id,))
+                await get(path,404)
+                with database.transaction() as conn:
+                    conn.execute("DELETE FROM uai_persistence.principal_suspensions WHERE tenant_id='t' AND user_id=%s",(writer.user_id,))
+                await get(path,200)
+                before=len(calls)
+                with patch("platform_core.http_audit.SecurityEvents.record",side_effect=sqlite3.OperationalError("fixture")):
+                    await get(path,503)
+                self.assertEqual(len(calls),before)
+                invalid=await post("/contexts",{"summary":"Fixture","content":"fixture-private-value",
+                                               "unexpected":"fixture-private-value"},422)
+                self.assertNotIn("fixture-private-value",json.dumps(invalid))
+                self.assertEqual((await client.get(root+"/tasks",headers=headers)).status_code,404)
+                with audit._connect() as conn:
+                    events=[dict(row) for row in conn.execute("SELECT * FROM security_events")]
+                    self.assertEqual(conn.execute("SELECT count(*) FROM context_revisions").fetchone()[0],0)
+                self.assertTrue(any(row["actor_id"]==writer.user_id for row in events))
+                for forbidden in ("fixture-access","writer-sub","original revision",cid):
+                    self.assertNotIn(forbidden,json.dumps(events))
+        print("Native PostgreSQL authenticated HTTP context/artifact/handoff exchange, isolation and revocation verified")
 
     async def _live_vault_broker(self,database,runtime,writer,reviewer,worker):
         """Combined real Vault and restricted native PostgreSQL; HTTP effect mocked."""
