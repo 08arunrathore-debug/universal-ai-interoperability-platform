@@ -45,3 +45,32 @@ metadata-only receipts and rollback of a source insert. SQL-shaped fixtures
 test expiry, stale acknowledgement, backoff, authorization and rollback.
 Concurrent claim stress, real broker integration, durable consumer
 deduplication and production security acceptance remain pending.
+
+## Native network pull and durable consumption
+
+The opt-in create_postgres_outbox_app factory exposes only POST
+/v1/projects/{project_id}/execution-events/claim and
+/{event_id}/finish to a certificate-matched service OAuth principal with
+both task.outbox.deliver and task.read. Use the verified TLS 1.3 workload
+adapter, independent restricted delivery role and operator-owned identity
+configuration. No human listener, producer writes or task execution.
+A claim returns one delivery or null; finish requires the exact lease token
+and explicit boolean acknowledgement. No automatic retries.
+
+NativeEventInbox is a separate private file-backed metadata-only consumer
+ledger, bound to one tenant/project. It validates exact fields and commits
+before acknowledgement. Identical event IDs/content deduplicate; changed
+content or another binding conflicts. consume_once accepts a trusted
+operator-configured HTTPS mTLS/OAuth client with a fixed origin, verifies
+bounded responses and acknowledges only after durable local storage.
+No secrets or lease tokens are persisted in the inbox. Lost receipts are
+recovered by redelivery and deduplication, not re-execution. Keep the inbox
+for the replay horizon. No general broker, fan-out, automatic worker loop,
+exactly-once external effects or production deployment.
+
+Required PostgreSQL CI starts an actual loopback TLS 1.3 listener and two
+separate certificate-authenticated clients using mocked introspection. It
+checks competing claims, wrong-worker receipts, strict boolean and scopes,
+actual 30-second lease expiry, defer/backoff, persisted deduplication after
+reopening the inbox, terminal acknowledgements and certificate disable.
+No real IdP, cross-machine broker, business effects or paid service is used.
