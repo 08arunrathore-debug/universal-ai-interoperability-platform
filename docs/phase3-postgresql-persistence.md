@@ -264,3 +264,52 @@ rehearsal followed by a normal committed migration are included in CI.
 Production-sized restore/rehearsal, full schema/sequence/grant reconciliation,
 quarantine of historical execution state, and measured recovery drills
 remain pending.
+
+## Restored-state quarantine and offline execution fence (version 18)
+
+After authenticating and restoring a version-18 archive, trusted operators
+can apply `platform_core.postgres_recovery_quarantine.quarantine` once.
+The original encrypted backup must be retained because quarantine replaces
+the restored project access policies. Fence old hosts, workers, connector
+credentials and external dispatch separately before running this operation.
+The target must have a distinct database name, matching server major,
+owner-only direct CONNECT grants and no other sessions; inherited and
+privileged access still requires independent operator isolation.
+
+```python
+from platform_core.postgres_recovery_quarantine import quarantine
+report = quarantine(restored, manifest, backup_key,
+                    source_database="original_db", isolated=True)
+assert report["quarantined"] and not report["activation_allowed"]
+```
+
+This validates the authenticated baseline and uses one serializable
+transaction under the migration lock. It cancels unfinished task intents
+using the existing append-only event path, removes restored memberships,
+disables application registrations and agent/model/connector configurations
+(incrementing enabled descriptor revisions), and installs an explicit
+deny-all access policy for every restored project. Completed task results,
+existing outcomes and historical approvals, claims, credential-use records
+and outbox events remain intact. An audit event per project binds the
+quarantine to the verified manifest. The committed fence is independently
+rechecked. The runtime role grant helper rejects execution when a quarantine
+audit marker exists, even if memberships are accidentally reinstated.
+Read-only grant inspection is still allowed. No release API is provided.
+
+Unresolved execution claims, external requests and unacknowledged outbox
+events are counted for reconciliation; none are retried, fabricated as
+acknowledged, or claimed to have been applied. Quarantine does not determine
+whether historical external effects occurred after the backup. Do not
+manually bypass the grant guard or replace the deny-all policy. A future
+recovery release procedure must independently reconcile identities, policy,
+sequence/privilege/schema state, upstream effects, and permanently fence
+historical requests and deliveries before granting any runtime access. Old
+hosts must remain fenced. No activation, key rotation, or production
+migration occurs.
+
+Fixture regressions cover explicit isolation, authenticated baseline,
+rollback and postcommit failure, fence verification and blocked runtime
+grants. The disposable PostgreSQL archive integration also checks real
+quarantine, preserved completed outcomes, cancelled pending intent,
+denial after membership reintroduction and source isolation. Production
+cutover and independently assessed recovery release remain outstanding.

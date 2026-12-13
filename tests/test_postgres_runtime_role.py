@@ -27,6 +27,7 @@ class Fixture:
         self.extra = []
         self.fail = False
         self.flags = []
+        self.quarantined = False
 
     @contextmanager
     def transaction(self, **flags):
@@ -40,6 +41,8 @@ class Fixture:
 
     def execute(self, sql, params=()):
         self.calls.append((sql, params))
+        if "FROM uai_persistence.audit_events WHERE operation=" in sql:
+            return Result([(1,)] if self.quarantined else [])
         if "FROM pg_catalog.pg_roles" in sql:
             return Result([self.role] if self.role else [])
         if "pg_auth_members" in sql:
@@ -86,6 +89,13 @@ class RuntimeRoleTests(unittest.TestCase):
         self.assertNotIn(("TABLE", "uai_persistence.memberships", "INSERT"), self.fixture.grants)
         self.assertEqual(self.role.configure(execute=True)["grants"], [])
         self.assertTrue(self.role.configure()["verified"])
+
+    def test_quarantined_restore_cannot_receive_runtime_grants(self):
+        self.fixture.quarantined = True
+        self.assertFalse(self.role.configure()["verified"])
+        with self.assertRaisesRegex(RuntimeRoleError,"quarantined"):
+            self.role.configure(execute=True)
+        self.assertFalse(self.fixture.grants)
 
     def test_rejects_privileged_roles_and_schema_drift(self):
         for role in (None, (17, True, False, False, False, False, True),
