@@ -1049,10 +1049,119 @@ class RealPostgresTests(unittest.TestCase):
             third=backup_fenced(held,Path(tmp)/"third.enc",key,tools=tools,writers_fenced=True)
             self.assertNotEqual(third.fence_digest,fenced.fence_digest)
             print("Native PostgreSQL fresh-evidence held restore release and expanded replay fences verified")
+            self._recovery_failure_drill(dsn,tools,sealed,fenced,key,clone,
+                                         restored.target.database,fresh_evidence)
+
         print("Native PostgreSQL fence-aware encrypted backup/restore and durable offline hold verified")
 
 
+    def _recovery_failure_drill(self, dsn, tools, sealed, manifest, key,
+                                reference, source_name, evidence):
+        """Exercise real PostgreSQL commit and rollback boundaries in disposable CI."""
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import psycopg
+        from psycopg.conninfo import make_conninfo
+        from platform_core.postgres_fence_backup import restore_fenced, backup_fenced
+        from platform_core.postgres_held_recovery_release import release_held
+        from platform_core.postgres_recovery_verification import _capture_connection
+        from platform_core.postgres_runtime_role import ContextRuntimeRole, RuntimeRoleError
+        from platform_core.postgres_recovery_release import _verify_release_gate
+        from platform_core.recovery import RecoveryError
 
+        def target(name):
+            # Only fixed disposable database names, never a caller-supplied DB.
+            self.assertIn(name,("uai_ci_interrupted_restore","uai_ci_failed_release"))
+            with psycopg.connect(dsn,autocommit=True) as conn:
+                conn.execute("CREATE DATABASE "+name+" TEMPLATE template0")
+                conn.execute("REVOKE CONNECT ON DATABASE "+name+" FROM PUBLIC")
+            return PostgresDatabase(PostgresTarget(name,"uai_ci_owner"),
+                lambda: psycopg.connect(make_conninfo(dsn,dbname=name),autocommit=True))
+
+        def assert_held(db):
+            with db.transaction(read_only=True) as conn:
+                self.assertIsNotNone(conn.execute(
+                    "SELECT pg_catalog.to_regnamespace('uai_recovery_hold')").fetchone()[0])
+                self.assertFalse(conn.execute("""SELECT pg_catalog.has_database_privilege(
+                    'uai_ci_context',current_database(),'CONNECT')""").fetchone()[0])
+            with self.assertRaisesRegex(RuntimeRoleError,"offline restore hold"):
+                ContextRuntimeRole(db,"uai_ci_context").configure(execute=True)
+
+        interrupted=target("uai_ci_interrupted_restore")
+        # The real archive client commits, but the caller never sees success.
+        # This models an unknown pg_restore outcome without killing CI processes.
+        original_restore=tools.restore
+        def committed_but_failed(db,archive):
+            original_restore(db,archive)
+            raise RuntimeError("fixture private restore error")
+        with patch.object(tools,"restore",side_effect=committed_but_failed) as restore:
+            with self.assertRaises(RecoveryError) as error:
+                restore_fenced(interrupted,sealed,key,tools=tools,isolated=True)
+            self.assertNotIn("fixture private",str(error.exception))
+            restore.assert_called_once()
+        self.assertEqual(SchemaMigrator(interrupted).status()["version"],18)
+        assert_held(interrupted)
+        with patch.object(tools,"restore",wraps=original_restore) as restore:
+            with self.assertRaises(RecoveryError):
+                restore_fenced(interrupted,sealed,key,tools=tools,isolated=True)
+            restore.assert_not_called()
+
+        failed=target("uai_ci_failed_release")
+        self.assertEqual(restore_fenced(failed,sealed,key,tools=tools,isolated=True)["manifest"],manifest)
+
+        def state():
+            with failed.transaction(read_only=True) as conn:
+                return {
+                    "memberships":conn.execute("SELECT count(*) FROM uai_persistence.memberships").fetchone()[0],
+                    "policies":conn.execute("""SELECT tenant_id,project_id,classification,permissions,revision
+                        FROM uai_persistence.project_access_policies ORDER BY tenant_id,project_id""").fetchall(),
+                    "history":conn.execute("""SELECT event_id,operation,resource_id
+                        FROM uai_persistence.audit_events ORDER BY seq""").fetchall(),
+                    "scopes":conn.execute("""SELECT tenant_id,project_id
+                        FROM uai_recovery_fence.historical_projects ORDER BY tenant_id,project_id""").fetchall(),
+                    "receipt":conn.execute("SELECT * FROM uai_recovery_fence.release_receipt").fetchall(),
+                    "sequence":conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone(),
+                }
+        before=state()
+        # Fail after the actual hold DROP and all fence writes, before commit.
+        # The transaction must roll back DDL, memberships, policies and receipt.
+        calls=0
+        def fail_before_commit(conn,*args):
+            nonlocal calls
+            calls+=1
+            if calls==2:
+                self.assertIsNone(conn.execute(
+                    "SELECT pg_catalog.to_regnamespace('uai_recovery_hold')").fetchone()[0])
+                raise RuntimeError("fixture private release error")
+            return _capture_connection(conn,*args)
+        with patch("platform_core.postgres_held_recovery_release._capture_connection",
+                   side_effect=fail_before_commit):
+            with self.assertRaises(RecoveryError) as error:
+                release_held(failed,reference,manifest,key,evidence,source_database=source_name,
+                             isolated=True,consent=True)
+            self.assertNotIn("fixture private",str(error.exception))
+        self.assertEqual(calls,2)
+        assert_held(failed)
+        after=state()
+        # PostgreSQL sequence consumption is intentionally not rolled back.
+        self.assertGreater(after.pop("sequence")[0],before.pop("sequence")[0])
+        self.assertEqual(after,before)
+        with failed.transaction(read_only=True) as conn:
+            _verify_release_gate(conn)
+        with self.assertRaises(psycopg.Error):
+            with failed.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','p','writer','writer')")
+        # The old manifest no longer authenticates the sequence state. Never
+        # reset the sequence or try to force the operation through.
+        with self.assertRaisesRegex(RecoveryError,"fence manifest mismatch"):
+            release_held(failed,reference,manifest,key,evidence,source_database=source_name,
+                         isolated=True,consent=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RecoveryError,"held restore"):
+                backup_fenced(failed,Path(tmp)/"blocked.enc",key,tools=tools,writers_fenced=True)
+        assert_held(failed)
+        print("Native PostgreSQL interrupted restore and precommit release rollback failure drills verified")
 
 
 
