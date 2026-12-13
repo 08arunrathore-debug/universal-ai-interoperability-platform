@@ -12,12 +12,12 @@ import urllib.request
 import urllib.parse
 
 if __package__:
-    from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates
+    from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
-    from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates
+    from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
@@ -400,7 +400,7 @@ def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
     state,heading=_review_state(passed,pending,phase)
     gates=inspect_gates(gh,pr,required=set().union(*REQUIRED.values(),{STATUS}),
         status_context=STATUS,sensitive=sensitive,
-        enabled=os.environ.get("GUARDIAN_AUTOMERGE")=="true",review_state=state)
+        enabled=auto_merge_enabled(os.environ.get("GUARDIAN_AUTOMERGE","")),review_state=state)
     try:
         ci=ci_state(gh,pr)
         gates.insert(0,gate("Required CI inventory",not ci,"; ".join(ci) if ci else "All required workflows and jobs passed."))
@@ -491,7 +491,7 @@ def _credential_inventory(gh,pr):
 def _merge_inventory(gh,pr,head,base,*,credential_client=None):
     required=set().union(*REQUIRED.values(),{STATUS})
     result=inspect_gates(gh,pr,required=required,status_context=STATUS,sensitive=sensitive,
-        enabled=os.environ.get("GUARDIAN_AUTOMERGE")=="true",
+        enabled=auto_merge_enabled(os.environ.get("GUARDIAN_AUTOMERGE","")),
         review_state=_fresh_review_state(gh,pr))
     # Replace the review-job placeholder with protected-job evidence.
     result=[item for item in result if item.name!="Protected merge credential"]
