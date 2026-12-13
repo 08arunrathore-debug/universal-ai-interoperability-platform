@@ -25,3 +25,13 @@ Recovery drill:
 6. Validate content integrity and authorized read/write behavior, then cut over to the recovered database. Retain the old source as evidence until the incident owner approves disposal.
 
 Local tests demonstrate WAL-source recovery, preserved content, access/workload quarantine, running-task fencing and accounting, encryption, wrong-key/tamper rejection and no overwrite. P3.15 remains partial: off-host copies, key escrow/rotation, scheduled backups, point-in-time recovery, object/Vault backups, measured RPO/RTO and production disaster drills remain outstanding. No backup schedule is installed automatically.
+
+## PostgreSQL recovery and operational acceptance
+
+The SQLite procedure above remains a separate local recovery path. For the
+native PostgreSQL archive, quarantine, controlled new-scope release,
+failure drills and signed operational evidence tooling, see the
+[recovery engineering acceptance record](recovery-engineering-acceptance.md).
+Do not apply the SQLite identity restoration procedure to a historical
+PostgreSQL project protected by permanent replay fences. Production gates
+remain open for both recovery paths.
