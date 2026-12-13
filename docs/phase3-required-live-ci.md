@@ -23,7 +23,10 @@ or remote inference. A mutable tag resolving to a different digest fails.
 Binary pins need deliberate review/refresh; hashes alone are not signature
 verification, vulnerability scans or independent production acceptance.
 
-Previously added PostgreSQL and Docker gates remain unchanged. Generic CI
+The PostgreSQL gate additionally reuses the same pinned Codex binary for a
+credential-free native stdio interoperability scenario; the Docker gate is
+unchanged. This adds actual host protocol evidence, not a model turn or
+multi-product acceptance. Generic CI
 may still show skips; use the independent jobs to establish actual coverage.
 The jobs are bounded and fail on missing prerequisites, not silently skip.
 Bubblewrap uses a scoped namespace policy on the disposable VM; no global

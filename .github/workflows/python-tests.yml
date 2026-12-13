@@ -75,11 +75,15 @@ jobs:
       - name: Acquire pinned Vault binary for combined broker integration
         shell: bash
         run: bash scripts/ci-vault-integration.sh
-      - name: Exercise real PostgreSQL, pgvector and Vault-backed broker
+      - name: Acquire pinned Codex binary for native host interoperability
+        shell: bash
+        run: bash scripts/ci-codex-integration.sh
+      - name: Exercise real PostgreSQL, pgvector, Vault and native Codex interoperability
         shell: bash
         env:
           UAI_TEST_POSTGRES_LIVE_VAULT: '1'
           UAI_TEST_POSTGRES_NATIVE_HTTP: '1'
+          UAI_TEST_POSTGRES_NATIVE_CODEX: '1'
         run: |
           set -euo pipefail
           export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
