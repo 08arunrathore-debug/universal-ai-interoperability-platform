@@ -18,6 +18,10 @@ from platform_core.postgres_recovery_readiness import (
 )
 from platform_core.recovery_acceptance_ledger import AcceptanceLedger, initialize_ledger
 from platform_core.recovery import RecoveryError
+from platform_core.recovery_ledger_checkpoints import (
+    LedgerCheckpoint, SignedCheckpoint, CheckpointedAcceptanceLedger,
+    capture_baseline, capture_successor, verify_checkpoint, checkpoint_bytes, parse_checkpoint,
+)
 
 
 class AcceptanceLedgerTests(unittest.TestCase):
@@ -193,3 +197,160 @@ class AcceptanceLedgerTests(unittest.TestCase):
         with sqlite3.connect(self.path) as conn:
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE name='unexpected'").fetchone())
+
+
+    def checkpoint_fixture(self):
+        signer=Ed25519PrivateKey.generate()
+        ledger_id="e"*64
+        public_key=self.public(signer)
+        def sign(checkpoint):
+            return SignedCheckpoint(checkpoint,signer.sign(checkpoint.payload()))
+        def kwargs(anchor):
+            return {"ledger_id":ledger_id,"public_key":public_key,
+                    "expected_digest":anchor.fingerprint()}
+        def baseline(at=104):
+            return sign(capture_baseline(self.ledger,ledger_id=ledger_id,
+                                         now=self.at(at),consent=True))
+        def successor(anchor,at):
+            return sign(capture_successor(self.ledger,anchor,ledger_id=ledger_id,
+                public_key=public_key,expected_previous_digest=anchor.fingerprint(),now=self.at(at)))
+        return sign,kwargs,baseline,successor
+
+    def test_checkpoint_protects_each_write_until_successor_publication(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        first=baseline()
+        self.assertEqual(verify_checkpoint(self.ledger,first,**kwargs(first))["record_count"],0)
+        guarded=CheckpointedAcceptanceLedger(self.path,anchor=first,**kwargs(first))
+        policy=guarded.issue(self.template,now=self.at(105),consent=True)
+        with self.assertRaisesRegex(RecoveryError,"differs from independently anchored"):
+            self.consume(policy,ledger=guarded)
+        second=successor(first,106)
+        self.assertEqual(second.checkpoint.sequence,1)
+        self.assertEqual(second.checkpoint.previous_digest,first.fingerprint())
+        guarded=CheckpointedAcceptanceLedger(self.path,anchor=second,**kwargs(second))
+        receipt=self.consume(policy,ledger=guarded)
+        self.assertFalse(receipt["activation_allowed"])
+        third=successor(second,131)
+        result=verify_checkpoint(self.ledger,third,**kwargs(third))
+        self.assertEqual(result["record_count"],2)
+        self.assertFalse(result["activation_allowed"])
+        guarded=CheckpointedAcceptanceLedger(self.path,anchor=third,**kwargs(third))
+        guarded.revoke(policy.challenge,now=self.at(140),consent=True)
+        fourth=successor(third,141)
+        self.assertEqual(verify_checkpoint(self.ledger,fourth,**kwargs(fourth))["record_count"],3)
+
+    def test_older_ledger_and_old_signed_anchor_cannot_match_latest_pin(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        first=baseline()
+        policy=self.issue()
+        issued=successor(first,106)
+        older_database=self.path.read_bytes()
+        self.consume(policy)
+        consumed=successor(issued,131)
+        self.path.write_bytes(older_database)
+        self.assertFalse(self.ledger.status(policy.challenge)["consumed"])
+        with self.assertRaisesRegex(RecoveryError,"differs from independently anchored"):
+            verify_checkpoint(self.ledger,consumed,**kwargs(consumed))
+        with self.assertRaisesRegex(RecoveryError,"independently pinned latest"):
+            verify_checkpoint(self.ledger,issued,**kwargs(consumed))
+        guarded=CheckpointedAcceptanceLedger(self.path,anchor=consumed,**kwargs(consumed))
+        with self.assertRaisesRegex(RecoveryError,"differs from independently anchored"):
+            self.consume(policy,ledger=guarded,at=140)
+
+    def test_deleted_revocation_and_modified_row_rejected_by_successor(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        policy=self.issue()
+        self.ledger.revoke(policy.challenge,now=self.at(125),consent=True)
+        anchored=baseline(126)
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DELETE FROM revoked WHERE challenge=?",(policy.challenge,))
+        with self.assertRaisesRegex(RecoveryError,"anchored ledger history missing or modified"):
+            successor(anchored,127)
+        with self.assertRaises(RecoveryError):
+            verify_checkpoint(self.ledger,anchored,**kwargs(anchored))
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("INSERT INTO revoked VALUES (?,?)",
+                         (policy.challenge,self.at(125).isoformat(timespec="microseconds")))
+            conn.execute("UPDATE issued SET policy_digest=? WHERE challenge=?",("f"*64,policy.challenge))
+        with self.assertRaisesRegex(RecoveryError,"anchored ledger history missing or modified"):
+            successor(anchored,128)
+
+    def test_checkpoint_envelope_roundtrip_and_invalid_signature(self):
+        sign,kwargs,baseline,_=self.checkpoint_fixture()
+        anchor=baseline()
+        data=checkpoint_bytes(anchor)
+        self.assertEqual(parse_checkpoint(data),anchor)
+        self.assertEqual(parse_checkpoint(data).fingerprint(),anchor.fingerprint())
+        for invalid in (b"",b" "+data,data+b"\n",b"[]",b"x"*(7*1024*1024+1)):
+            with self.assertRaises(RecoveryError):
+                parse_checkpoint(invalid)
+        bad=SignedCheckpoint(anchor.checkpoint,bytes([anchor.signature[0]^1])+anchor.signature[1:])
+        with self.assertRaisesRegex(RecoveryError,"signature invalid"):
+            verify_checkpoint(self.ledger,bad,**kwargs(bad))
+        wrong={**kwargs(anchor),"public_key":self.public(Ed25519PrivateKey.generate())}
+        with self.assertRaisesRegex(RecoveryError,"signature invalid"):
+            verify_checkpoint(self.ledger,anchor,**wrong)
+        wrong={**kwargs(anchor),"ledger_id":"f"*64}
+        with self.assertRaisesRegex(RecoveryError,"independently pinned latest"):
+            verify_checkpoint(self.ledger,anchor,**wrong)
+        changed=sign(replace(anchor.checkpoint,observed_at=self.at(103)))
+        with self.assertRaises(RecoveryError):
+            verify_checkpoint(self.ledger,changed,**kwargs(anchor))
+
+    def test_checkpoint_time_inventory_and_explicit_baseline_checks(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        anchor=baseline()
+        with self.assertRaisesRegex(RecoveryError,"no new ledger records"):
+            successor(anchor,105)
+        with self.assertRaises(ValueError):
+            capture_baseline(self.ledger,ledger_id="e"*64,now=self.at(104))
+        guarded=CheckpointedAcceptanceLedger(self.path,anchor=anchor,**kwargs(anchor))
+        with self.assertRaisesRegex(RecoveryError,"predates anchored checkpoint"):
+            guarded.issue(self.template,now=self.at(103),consent=True)
+        self.issue()
+        with self.assertRaisesRegex(RecoveryError,"observation time"):
+            successor(anchor,104)
+        for entries in (["a"*64],("a"*64,"a"*64),("bad",)):
+            with self.assertRaises(ValueError):
+                LedgerCheckpoint("e"*64,0,None,self.at(104),entries)
+        with patch("platform_core.recovery_ledger_checkpoints._MAX_ROWS",0):
+            with self.assertRaisesRegex(RecoveryError,"inventory exceeds bound"):
+                baseline(106)
+
+    def test_guarded_concurrent_writers_cannot_share_one_anchor(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        anchor=baseline()
+        def attempt(_):
+            ledger=CheckpointedAcceptanceLedger(self.path,anchor=anchor,**kwargs(anchor))
+            try:
+                return ledger.issue(self.template,now=self.at(105),consent=True)
+            except RecoveryError as error:
+                return str(error)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes=list(pool.map(attempt,range(4)))
+        self.assertEqual(sum(isinstance(item,AcceptancePolicy) for item in outcomes),1)
+        self.assertEqual(outcomes.count("ledger differs from independently anchored checkpoint"),3)
+        latest=successor(anchor,106)
+        self.assertEqual(verify_checkpoint(self.ledger,latest,**kwargs(latest))["record_count"],1)
+
+    def test_failed_protected_mutation_does_not_advance_checkpoint(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        policy=self.issue()
+        anchor=baseline(106)
+        guarded=CheckpointedAcceptanceLedger(self.path,anchor=anchor,**kwargs(anchor))
+        with self.assertRaisesRegex(RecoveryError,"evidence digest mismatch"):
+            self.consume(policy,ledger=guarded,records={**self.records,"service_health":b"bad"})
+        self.assertTrue(verify_checkpoint(self.ledger,anchor,**kwargs(anchor))["checkpoint_verified"])
+        self.assertTrue(self.consume(policy,ledger=guarded)["single_use_enforced"])
+        latest=successor(anchor,131)
+        self.assertEqual(verify_checkpoint(self.ledger,latest,**kwargs(latest))["record_count"],2)
+
+    def test_multiple_unanchored_events_refuse_checkpoint_advancement(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        anchor=baseline()
+        self.issue()
+        self.issue()
+        with self.assertRaisesRegex(RecoveryError,"multiple unanchored ledger events"):
+            successor(anchor,106)
+        with self.assertRaises(RecoveryError):
+            verify_checkpoint(self.ledger,anchor,**kwargs(anchor))
