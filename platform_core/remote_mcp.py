@@ -17,6 +17,7 @@ import binascii
 import ipaddress
 import json
 import re
+import sqlite3
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -73,10 +74,13 @@ class ContextReference(BaseModel):
 class _Authentication:
     """Authenticate every HTTP request and attach its identity only to its ASGI scope."""
 
-    def __init__(self, app, verifier, identities, metadata_path, metadata_url, hosts, origins):
+    def __init__(self, app, verifier, identities, metadata_path, metadata_url, hosts, origins,
+                 identity_resolver=None, tool_scopes=None):
         self.app = app
         self.verifier = verifier
         self.identities = identities
+        self.identity_resolver = identity_resolver
+        self.tool_scopes = _TOOL_SCOPES if tool_scopes is None else dict(tool_scopes)
         self.metadata_path = metadata_path
         self.challenge = f'Bearer resource_metadata="{metadata_url}", scope="{verifier.config.required_scope}"'
         self.hosts = hosts
@@ -169,10 +173,13 @@ class _Authentication:
             return
         try:
             claims = await self.verifier.verify(match.group(1))
-            principal = await asyncio.to_thread(self.identities.resolve, claims.issuer, claims.subject)
-            from .workload_identity import workload_required
-            if await asyncio.to_thread(workload_required,self.identities._store,principal):
-                raise IdentityNotMapped('workload requires its mutually authenticated listener')
+            if self.identity_resolver is not None:
+                principal = await self.identity_resolver(claims)
+            else:
+                principal = await asyncio.to_thread(self.identities.resolve, claims.issuer, claims.subject)
+                from .workload_identity import workload_required
+                if await asyncio.to_thread(workload_required,self.identities._store,principal):
+                    raise IdentityNotMapped('workload requires its mutually authenticated listener')
         except InsufficientScope:
             response = PlainTextResponse("Insufficient scope", 403, headers={"WWW-Authenticate":
                 self.scope_challenge(self.verifier.config.required_scope)})
@@ -185,8 +192,11 @@ class _Authentication:
         except IntrospectionUnavailable:
             await PlainTextResponse("Authentication service unavailable", 503)(scope, receive, send)
             return
-        except (IdentityNotMapped, ValueError):
+        except (IdentityNotMapped, AccessDenied, ValueError):
             await PlainTextResponse("Access denied", 403)(scope, receive, send)
+            return
+        except (sqlite3.Error, OSError):
+            await PlainTextResponse("Authentication service unavailable", 503)(scope, receive, send)
             return
         from .http_audit import verified_actor
         verified_actor(principal)
@@ -212,7 +222,7 @@ class _Authentication:
                 return
             params = obj.get("params") if isinstance(obj, dict) else None
             tool = params.get("name") if isinstance(params, dict) else None
-            required_scope = _TOOL_SCOPES.get(tool) if isinstance(tool, str) and obj.get("method") == "tools/call" else None
+            required_scope = self.tool_scopes.get(tool) if isinstance(tool, str) and obj.get("method") == "tools/call" else None
             if required_scope and required_scope not in claims.scopes:
                 await PlainTextResponse("Insufficient scope", 403, headers={"WWW-Authenticate":
                     self.scope_challenge(required_scope)})(scope, receive, send)
