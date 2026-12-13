@@ -16,14 +16,14 @@ if __package__:
     from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
-    from .pr_guardian_evidence import patch_inventory
+    from .pr_guardian_evidence import patch_inventory, render_inventory
     from .pr_guardian_ruff import Ruff, RuffError
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
     from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
-    from pr_guardian_evidence import patch_inventory
+    from pr_guardian_evidence import patch_inventory, render_inventory
     from pr_guardian_ruff import Ruff, RuffError
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
@@ -290,7 +290,7 @@ def _review_prompt(pr,f,base_context):
         raise ReviewDiagnostic("CONTEXT_SECRET",path)
     return json.dumps({"title":redact_secrets(pr["title"])[:300],
         "description":redact_secrets(pr["body"] or "")[:2000],
-        "file":path,"patch_lines":patch_inventory(f["patch"])[0],"base_context":base_context,
+        "file":path,"patch_lines":render_inventory(patch_inventory(f["patch"])[0]),"base_context":base_context,
         "chunk_index":f["chunk_index"],"chunk_total":f["chunk_total"]},ensure_ascii=False)
 
 
