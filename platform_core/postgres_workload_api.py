@@ -21,7 +21,7 @@ class _ServiceDatabase(_HumanDatabase):
 
 
 def create_postgres_workload_app(knowledge_database,promotion_database,bindings,verifier,*,
-                                  audit_store,workloads,ingestion_database=None,semantic_database=None,embedder=None):
+                                  audit_store,workloads,ingestion_database=None,semantic_database=None,embedder=None,organization_database=None):
     """Build only the workload knowledge routes, not human or execution routes.
 
     The certificate registry and HTTP security events use an explicitly
@@ -48,6 +48,9 @@ def create_postgres_workload_app(knowledge_database,promotion_database,bindings,
     if ingestion_database is not None:
         targets+= (ingestion_database,)
     semantic_factory=semantic_configuration(semantic_database,embedder,targets)
+    from .postgres_organization_api import validate_organization_target, register_organization_routes
+    org_targets=targets+((semantic_database,) if semantic_database is not None else ())
+    validate_organization_target(organization_database,org_targets)
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,
                                                database_type=_ServiceDatabase,workloads=workloads)
     register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,service=True,
@@ -57,4 +60,6 @@ def create_postgres_workload_app(knowledge_database,promotion_database,bindings,
                               application_database=knowledge_database,service=True)
     if semantic_factory is not None:
         register_semantic_routes(app,principal_for,invoke,semantic_database,semantic_factory)
+    if organization_database is not None:
+        register_organization_routes(app,principal_for,invoke,organization_database)
     return app
