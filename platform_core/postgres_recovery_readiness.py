@@ -138,7 +138,8 @@ def assess_recovery(observation,objectives):
     rto=_seconds(o.incident_at,o.service_restored_at)
     # A timestamp without corresponding successful observation evidence is
     # not a verified service RTO or verified checkpoint RPO.
-    if not checks.get("source_checkpoint") or not checks["source_checkpoint"].passed:
+    if not all(name in checks and checks[name].passed for name in
+               ("source_checkpoint","archive_authentication")):
         rpo=None
     if not checks.get("service_health") or not checks["service_health"].passed:
         rto=None
