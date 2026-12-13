@@ -20,12 +20,14 @@ from .postgres_document_store import PostgresArtifactStore, PostgresHandoffStore
 from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 from .postgres_persistence import PostgresDatabase, PersistenceError
+from .postgres_semantic_api import semantic_configuration
+from .semantic_memory import EmbeddingUnavailable
 
 Int=Annotated[int,Strict()]
 
 
 def create_native_server(context_database,document_database,knowledge_database,promotion_database,
-                         *,principal,project,subject_type):
+                         *,principal,project,subject_type,semantic_database=None,embedder=None):
     """Only trusted operator code may supply fresh restricted connection factories."""
     targets=(context_database,document_database,knowledge_database,promotion_database)
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
@@ -33,6 +35,7 @@ def create_native_server(context_database,document_database,knowledge_database,p
             or len({db.target.role for db in targets})!=len(targets)
             or type(principal) is not Principal or subject_type not in ("human","service")):
         raise ValueError("explicit project identity and distinct native role targets required")
+    semantic_factory=semantic_configuration(semantic_database,embedder,targets)
     for value in (principal.tenant_id,principal.user_id,project):
         _identifier(value,"startup identity")
     guard=_HumanDatabase if subject_type=="human" else _ServiceDatabase
@@ -58,6 +61,8 @@ def create_native_server(context_database,document_database,knowledge_database,p
             raise ValueError("Stored data integrity failure") from None
         except PersistenceError:
             raise ValueError("Persistence unavailable or outcome unknown") from None
+        except EmbeddingUnavailable:
+            raise ValueError("Knowledge embedding unavailable") from None
         except (ValueError,TypeError):
             raise ValueError("Invalid request") from None
 
@@ -166,6 +171,23 @@ def create_native_server(context_database,document_database,knowledge_database,p
     def knowledge_history(namespace_id:str,knowledge_id:str,limit:Int=20,after:Int=0)->dict[str,Any]:
         """List authorized revision metadata."""
         return call(promotions.history,namespace_id,knowledge_id,limit=limit,after=after)
+
+    if semantic_factory is not None:
+        def semantic_call(method,*args,**kwargs):
+            def operation(actor,project_id,*values,**options):
+                store=semantic_factory(guard(semantic_database,actor))
+                return getattr(store,method)(actor,project_id,*values,**options)
+            return call(operation,*args,**kwargs)
+
+        @server.tool(structured_output=True)
+        def knowledge_semantic_index(namespace_id:str,knowledge_id:str)->dict[str,Any]:
+            """Explicitly index the current authorized knowledge revision."""
+            return semantic_call("index",namespace_id,knowledge_id)
+
+        @server.tool(structured_output=True)
+        def knowledge_semantic_search(namespace_id:str,query:str,limit:Int=10,mode:str="semantic")->dict[str,Any]:
+            """Search explicitly indexed current authorized knowledge; semantic or hybrid."""
+            return semantic_call("search",namespace_id,query,limit=limit,mode=mode)
 
     if subject_type=="service":
         @server.tool(structured_output=True)

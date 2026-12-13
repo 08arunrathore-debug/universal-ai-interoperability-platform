@@ -68,3 +68,16 @@ This is the first native MCP transport slice. Authenticated remote
 Streamable HTTP, native semantic/organization/ingestion MCP tools, production
 launcher configuration, independent AI host acceptance and distributed
 delivery remain outstanding. CI success must be verified before merge.
+
+## Optional semantic and hybrid knowledge tools
+
+Configure both `semantic_database` and an operator-approved local `embedder`
+to register `knowledge_semantic_index` and `knowledge_semantic_search`.
+The startup-bound principal and project remain fixed, and each operation
+uses the separate semantic runtime role and current native authorization.
+The shared [semantic API configuration](phase3-postgresql-semantic-api.md)
+validates role separation and pins the embedding fingerprint. Search returns
+metadata for explicitly indexed current authorized revisions only, in semantic
+or hybrid mode. Without the pair, the tools are absent. No model downloads or
+automatic indexing occur. Disposable native CI uses separate stdio subprocesses
+and deterministic fixture vectors against real pgvector, not external AI hosts.
