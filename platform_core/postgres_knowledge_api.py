@@ -9,12 +9,12 @@ from typing import Annotated
 from fastapi import Header, HTTPException, Query
 
 from .context_store import AccessDenied, Conflict, NotFound
-from .knowledge_api import KnowledgeWrite, KnowledgeUpdate, KnowledgeSearch, PromotionDecision, PromotionRevoke, PromotionRequest
+from .knowledge_api import KnowledgeWrite, KnowledgeUpdate, KnowledgeSearch, PromotionDecision, PromotionRevoke, PromotionRequest, KnowledgeImport
 from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 
 
-def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,*,service=False):
+def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,*,service=False,ingestion_database=None):
     root="/v1/projects/{project_id}/knowledge"
     ns=root+"/{namespace_id}"
     async def call(authorization,scope,method,project,*args,**kwargs):
@@ -75,6 +75,30 @@ def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database
                                 authorization: list[str] | None = Header(default=None)):
         return await call(authorization, "knowledge.read", "history", project_id, namespace_id,
                           knowledge_id, limit=limit, after=after)
+
+    if service and ingestion_database is not None:
+        @app.post(ns+"/ingest",status_code=201)
+        async def ingest(project_id: str,namespace_id: str,body: KnowledgeImport,
+                         authorization: list[str] | None=Header(default=None)):
+            principal=await principal_for(authorization,("knowledge.write","knowledge.ingest"))
+            try:
+                if body.consent is not True:
+                    raise ValueError("explicit consent required")
+                if body.kind=="context":
+                    return await invoke(PostgresKnowledgeStore,ingestion_database,"ingest_context",
+                        principal,project_id,namespace_id,body.source_id,body.source_version,
+                        body.request_key,consent=True)
+                methods={"handoff":"ingest_handoff","task":"ingest_task_result"}
+                if body.kind not in methods or body.source_version!=1:
+                    raise ValueError("invalid immutable source")
+                return await invoke(PostgresKnowledgeStore,ingestion_database,methods[body.kind],
+                    principal,project_id,namespace_id,body.source_id,body.request_key,consent=True)
+            except (AccessDenied,NotFound):
+                raise HTTPException(404,"Not found") from None
+            except Conflict:
+                raise HTTPException(409,"Knowledge revision or request conflict") from None
+            except ValueError:
+                raise HTTPException(422,"Invalid knowledge ingestion request") from None
 
     if service:
         @app.post(ns + "/promotions",status_code=201)

@@ -114,7 +114,9 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
         match=_BEARER.fullmatch(authorization[0])
         if not match:
             raise HTTPException(401,"Invalid credentials",headers={"WWW-Authenticate":"Bearer"})
-        challenge={"WWW-Authenticate":f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {required_scope}"'}
+        required=(required_scope,) if isinstance(required_scope,str) else required_scope
+        scope_text=" ".join(required)
+        challenge={"WWW-Authenticate":f'Bearer error="insufficient_scope", scope="{verifier.config.required_scope} {scope_text}"'}
         try:
             claims=await verifier.verify(match.group(1))
         except InsufficientScope:
@@ -123,7 +125,7 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
             raise HTTPException(401,"Invalid credentials",headers={"WWW-Authenticate":"Bearer"}) from None
         except IntrospectionUnavailable:
             raise HTTPException(503,"Authentication service unavailable") from None
-        if required_scope not in claims.scopes:
+        if not all(scope in claims.scopes for scope in required):
             raise HTTPException(403,"Insufficient scope",headers=challenge)
         try:
             principal=bindings.resolve(claims.issuer,claims.subject)
@@ -166,6 +168,9 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
                 or len({db.target.role for db in targets})!=len(targets)):
             raise ValueError("distinct native knowledge and promotion role targets required")
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,database_type=_HumanDatabase)
+
+    from .postgres_discovery_api import register_discovery_routes
+    register_discovery_routes(app,principal_for,invoke,context_database,application_database=knowledge_database)
 
     @app.get("/healthz")
     async def health():

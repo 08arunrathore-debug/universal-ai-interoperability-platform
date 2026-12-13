@@ -710,6 +710,146 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_knowledge_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
+            asyncio.run(self._native_discovery_ingestion_checks(database,roles,writer,reviewer,worker,second["task_id"],task["task_id"]))
+
+    async def _native_discovery_ingestion_checks(self,database,roles,writer,reviewer,worker,restricted,cancelled):
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        import httpx
+        from platform_core.context_store import ContextStore, Principal
+        from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
+        from platform_core.postgres_workload_api import NativeServiceBindings, create_postgres_workload_app
+        from platform_core.postgres_context_store import PostgresContextStore
+        from platform_core.postgres_document_store import PostgresHandoffStore
+        from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+        from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
+
+        service=Principal("t","service")
+        with database.transaction() as conn:
+            for project in ("discovery-a","discovery-b-denied","discovery-c-archived"):
+                conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,'service','viewer'),('t',%s,'writer','viewer')",(project,project))
+            conn.execute("INSERT INTO uai_persistence.project_access_policies VALUES ('t','discovery-b-denied',0,%s,%s,1)",('{"*":[]}','["human","service"]'))
+            conn.execute("INSERT INTO uai_persistence.project_retention VALUES ('t','discovery-c-archived',30,0,1,1)")
+            conn.execute("INSERT INTO uai_persistence.applications VALUES ('t','p','inventory-other','Other application','cursor','stdio','enabled','writer','now')")
+        source=PostgresContextStore(roles["context"]).publish(writer,"p","Import fixture","Pinned import body")
+        handoff=PostgresHandoffStore(roles["document"]).create(writer,"p","Import handoff","Pinned handoff body",
+            [{"context_id":source["context_id"],"version":1}])
+        # The earlier completed task references a context deliberately relabelled
+        # above the private namespace's clearance. Keep that negative fixture.
+        # Complete a new task using the fresh, accessible pinned source instead.
+        from platform_core.postgres_task_intents import PostgresTaskIntentStore
+        from platform_core.postgres_execution_admission import PostgresExecutionAdmission
+        from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
+        intents=PostgresTaskIntentStore(roles["intent"])
+        admission=PostgresExecutionAdmission(roles["execution"])
+        attempts=PostgresExecutionAttempts(roles["attempt"])
+        task=intents.submit(writer,"p","agent","Summarize import fixture","http-ingest-task-source",
+            ["text.generate"],[{"context_id":source["context_id"],"version":1}],
+            max_tokens=32,max_runtime_seconds=60)
+        completed=task["task_id"]
+        intents.decide(reviewer,"p",completed,True,expected_revision=1,binding=task["binding"])
+        preview=admission.preview(reviewer,"p",completed,worker.user_id)
+        admission.approve(reviewer,"p",completed,worker.user_id,binding=preview["binding"],consent=True)
+        claim=admission.claim(worker,"p",completed,binding=preview["binding"])
+        attempt=attempts.start(worker,"p",completed,claim["claim_id"],"text.generate")
+        outcome=attempts.finish(worker,"p",completed,claim["claim_id"],attempt["attempt_id"],
+            action_binding=attempt["action_binding"],result="Reviewed task import result",reported_tokens=4)
+        self.assertEqual(outcome["status"],"completed")
+        issuer="https://issuer.example"
+        scopes="platform.access project.read application.read knowledge.read knowledge.write knowledge.ingest"
+        claims={"active":True,"iss":issuer,"sub":"service-sub","aud":"native-discovery",
+                "scope":scopes,"token_type":"Bearer","exp":time.time()+3600}
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield json.dumps(claims).encode()
+        verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
+            client_secret="fixture",issuer=issuer,audience="native-discovery",required_scope="platform.access"),
+            transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
+        mappings={(issuer,"service-sub"):service,(issuer,"writer-sub"):writer}
+        with tempfile.TemporaryDirectory() as tmp:
+            audit=ContextStore(Path(tmp)/"audit.sqlite")
+            registry=WorkloadRegistry(audit)
+            uri="spiffe://fixture.example/service"
+            registry.provision("a"*64,uri,"t","service")
+            peer=VerifiedPeer("a"*64,(uri,),time.time()-60,time.time()+3600)
+            bindings=NativeServiceBindings(mappings)
+            for invalid in (roles["knowledge"],roles["promotion"]):
+                with self.assertRaises(ValueError):
+                    create_postgres_workload_app(roles["knowledge"],roles["promotion"],bindings,verifier,
+                        audit_store=audit,workloads=registry,ingestion_database=invalid)
+            app=create_postgres_workload_app(roles["knowledge"],roles["promotion"],bindings,verifier,
+                audit_store=audit,workloads=registry,ingestion_database=roles["ingest"])
+            async def adapter(scope,receive,send):
+                await app({**scope,"uaip.verified_peer":peer},receive,send)
+            headers={"Authorization":"Bearer fixture"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=adapter),base_url="https://workload.example") as client:
+                async def call(method,path,status,body=None):
+                    kwargs={} if body is None else {"json":body}
+                    response=await client.request(method,path,headers=headers,**kwargs)
+                    self.assertEqual(response.status_code,status,
+                        f"{method} {path}: {body.get('kind', '-') if body else '-'}: {response.text}")
+                    return response.json()
+                first=await call("GET","/v1/projects?limit=1",200)
+                self.assertEqual(first["items"],[{"project_id":"discovery-a","role":"viewer"}])
+                self.assertEqual(first["next_cursor"],"discovery-a")
+                page=await call("GET","/v1/projects?after=discovery-a",200)
+                self.assertEqual(page["items"],[{"project_id":"p","role":"writer"}])
+                self.assertIsNone(page["next_cursor"])
+                apps=await call("GET","/v1/projects/p/applications",200)
+                self.assertEqual([row["application_id"] for row in apps["items"]],["app"])
+                self.assertEqual(apps["items"][0]["connection_state"],"unverified")
+                await call("GET","/v1/projects/discovery-b-denied/applications",404)
+                base="/v1/projects/p/knowledge"
+                route=base+"/private/ingest"
+                body={"kind":"context","source_id":source["context_id"],"source_version":1,
+                      "request_key":"http-ingest-context","consent":True}
+                claims["scope"]="platform.access knowledge.write"
+                await call("POST",route,403,body)
+                claims["scope"]="platform.access knowledge.ingest"
+                await call("POST",route,403,body)
+                claims["scope"]=scopes
+                await call("POST",route,422,{**body,"consent":False})
+                await call("POST",base+"/shared/ingest",404,body)
+                result=await call("POST",route,201,body)
+                self.assertEqual(result["content"],"Pinned import body")
+                self.assertEqual(result["source"]["kind"],"context")
+                self.assertEqual(await call("POST",route,201,body),result)
+                await call("POST",route,409,{**body,"request_key":"http-ingest-duplicate"})
+                item=base+"/private/items/"+result["knowledge_id"]
+                self.assertEqual((await call("GET",item,200))["source"],result["source"])
+                hbody={**body,"kind":"handoff","source_id":handoff["handoff_id"],"request_key":"http-ingest-handoff"}
+                await call("POST",route,422,{**hbody,"source_version":2})
+                h=await call("POST",route,201,hbody)
+                self.assertEqual(h["source"]["kind"],"handoff")
+                self.assertEqual(h["content"],"Pinned handoff body")
+                t=await call("POST",route,201,{**body,"kind":"task","source_id":completed,"request_key":"http-ingest-task"})
+                self.assertEqual(t["source"]["kind"],"task")
+                self.assertEqual(t["content"],"Reviewed task import result")
+                await call("POST",route,404,{**body,"kind":"task","source_id":restricted,"request_key":"http-ingest-restricted"})
+                await call("POST",route,404,{**body,"kind":"task","source_id":cancelled,"request_key":"http-ingest-cancelled"})
+                with database.transaction() as conn:
+                    conn.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','context',%s,3,1)",(source["context_id"],))
+                await call("GET",item,404)
+                await call("GET",base+"/private/items/"+h["knowledge_id"],404)
+                await call("GET",base+"/private/items/"+t["knowledge_id"],404)
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id='p' AND application_id='app'")
+                self.assertEqual((await call("GET","/v1/projects/p/applications",200))["items"],[])
+            claims["sub"]="writer-sub"
+            human=create_postgres_app(roles["context"],roles["document"],NativeHumanBindings(mappings),verifier,
+                audit_store=audit,knowledge_database=roles["knowledge"],promotion_database=roles["promotion"])
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),base_url="https://human.example") as client:
+                response=await client.get("/v1/projects/p/applications",headers=headers)
+                self.assertEqual(response.status_code,200,response.text)
+                entries={row["application_id"]:row for row in response.json()["items"]}
+                self.assertEqual(entries["app"]["connection_state"],"disabled")
+                self.assertEqual(entries["inventory-other"]["connection_state"],"unverified")
+                response=await client.post(route,headers=headers,json=body)
+                self.assertEqual(response.status_code,404)
+        print("Native PostgreSQL discovery and consent-bound private ingestion verified")
 
     async def _native_workload_http_checks(self,database,roles,reviewer,worker):
         import json

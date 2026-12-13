@@ -11,7 +11,7 @@ from .context_store import AccessDenied, Principal, _identifier, _text
 from .postgres_persistence import PersistenceError
 
 _OPERATIONS = {
-    "project.read": False, "context.read": False,
+    "project.read": False, "application.read": False, "context.read": False,
     "context.write": True, "audit.read": True,
     "knowledge.read": False, "knowledge.write": True,
     "knowledge.share": True, "knowledge.approve": True, "knowledge.ingest": True,
