@@ -735,6 +735,14 @@ class RealPostgresTests(unittest.TestCase):
                         "--format=custom", "--schema=uai_persistence", "--extension=vector",
                         "--no-owner", "--no-privileges", "--no-tablespaces"],
                         stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+            def dump_fenced(self, target, archive):
+                with archive.open("wb") as output:
+                    subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
+                        "--no-password", "--username="+target.role, "--dbname="+target.database,
+                        "--format=custom", "--schema=uai_persistence",
+                        "--schema=uai_recovery_fence", "--extension=vector",
+                        "--no-owner", "--no-privileges", "--no-tablespaces"],
+                        stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
             def restore(self, target, archive):
                 with archive.open("rb") as source:
                     subprocess.run(["docker", "exec", "-i", "uai-postgres-ci", "pg_restore",
@@ -954,6 +962,44 @@ class RealPostgresTests(unittest.TestCase):
                 backup(restored,Path(tmp)/"blocked.enc",key,expected_version=18,
                        tools=tools,writers_fenced=True)
         print("Native PostgreSQL controlled release and historical replay fences verified")
+
+        # Preserve the release fence across a second encrypted archive roundtrip.
+        from platform_core.postgres_fence_backup import backup_fenced, restore_fenced
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE DATABASE uai_ci_fenced_restore TEMPLATE template0")
+            conn.execute("REVOKE CONNECT ON DATABASE uai_ci_fenced_restore FROM PUBLIC")
+        held=PostgresDatabase(PostgresTarget("uai_ci_fenced_restore","uai_ci_owner"),
+            lambda: psycopg.connect(make_conninfo(dsn,dbname="uai_ci_fenced_restore"),autocommit=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            sealed=Path(tmp)/"fenced.enc"
+            fenced=backup_fenced(restored,sealed,key,tools=tools,writers_fenced=True)
+            with self.assertRaises(RecoveryError):
+                restore_fenced(held,sealed,b"x"*32,tools=tools,isolated=True)
+            with self.assertRaises(RecoveryError):
+                restore(held,sealed,key,tools=tools,isolated=True)
+            self.assertEqual(SchemaMigrator(held).status()["version"],0)
+            result=restore_fenced(held,sealed,key,tools=tools,isolated=True)
+            self.assertEqual(result["manifest"],fenced)
+            self.assertTrue(result["verified"])
+            self.assertTrue(result["held"])
+            self.assertFalse(result["activation_allowed"])
+            self.assertFalse(result["runtime_grants_allowed"])
+            with held.transaction(read_only=True) as conn:
+                self.assertEqual(_verify_release_gate(conn),len(_SCOPED))
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0],2)
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_recovery_fence.historical_projects").fetchone()[0],1)
+                self.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_context',current_database(),'CONNECT')").fetchone()[0])
+            with self.assertRaisesRegex(RuntimeRoleError,"offline restore hold"):
+                ContextRuntimeRole(held,"uai_ci_context").configure(execute=True)
+            with self.assertRaises(psycopg.Error):
+                with held.transaction() as conn:
+                    conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','p','writer','writer')")
+            with self.assertRaises(RecoveryError):
+                restore_fenced(held,sealed,key,tools=tools,isolated=True)
+            with self.assertRaisesRegex(RecoveryError,"held restore"):
+                backup_fenced(held,Path(tmp)/"held.enc",key,tools=tools,writers_fenced=True)
+        print("Native PostgreSQL fence-aware encrypted backup/restore and durable offline hold verified")
+
 
 
 
