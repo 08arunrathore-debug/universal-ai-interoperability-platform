@@ -85,7 +85,7 @@ class SignedCheckpoint:
         return hashlib.sha256(b"uai-signed-ledger-checkpoint-v1\0"+
             self.checkpoint.payload()+self.signature).hexdigest()
 
-    
+
 def checkpoint_bytes(anchor):
     """Canonical portable bytes for independent protected checkpoint storage."""
     if not isinstance(anchor,SignedCheckpoint):
@@ -192,6 +192,8 @@ def capture_successor(ledger,previous,*,ledger_id,public_key,expected_previous_d
         raise RecoveryError("anchored ledger history missing or modified")
     if entries==prior.entries:
         raise RecoveryError("no new ledger records to checkpoint")
+    if len(entries)!=len(prior.entries)+1:
+        raise RecoveryError("multiple unanchored ledger events; inspect offline")
     return LedgerCheckpoint(ledger_id,prior.sequence+1,expected_previous_digest,now,entries)
 
 
