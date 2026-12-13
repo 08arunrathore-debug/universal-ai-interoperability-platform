@@ -12,6 +12,11 @@ on:
         description: 'Open same-repository pull request targeting main'
         required: true
         type: number
+      mode:
+        description: Review a PR or audit protected merge configuration (read-only)
+        type: choice
+        options: [review, audit-configuration]
+        default: review
 
 permissions: {}
 
@@ -21,9 +26,9 @@ concurrency:
 
 jobs:
   review:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.mode != 'audit-configuration'
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 90
     permissions:
       contents: read
       actions: read
@@ -47,17 +52,19 @@ jobs:
         id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
+          GUARDIAN_AUTOMERGE: ${{ vars.GUARDIAN_AUTOMERGE }}
         run: python scripts/pr_guardian.py preflight
       - name: Local business logic and code review
         id: review
         if: steps.preflight.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          GUARDIAN_AUTOMERGE: ${{ vars.GUARDIAN_AUTOMERGE }}
           OLLAMA_HOST: 127.0.0.1:11434
           OLLAMA_NO_CLOUD: '1'
           OLLAMA_NUM_PARALLEL: '1'
           OLLAMA_MAX_LOADED_MODELS: '1'
-          OLLAMA_CONTEXT_LENGTH: '8192'
+          OLLAMA_CONTEXT_LENGTH: '16384'
         run: bash scripts/guardian-local-review.sh
 
   merge:
@@ -82,9 +89,40 @@ jobs:
       - name: Revalidate all checks and merge exact reviewed head
         env:
           GH_TOKEN: ${{ secrets.GUARDIAN_MERGE_TOKEN }}
+          GUARDIAN_AUTOMERGE: ${{ vars.GUARDIAN_AUTOMERGE }}
+          GUARDIAN_MERGE_ACTOR: ${{ vars.GUARDIAN_MERGE_ACTOR }}
           PR_NUMBER: ${{ needs.review.outputs.number }}
           HEAD_SHA: ${{ needs.review.outputs.head }}
           BASE_SHA: ${{ needs.review.outputs.base }}
         run: |
-          test -n "$GH_TOKEN"
           python scripts/pr_guardian.py merge "$PR_NUMBER" "$HEAD_SHA" "$BASE_SHA"
+
+  audit-configuration:
+    # No writes or merge operations. The secret is available only in the
+    # dedicated environment; never copy it to output, artifacts or comments.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'audit-configuration'
+    environment: guardian-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Verify protected credential and report every merge gate
+        env:
+          GH_TOKEN: ${{ secrets.GUARDIAN_MERGE_TOKEN }}
+          GH_READ_TOKEN: ${{ github.token }}
+          GUARDIAN_AUTOMERGE: ${{ vars.GUARDIAN_AUTOMERGE }}
+          GUARDIAN_MERGE_ACTOR: ${{ vars.GUARDIAN_MERGE_ACTOR }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: python scripts/pr_guardian.py audit-configuration "$PR_NUMBER"
