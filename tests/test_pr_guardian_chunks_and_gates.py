@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from scripts import pr_guardian as guardian
 from scripts.pr_guardian_chunks import CHUNK_BYTES, MAX_CHUNKS, PatchError, plan_reviews, split_patch
-from scripts.pr_guardian_merge_gates import PROTECTED_OWNERS, credential_gates, inspect_gates, rules_gates
+from scripts.pr_guardian_merge_gates import PROTECTED_OWNERS, auto_merge_enabled, credential_gates, inspect_gates, rules_gates
 
 
 def large_patch():
@@ -74,6 +74,12 @@ class ChunkTests(unittest.TestCase):
 
 
 class MergeGateTests(unittest.TestCase):
+    def test_automatic_merge_defaults_on_without_per_pr_opt_in(self):
+        self.assertTrue(auto_merge_enabled(""))
+        self.assertTrue(auto_merge_enabled("true"))
+        self.assertFalse(auto_merge_enabled("false"))
+        self.assertFalse(auto_merge_enabled("invalid"))
+
     def test_reports_multiple_unmet_conditions_without_short_circuit(self):
         gh=Mock()
         gh.pages.side_effect=lambda path,key=None: []
@@ -84,7 +90,7 @@ class MergeGateTests(unittest.TestCase):
             result=inspect_gates(gh,pr,required={"test"},status_context=guardian.STATUS,
                     sensitive=guardian.sensitive,enabled=False,review_state="failure")
         blocked={g.name for g in result if not g.passed}
-        self.assertTrue({"Repository auto-merge opt-in","PR auto-merge opt-in",
+        self.assertTrue({"Repository automatic merge",
                          "Guardian review","GitHub mergeability","Sensitive changes",
                          "Current base","Additional checks","Strict required checks",
                          "Independent review rule","Protected merge environment",
