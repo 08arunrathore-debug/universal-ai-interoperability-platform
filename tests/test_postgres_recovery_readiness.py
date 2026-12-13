@@ -13,6 +13,7 @@ class RecoveryReadinessTests(unittest.TestCase):
         self.incident=datetime(2026,12,13,8,0,tzinfo=timezone.utc)
         self.observation=RecoveryObservation(
             environment="production_drill",archive_digest="a"*64,manifest_digest="b"*64,
+            source_database="source",target_database="target",
             operator="operator",reviewer="reviewer",incident_at=self.incident,
             restore_started_at=self.incident+timedelta(seconds=10),
             checkpoint_at=self.incident-timedelta(seconds=60),
@@ -92,6 +93,7 @@ class RecoveryReadinessTests(unittest.TestCase):
     def test_invalid_evidence_and_objectives_rejected(self):
         for changes in (
             {"archive_digest":"bad"},{"reviewer":"OPERATOR"},{"environment":"unknown"},
+            {"target_database":"source"},{"source_database":"invalid name"},
             {"evidence":self.observation.evidence[:1]*2},{"evidence":[]},
         ):
             with self.subTest(changes=changes),self.assertRaises(ValueError):
