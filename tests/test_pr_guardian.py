@@ -50,6 +50,39 @@ class GuardianTests(unittest.TestCase):
         runs.append({**runs[0],"id":99,"conclusion":"failure"})
         self.assertTrue(guardian.ci_state(gh,PR))
 
+    def test_running_ci_is_pending_and_failure_takes_precedence(self):
+        gh,runs=self.fixture()
+        runs[0].update(status="in_progress",conclusion=None)
+        waiting=guardian.ci_state(gh,PR)
+        self.assertTrue(waiting)
+        self.assertTrue(waiting.pending)
+        runs[1].update(status="completed",conclusion="failure")
+        failed=guardian.ci_state(gh,PR)
+        self.assertFalse(failed.pending)
+        self.assertTrue(any("concluded failure" in item for item in failed))
+
+    def test_pending_status_is_never_success(self):
+        gh,runs=self.fixture()
+        gh.repo="owner/repo"
+        gh.pages.side_effect=None
+        gh.pages.return_value=[]
+        with patch.dict("os.environ",{"GITHUB_RUN_ID":"123"}):
+            guardian.report(gh,PR,["Live integration checks is in_progress."],[],False,pending=True)
+        payload=gh.api.call_args.args[2]
+        self.assertEqual(payload["state"],"pending")
+        comment=gh.api.call_args_list[-2].args[2]["body"]
+        self.assertIn("Waiting for required CI",comment)
+        self.assertNotIn("Review passed",comment)
+
+    def test_review_waiting_does_not_call_model(self):
+        gh,runs=self.fixture()
+        runs[0].update(status="queued",conclusion=None)
+        with patch.object(guardian,"report") as report, patch.object(guardian,"ai_review") as ai:
+            guardian.review(gh,42)
+        ai.assert_not_called()
+        self.assertTrue(report.call_args.kwargs["pending"])
+        self.assertFalse(report.call_args.args[-1])
+
     def test_missing_workflow_and_skipped_job(self):
         gh,runs=self.fixture()
         runs.pop()
