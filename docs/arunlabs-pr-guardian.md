@@ -1,8 +1,21 @@
 # ArunLabs PR Guardian
 
-## What is installed
+## Temporary suspension
 
-The trusted-main Actions workflow `ArunLabs PR Guardian` reacts to completion of
+The automated Guardian reviewer, PR comments and merge controller are paused.
+The full workflow, including the Bandit and Radon setup changes, is retained
+as an inactive template at `.github/review/arunlabs-pr-guardian.workflow.yml`.
+GitHub Actions does not run this file from that location. Reinstallation must
+be independently reviewed and must re-verify branch rules and credentials.
+Normal Python, dependency and live integration CI remains active, including
+the real Ruff, Bandit and Radon smoke tests. No existing CI gates are removed.
+If an administrator previously required the Guardian status in a ruleset,
+that individual requirement must be removed or replaced before the pause;
+all other required checks and review rules should remain in force.
+
+## What is installed (when reactivated)
+
+When reactivated, the trusted-main Actions workflow `ArunLabs PR Guardian` reacts to completion of
 the three existing PR CI workflows and can also be dispatched manually for
 one PR. It checks the latest exact-head workflow/job inventory (14 jobs), rejects
 skipped or failed required jobs, and reports a single updated PR comment.
@@ -102,8 +115,8 @@ will not start merely because a label was added after CI finished.
 
 All model calls are local to an ephemeral hosted runner. Patches outside the complete bounded inventory, binary changes, unavailable
 source, missing models and ungrounded output are conservatively rejected. AI output never becomes executable instructions.
-The current rollout includes pinned Ruff checks. Dedicated Bandit, Radon,
-mypy, Gitleaks and coverage gates are not yet installed. Add reviewed pinned tools and baseline policies in a
+The current rollout includes pinned Ruff checks. Dedicated Bandit and Radon checks are also integrated; mypy, Gitleaks
+and coverage gates are not yet installed. Add reviewed pinned tools and baseline policies in a
 separate PR before extending auto-merge to higher-risk code. GitHub settings,
 model quality, environment permissions, workflow trigger association and
 post-merge behavior must be verified in the actual repository before
@@ -301,8 +314,8 @@ preexisting shifted defect, and an attempted noqa suppression. Unit
 tests separately exercise failure handling, isolation and baseline logic.
 No new CI job name is introduced and the 14-job required inventory remains
 unchanged. Ruff includes selected Bandit-derived security checks and a
-McCabe complexity rule; separate Bandit/Radon tools and coverage analysis
-are not implemented by this change.
+McCabe complexity rule; dedicated Bandit/Radon tools are described below. Coverage analysis
+remains a separate planned check.
 
 
 ## Structured changed-line evidence
@@ -325,3 +338,46 @@ The Python 3.13 CI run instead verified installation and execution of the
 pinned Ruff binary. Regression tests verify the new evidence protocol;
 live model reliability requires confirmation after this trusted policy
 change lands on main. No merge gate is bypassed.
+
+
+## Dedicated Bandit and Radon analysis
+
+Bandit 1.9.4 and Radon 6.0.1 are pinned to published wheel hashes, alongside
+their complete explicitly pinned dependency inventory. Shared dependency
+hashes are taken from the reviewed audit lock. Installation is binary-only,
+hash-checked, dependency resolution disabled, and followed by pip check.
+Sources for the newly pinned wheel checksums:
+
+- https://pypi.org/project/bandit/1.9.4/#files
+- https://pypi.org/project/radon/6.0.1/#files
+- https://pypi.org/project/stevedore/5.6.0/#files
+- https://pypi.org/project/mando/0.7.1/#files
+
+The Guardian validates executable identity and analyzes bounded source
+snapshots in a disposable directory, using a fixed filename, explicit
+arguments and a minimal environment without GitHub tokens or repository
+configuration. Each invocation has a 20-second timeout and bounded output
+validation. PR code is parsed, not imported or executed.
+
+Bandit selects B102, B110, B112, B301, B307, B324, B501, B506, B602 and
+B608, covering dynamic execution, swallowed exceptions, risky
+deserialization, weak hashing, TLS verification, YAML, shell and SQL
+construction risks. Inline nosec suppression is ignored. Medium/high
+severity findings with medium/high confidence block automatic approval;
+low-confidence findings are advisory. Radon reports newly introduced
+function or method cyclomatic complexity above 10 as advisory. Class
+aggregate scores and nested closure coverage are not equivalent to full
+function coverage. These tools do not prove business correctness.
+
+Findings use hashed multiset comparison against the exact base snapshot.
+Unchanged baseline issues shifted by edits are not reported again;
+duplicate additions and worsened complexity are reported. Raw source
+and raw analyzer messages are not included in findings. Malformed,
+missing, unsuccessful or oversized inventories block with
+METRICS_UNAVAILABLE. Tests cover real binary installation, clean and
+unsafe fixtures, complexity, suppression and baseline regression.
+The existing Python 3.13 CI job runs the real smoke test; no required
+job names or merge prerequisites are removed. The trusted Guardian
+workflow also installs and verifies both analyzers before AI review.
+Coverage regression analysis and broader cross-file business review
+remain pending.

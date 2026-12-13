@@ -1,4 +1,5 @@
 """Deterministic Guardian rules and integration with the review gate."""
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -74,9 +75,11 @@ class GuardianQualityIntegration(unittest.TestCase):
         self.pr={"number":7,"head":{"sha":"a"*40},"base":{"sha":"b"*40}}
         self.gh.pr.return_value=self.pr
 
+    @patch("scripts.pr_guardian.SecurityMetrics")
     @patch("scripts.pr_guardian.Ruff")
     @patch("scripts.pr_guardian.source_text")
-    def test_static_reads_exact_head_and_base(self,read,ruff):
+    def test_static_reads_exact_head_and_base(self,read,ruff,metrics):
+        metrics.return_value.new_findings.return_value=[]
         ruff.return_value.new_findings.return_value=[]
         read.side_effect=["x=1\n","x=1\neval('fixture')\n"]
         files=[{"filename":"platform_core/sample.py","status":"modified",
@@ -86,6 +89,7 @@ class GuardianQualityIntegration(unittest.TestCase):
         self.assertEqual(result[0]["line"],"new:2")
         self.assertEqual([c.args[2] for c in read.call_args_list],["b"*40,"a"*40])
         ruff.return_value.new_findings.assert_called_once_with("x=1\n","x=1\neval('fixture')\n")
+        metrics.return_value.new_findings.assert_called_once_with("x=1\n","x=1\neval('fixture')\n")
 
     @patch("scripts.pr_guardian.report")
     @patch("scripts.pr_guardian.ai_review")
@@ -112,3 +116,12 @@ class GuardianQualityIntegration(unittest.TestCase):
         guardian.review(self.gh,7)
         self.assertFalse(report.call_args.args[-1])
         self.assertEqual(report.call_args.args[3],static.return_value)
+
+
+class StaticOrchestrationRegression(unittest.TestCase):
+    def test_refactored_helpers_stay_below_guardian_complexity_threshold(self):
+        names={"static_checks","_static_analyzers","_python_snapshots","_python_findings"}
+        source=Path(guardian.__file__).read_text(encoding="utf-8")
+        excessive=[item.fingerprint for item in analyze_python(source)
+                   if item.rule=="QUAL001" and item.fingerprint.split(":")[0] in names]
+        self.assertEqual(excessive,[])

@@ -17,6 +17,7 @@ if __package__:
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from .pr_guardian_evidence import patch_inventory, render_inventory
+    from .pr_guardian_security_metrics import SecurityMetrics, AnalyzerError
     from .pr_guardian_ruff import Ruff, RuffError
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
@@ -24,6 +25,7 @@ else:
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from pr_guardian_evidence import patch_inventory, render_inventory
+    from pr_guardian_security_metrics import SecurityMetrics, AnalyzerError
     from pr_guardian_ruff import Ruff, RuffError
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
@@ -191,31 +193,58 @@ def source_text(gh,path,sha):
     return raw.decode("utf-8")
 
 
+def _python_snapshots(gh,pr,f):
+    path=f["filename"]
+    try:
+        before="" if f["status"]=="added" else source_text(gh,path,pr["base"]["sha"])
+        after=source_text(gh,path,pr["head"]["sha"])
+    except Exception:
+        raise ReviewDiagnostic("SOURCE_UNAVAILABLE",path) from None
+    return before,after
+
+
+def _python_findings(gh,pr,f,linter,metrics):
+    path=f["filename"]
+    before,after=_python_snapshots(gh,pr,f)
+    try:
+        issues=new_python_issues(before,after,
+            test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_"))
+    except (SyntaxError,ValueError):
+        raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
+    try:
+        issues.extend(linter.new_findings(before,after))
+    except RuffError:
+        raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
+    try:
+        issues.extend(metrics.new_findings(before,after))
+    except AnalyzerError:
+        raise ReviewDiagnostic("METRICS_UNAVAILABLE",path) from None
+    return [item.report(path) for item in issues]
+
+
+def _static_analyzers(path):
+    try:
+        linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
+    except RuffError:
+        raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
+    try:
+        metrics=SecurityMetrics(os.environ.get("GUARDIAN_BANDIT_BIN",""),
+                                os.environ.get("GUARDIAN_RADON_BIN",""))
+    except AnalyzerError:
+        raise ReviewDiagnostic("METRICS_UNAVAILABLE",path) from None
+    return linter,metrics
+
+
 def static_checks(gh,pr,files):
-    findings=[]
-    for f in files:
-        findings.extend(i.report(f["filename"]) for i in patch_secrets(f["patch"]))
+    findings=[item.report(f["filename"]) for f in files for item in patch_secrets(f["patch"])]
     # Do not send suspected credentials into model context.
     if any(f["severity"]=="critical" for f in findings):
         return findings
-    linter=None
-    for f in files:
-        path=f["filename"]
-        if path.endswith(".py") and f["status"]!="removed":
-            try:
-                before="" if f["status"]=="added" else source_text(gh,path,pr["base"]["sha"])
-                after=source_text(gh,path,pr["head"]["sha"])
-                findings.extend(i.report(path) for i in new_python_issues(
-                    before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
-                if linter is None:
-                    linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
-                findings.extend(i.report(path) for i in linter.new_findings(before,after))
-            except RuffError:
-                raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
-            except (SyntaxError,ValueError):
-                raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
-            except Exception:
-                raise ReviewDiagnostic("SOURCE_UNAVAILABLE",path) from None
+    python_files=[f for f in files if f["filename"].endswith(".py") and f["status"]!="removed"]
+    if python_files:
+        linter,metrics=_static_analyzers(python_files[0]["filename"])
+        for f in python_files:
+            findings.extend(_python_findings(gh,pr,f,linter,metrics))
     if len(findings)>100:
         raise Blocked("deterministic finding inventory exceeds bound")
     return findings
@@ -593,8 +622,9 @@ def main():
         pr=gh.pr(number)
         if os.environ["GITHUB_EVENT_NAME"]!="workflow_dispatch" and pr["head"]["sha"]!=run["head_sha"]:
             return
-        if sys.argv[1] in ("setup-failed","linter-setup-failed"):
-            code="MODEL_SETUP" if sys.argv[1]=="setup-failed" else "LINTER_UNAVAILABLE"
+        if sys.argv[1] in ("setup-failed","linter-setup-failed","metrics-setup-failed"):
+            code={"setup-failed":"MODEL_SETUP","linter-setup-failed":"LINTER_UNAVAILABLE",
+                  "metrics-setup-failed":"METRICS_UNAVAILABLE"}[sys.argv[1]]
             report(gh,pr,[ReviewDiagnostic(code).message()],[],False)
         elif sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
