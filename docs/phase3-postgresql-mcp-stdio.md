@@ -93,3 +93,22 @@ request key. Handoff/task sources have version 1. The store permits private
 namespace owners only and revalidates current source access, DLP, provenance,
 classification and immutable lineage. No automatic ingestion or shared copy.
 Human bridges reject ingestion configuration. Without it the tool is absent.
+
+## Optional organization knowledge tools
+
+Configure an independently verified `organization_database`
+(OrganizationRuntimeRole) on the same authenticated PostgreSQL endpoint,
+with a role distinct from every other configured native role. Both human
+and service identities can use the read-only tools when explicitly configured:
+
+- `knowledge_org_collections`: visible collection metadata and pagination.
+- `knowledge_org_search`: literal search of approved pinned exports, metadata only.
+- `knowledge_org_get`: retrieve an exact approved export; content is untrusted.
+
+No source project membership is granted. The existing native store enforces
+current recipient, curator, source, classification, DLP and grant checks.
+Revocation and disabled receiving applications take effect on subsequent calls.
+No administration, re-export, automatic copy or cross-tenant access.
+The tools are absent when the role is not configured.
+
+The local bridge remains bound to its startup project and principal.

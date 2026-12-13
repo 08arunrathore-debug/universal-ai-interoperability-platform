@@ -713,7 +713,7 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_knowledge_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
             asyncio.run(self._native_discovery_ingestion_checks(database,roles,role_dsns,writer,reviewer,worker,second["task_id"],task["task_id"]))
-            asyncio.run(self._native_organization_http_checks(database,roles,writer,reviewer))
+            asyncio.run(self._native_organization_http_checks(database,roles,role_dsns,writer,reviewer))
             asyncio.run(self._native_mcp_stdio_checks(database,roles,role_dsns,writer,reviewer))
             asyncio.run(self._native_remote_mcp_checks(database,roles,writer,reviewer))
 
@@ -831,6 +831,7 @@ class RealPostgresTests(unittest.TestCase):
                             tools=await alice.list_tools()
                             self.assertNotIn("knowledge_promote_request",{tool.name for tool in tools.tools})
                             self.assertNotIn("knowledge_ingest",{tool.name for tool in tools.tools})
+                            self.assertNotIn("knowledge_org_get",{tool.name for tool in tools.tools})
                             for tool in tools.tools:
                                 self.assertTrue({"tenant","user","principal"}.isdisjoint(tool.inputSchema.get("properties",{})))
                             first=await call(alice,"context_publish",{"project_id":project,"summary":"Remote exchange","content":"human body"})
@@ -988,6 +989,7 @@ class RealPostgresTests(unittest.TestCase):
                 names={tool.name for tool in tools.tools}
                 self.assertNotIn("knowledge_promote_request",names)
                 self.assertNotIn("knowledge_ingest",names)
+                self.assertNotIn("knowledge_org_get",names)
                 for tool in tools.tools:
                     self.assertTrue({"tenant","user","project","principal","project_id"}.isdisjoint(
                         tool.inputSchema.get("properties",{})))
@@ -1062,12 +1064,17 @@ class RealPostgresTests(unittest.TestCase):
                 self.assertTrue((await client.call_tool("context_get",{"context_id":cid})).isError)
         print("Native PostgreSQL independent SDK stdio processes: contexts, artifacts, handoffs, private/shared knowledge and live revocation verified")
 
-    async def _native_organization_http_checks(self,database,roles,writer,reviewer):
+    async def _native_organization_http_checks(self,database,roles,role_dsns,writer,reviewer):
         import json
         import tempfile
         import time
         from pathlib import Path
         import httpx
+        import sys
+        from mcp import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+        from mcp.client.streamable_http import streamable_http_client
+        from platform_core.postgres_remote_mcp import create_native_remote_app
         from platform_core.context_store import ContextStore, Principal
         from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
         from platform_core.postgres_workload_api import NativeServiceBindings, create_postgres_workload_app
@@ -1132,10 +1139,73 @@ class RealPostgresTests(unittest.TestCase):
                 organization_database=roles["organization"])
             async def adapter(scope,receive,send):
                 await workload({**scope,"uaip.verified_peer":peer},receive,send)
+            resource="https://native-org.example/mcp"
+            class RemoteStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield json.dumps({**claims,"aud":resource}).encode()
+            remote_verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",
+                client_id="fixture",client_secret="fixture",issuer=issuer,audience=resource,
+                required_scope="platform.access"),transport=httpx.MockTransport(
+                    lambda request:httpx.Response(200,stream=RemoteStream())))
+            targets=tuple(roles[name] for name in ("context","document","knowledge","promotion"))
+            opts=dict(audit_store=audit,resource_url=resource,issuer_url=issuer,
+                      allowed_hosts=["native-org.example"],allowed_origins=[])
+            with self.assertRaises(ValueError):
+                create_native_remote_app(*targets,NativeHumanBindings(mappings),remote_verifier,
+                    organization_database=roles["knowledge"],**opts)
+            remote_human=create_native_remote_app(*targets,NativeHumanBindings(mappings),remote_verifier,
+                organization_database=roles["organization"],**opts)
+            remote_service=create_native_remote_app(*targets,NativeServiceBindings(mappings),remote_verifier,
+                organization_database=roles["organization"],workloads=registry,**opts)
+            async def remote_adapter(scope,receive,send):
+                await remote_service({**scope,"uaip.verified_peer":peer},receive,send)
+            org_args={"project_id":recipient_project,"collection_id":collection,"export_id":export}
+            async def mcp_call(app,name,args,*,denied=False,inspect_tools=False):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                        base_url="https://native-org.example",headers={"Authorization":"Bearer fixture"}) as http:
+                    async with streamable_http_client(resource,http_client=http) as (read,write,_):
+                        async with ClientSession(read,write) as session:
+                            await session.initialize()
+                            if inspect_tools:
+                                names={tool.name for tool in (await session.list_tools()).tools}
+                                self.assertEqual({n for n in names if n.startswith("knowledge_org_")},
+                                    {"knowledge_org_collections","knowledge_org_search","knowledge_org_get"})
+                            result=await session.call_tool(name,args)
+                            self.assertEqual(result.isError,denied,result.content)
+                            return result.structuredContent
+            async def stdio_get(actor,subject_type,*,denied=False):
+                config={"tenant":actor.tenant_id,"user":actor.user_id,"project":recipient_project,
+                    "subject_type":subject_type,"roles":{
+                        name:{"database":roles[name].target.database,"role":roles[name].target.role,
+                              "dsn":role_dsns[name]} for name in
+                              ("context","document","knowledge","promotion","semantic","ingest","organization")}}
+                params=StdioServerParameters(command=sys.executable,
+                    args=[str(Path(__file__).with_name("native_mcp_stdio_fixture.py"))],
+                    cwd=Path(__file__).resolve().parents[1],
+                    env={"UAI_NATIVE_MCP_TEST_CONFIG":json.dumps(config),
+                         "PYTHONPATH":str(Path(__file__).resolve().parents[1])})
+                async with stdio_client(params) as (read,write):
+                    async with ClientSession(read,write) as session:
+                        await session.initialize()
+                        names={tool.name for tool in (await session.list_tools()).tools}
+                        self.assertEqual({n for n in names if n.startswith("knowledge_org_")},
+                            {"knowledge_org_collections","knowledge_org_search","knowledge_org_get"})
+                        result=await session.call_tool("knowledge_org_get",{"collection_id":collection,"export_id":export})
+                        self.assertEqual(result.isError,denied,result.content)
+                        if not denied:
+                            self.assertEqual(result.structuredContent["content"],"Pinned approved body")
+                            rows=await session.call_tool("knowledge_org_search",{"collection_id":collection,"query":"Pinned approved"})
+                            self.assertFalse(rows.isError,rows.content)
+                            self.assertEqual([row["export_id"] for row in rows.structuredContent["items"]],[export])
+                            self.assertNotIn("content",rows.structuredContent["items"][0])
+                            visible=await session.call_tool("knowledge_org_collections",{})
+                            self.assertFalse(visible.isError,visible.content)
+                            self.assertEqual([row["collection_id"] for row in visible.structuredContent["items"]],[collection])
             root="/v1/projects/"+recipient_project+"/knowledge/organization"
             path=root+"/"+collection+"/exports/"+export
             headers={"Authorization":"Bearer fixture"}
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),base_url="https://human.example") as client, \
+            async with remote_human.router.lifespan_context(remote_human),remote_service.router.lifespan_context(remote_service), \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=human),base_url="https://human.example") as client, \
                     httpx.AsyncClient(transport=httpx.ASGITransport(app=adapter),base_url="https://workload.example") as service_client:
                 async def call(client,method,path,status,body=None):
                     kwargs={} if body is None else {"json":body}
@@ -1146,6 +1216,14 @@ class RealPostgresTests(unittest.TestCase):
                 for scope in ("knowledge.read","knowledge.organization.read"):
                     claims["scope"]="platform.access "+scope
                     await call(client,"GET",root,403)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=remote_human),
+                            base_url="https://native-org.example",headers=headers) as http:
+                        denied=await http.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":"knowledge_org_get","arguments":org_args}},
+                            headers={"Accept":"application/json, text/event-stream"})
+                        self.assertEqual(denied.status_code,403)
+                        self.assertIn("knowledge.read",denied.headers["www-authenticate"])
+                        self.assertIn("knowledge.organization.read",denied.headers["www-authenticate"])
                 claims["scope"]=scopes
                 self.assertEqual((await call(client,"GET",root,200))["items"],
                     [{"collection_id":collection,"title":"Organization collection","classification":"internal"}])
@@ -1157,31 +1235,48 @@ class RealPostgresTests(unittest.TestCase):
                 self.assertEqual(result["content"],"Pinned approved body")
                 self.assertEqual(result["source_version"],1)
                 self.assertNotIn("source_id",result)
+                got=await mcp_call(remote_human,"knowledge_org_get",org_args,inspect_tools=True)
+                self.assertEqual(got,result)
+                listing=await mcp_call(remote_human,"knowledge_org_collections",{"project_id":recipient_project})
+                self.assertEqual([row["collection_id"] for row in listing["items"]],[collection])
+                matched=await mcp_call(remote_human,"knowledge_org_search",{"project_id":recipient_project,
+                    "collection_id":collection,"query":"Pinned approved"})
+                self.assertEqual(matched,found)
+                await stdio_get(reviewer,"human")
                 await call(client,"GET","/v1/projects/"+source_project+"/knowledge/"+shared+
                            "/items/"+authored["knowledge_id"],404)
                 claims["sub"]="other-sub"
                 await call(client,"GET",path,404)
+                await mcp_call(remote_human,"knowledge_org_get",org_args,denied=True)
                 claims["sub"]="service-sub"
                 await call(client,"GET",path,404)
                 self.assertEqual((await call(service_client,"GET",path,200))["content"],"Pinned approved body")
+                self.assertEqual((await mcp_call(remote_adapter,"knowledge_org_get",org_args))["content"],"Pinned approved body")
+                await stdio_get(service,"service")
                 with database.transaction() as conn:
                     conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id=%s AND application_id='org-app'",(recipient_project,))
                 await call(service_client,"GET",path,404)
+                await mcp_call(remote_adapter,"knowledge_org_get",org_args,denied=True)
+                await stdio_get(service,"service",denied=True)
                 self.assertEqual((await call(service_client,"GET",root,200))["items"],[])
                 claims["sub"]="reviewer-sub"
                 with database.transaction() as conn:
                     conn.execute("INSERT INTO uai_persistence.project_access_policies VALUES ('t',%s,1,%s,%s,1)",
                                  (source_project,'{"*":["viewer","writer"],"knowledge.organization.consume":[]}','["human","service"]'))
                 await call(client,"GET",path,404)
+                await mcp_call(remote_human,"knowledge_org_get",org_args,denied=True)
                 with database.transaction() as conn:
                     conn.execute("DELETE FROM uai_persistence.project_access_policies WHERE tenant_id='t' AND project_id=%s",(source_project,))
                 await call(client,"GET",path,200)
                 admin.set_grant("t",collection,recipient_project,reviewer.user_id,False,expected_revision=1)
                 await call(client,"GET",path,404)
+                await mcp_call(remote_human,"knowledge_org_get",org_args,denied=True)
+                await stdio_get(reviewer,"human",denied=True)
                 self.assertEqual((await call(client,"GET",root,200))["items"],[])
                 admin.set_grant("t",collection,recipient_project,reviewer.user_id,True,expected_revision=2,consent=True)
                 admin.revoke("t",collection,expected_revision=1,export_id=export)
                 await call(client,"GET",path,404)
+                await mcp_call(remote_human,"knowledge_org_get",org_args,denied=True)
                 self.assertEqual((await call(client,"POST",root+"/"+collection+"/search",200,{"query":"Pinned approved"}))["items"],[])
                 await call(client,"POST",root+"/"+collection+"/exports",404,{})
         print("Native PostgreSQL organization HTTP: scoped same-tenant pinned exports, live policy and grant revocation verified")
