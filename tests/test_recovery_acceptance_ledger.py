@@ -344,3 +344,13 @@ class AcceptanceLedgerTests(unittest.TestCase):
         self.assertTrue(self.consume(policy,ledger=guarded)["single_use_enforced"])
         latest=successor(anchor,131)
         self.assertEqual(verify_checkpoint(self.ledger,latest,**kwargs(latest))["record_count"],2)
+
+    def test_multiple_unanchored_events_refuse_checkpoint_advancement(self):
+        _,kwargs,baseline,successor=self.checkpoint_fixture()
+        anchor=baseline()
+        self.issue()
+        self.issue()
+        with self.assertRaisesRegex(RecoveryError,"multiple unanchored ledger events"):
+            successor(anchor,106)
+        with self.assertRaises(RecoveryError):
+            verify_checkpoint(self.ledger,anchor,**kwargs(anchor))
