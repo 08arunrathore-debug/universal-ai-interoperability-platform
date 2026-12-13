@@ -202,3 +202,5 @@ Native brokered action HTTP (partial): [dedicated action listener](phase3-postgr
 Native distributed event delivery (partial): [workload-only pull API and durable consumer inbox](phase3-postgresql-execution-outbox.md#native-network-pull-and-durable-consumption) add real network delivery, competing worker claims, lease expiry, defer/backoff and commit-before-ack deduplication acceptance. Multi-node broker, fan-out, external IdP and production operations remain open.
 
 Native end-to-end interoperability (partial): [combined required integration scenario](phase3-native-end-to-end.md) links MCP handoff, task HTTP approvals and dispatch, derived private knowledge and promotion, separate brokered action approval, and durable task event delivery using exact persisted IDs. Real network, model and Vault gates remain separate; external product and production acceptance remain open.
+
+Native production deployment preflight (partial): [read-only owner and actual runtime role inspection, verify-full TLS startup guard and readiness latch](phase3-native-deployment-preflight.md). Production TLS deployment, independent infrastructure and operational evidence remain open.

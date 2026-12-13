@@ -42,13 +42,14 @@ class RuntimeRoleError(PersistenceError):
 class ContextRuntimeRole:
     """Dry-run or grant context privileges on schema versions 2 through 18."""
 
-    def __init__(self, database, role):
+    def __init__(self, database, role, *, runtime_only=False):
         if not isinstance(database, PostgresDatabase):
             raise TypeError("PostgresDatabase required")
         PostgresTarget(database.target.database, role)
-        if role == database.target.role:
-            raise ValueError("runtime role must differ from migration role")
+        if type(runtime_only) is not bool or (role == database.target.role) != runtime_only:
+            raise ValueError("explicit separate owner or self-inspection runtime role required")
         self.database, self.role = database, role
+        self._runtime_only = runtime_only
 
     def _privilege(self, conn, function, resource, privilege):
         # All function names and resources are internal constants.
@@ -98,8 +99,8 @@ class ContextRuntimeRole:
             tables["knowledge_derived_sources"] = ()
         return tables, ("USAGE",)
 
-    def _inspect(self, conn):
-        tables, sequence_allowed = self._profile(SchemaMigrator._ledger(conn))
+    def _inspect(self, conn, *, version=None):
+        tables, sequence_allowed = self._profile(SchemaMigrator._ledger(conn) if version is None else version)
         row = conn.execute(
             """SELECT oid, rolsuper, rolcreaterole, rolcreatedb, rolreplication,
                       rolbypassrls, rolcanlogin
@@ -172,12 +173,39 @@ class ContextRuntimeRole:
                 missing.append(("SEQUENCE", resource, privilege))
         return missing
 
+    def verify_runtime(self, *, connection_check=None):
+        """Inspect current v18 runtime grants without owner credentials or ledger reads.
+
+        The separate owner preflight checks migration digests and recovery release.
+        The optional trusted connection check validates transport in the same
+        transaction. This method never grants privileges.
+        """
+        if not self._runtime_only:
+            raise RuntimeRoleError("self-inspection requires runtime-only profile")
+        try:
+            with self.database.transaction(read_only=True) as conn:
+                if conn.execute("SELECT session_user, current_user").fetchone() != (self.role, self.role):
+                    raise RuntimeRoleError("runtime session identity mismatch")
+                if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone() != (None,):
+                    raise RuntimeRoleError("offline recovery hold")
+                if connection_check is not None:
+                    connection_check(conn)
+                if self._inspect(conn,version=18):
+                    raise RuntimeRoleError("runtime privileges incomplete")
+            return {"verified":True,"schema_inventory_version":18}
+        except PersistenceError:
+            raise
+        except Exception:
+            raise RuntimeRoleError("runtime self-inspection failed") from None
+
     def configure(self, *, execute=False):
         """Inspect by default; explicit grants commit atomically or fail closed.
 
         No role creation, revocation, credential management or automatic retry.
         Cooperating migration/grant operations share the migration lock.
         """
+        if self._runtime_only:
+            raise RuntimeRoleError("runtime-only profile cannot configure grants")
         if type(execute) is not bool:
             raise ValueError("explicit execute flag required")
         try:

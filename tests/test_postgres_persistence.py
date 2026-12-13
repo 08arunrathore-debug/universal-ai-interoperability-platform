@@ -466,6 +466,34 @@ class RealPostgresTests(unittest.TestCase):
             role_dsns[name]=runtime_dsn
             roles[name]=PostgresDatabase(PostgresTarget(target.database,role),
                 lambda value=runtime_dsn:psycopg.connect(value,autocommit=True))
+        # Self-inspection runs with actual restricted connections, not owner grants.
+        for name,profile in (("context",ContextRuntimeRole),("document",DocumentRuntimeRole),
+                ("knowledge",KnowledgeRuntimeRole),("promotion",PromotionRuntimeRole),
+                ("ingest",IngestionRuntimeRole),("organization",OrganizationRuntimeRole),
+                ("semantic",SemanticRuntimeRole),("intent",TaskIntentRuntimeRole),
+                ("registry",RegistryRuntimeRole),("execution",ExecutionAdmissionRuntimeRole),
+                ("attempt",ExecutionAttemptRuntimeRole),("dispatch",LocalDispatchRuntimeRole),
+                ("outbox",OutboxRuntimeRole),("broker",CredentialActionRuntimeRole)):
+            runtime=roles[name]
+            self.assertTrue(profile(runtime,runtime.target.role,runtime_only=True).verify_runtime()["verified"])
+        from platform_core.postgres_runtime_role import RuntimeRoleError
+        from platform_core.native_deployment import NativeEndpoint, NativeDeployment
+        check=ContextRuntimeRole(roles["context"],roles["context"].target.role,runtime_only=True)
+        with database.transaction() as conn:
+            conn.execute("GRANT DELETE ON uai_persistence.contexts TO uai_ci_context")
+        try:
+            with self.assertRaises(RuntimeRoleError):
+                check.verify_runtime()
+        finally:
+            with database.transaction() as conn:
+                conn.execute("REVOKE DELETE ON uai_persistence.contexts FROM uai_ci_context")
+        self.assertTrue(check.verify_runtime()["verified"])
+        # Disposable CI connections are not production verify-full TLS targets.
+        preflight=NativeDeployment(NativeEndpoint("production.invalid"),{"context":roles["context"]})
+        from platform_core.postgres_persistence import PersistenceError
+        with self.assertRaises(PersistenceError):
+            preflight.verify_runtime()
+        print("Native deployment: actual restricted runtime role self-inspection and grant drift denial verified")
         writer,viewer=Principal("t","writer"),Principal("t","viewer")
         store=PostgresContextStore(roles["context"])
         first=store.publish(writer,"p","CI example","pinned body")

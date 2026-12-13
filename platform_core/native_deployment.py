@@ -1,0 +1,170 @@
+"""Opt-in deployment preflight and fail-closed private HTTP startup gate.
+
+Owner inspection is a separate operator action, never a listener dependency.
+No migrations, role grants, credentials, service activation or public bind.
+"""
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+import re
+from types import MappingProxyType
+
+from fastapi import FastAPI
+from starlette.responses import JSONResponse
+
+from .postgres_persistence import PostgresDatabase, PersistenceError, SchemaMigrator
+from .postgres_runtime_role import (
+    ContextRuntimeRole, DocumentRuntimeRole, KnowledgeRuntimeRole,
+    PromotionRuntimeRole, IngestionRuntimeRole, SemanticRuntimeRole,
+    OrganizationRuntimeRole, TaskIntentRuntimeRole, RegistryRuntimeRole,
+    ExecutionAdmissionRuntimeRole, ExecutionAttemptRuntimeRole,
+    LocalDispatchRuntimeRole, OutboxRuntimeRole, CredentialActionRuntimeRole,
+)
+
+_PROFILES=MappingProxyType({
+    "context":ContextRuntimeRole,"document":DocumentRuntimeRole,
+    "knowledge":KnowledgeRuntimeRole,"promotion":PromotionRuntimeRole,
+    "ingest":IngestionRuntimeRole,"semantic":SemanticRuntimeRole,
+    "organization":OrganizationRuntimeRole,"intent":TaskIntentRuntimeRole,
+    "registry":RegistryRuntimeRole,"execution":ExecutionAdmissionRuntimeRole,
+    "attempt":ExecutionAttemptRuntimeRole,"dispatch":LocalDispatchRuntimeRole,
+    "outbox":OutboxRuntimeRole,"broker":CredentialActionRuntimeRole,
+})
+
+
+class DeploymentError(PersistenceError):
+    pass
+
+
+@dataclass(frozen=True)
+class NativeEndpoint:
+    host:str
+    port:int=5432
+
+    def __post_init__(self):
+        if (not isinstance(self.host,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}",self.host)
+                or type(self.port) is not int or not 1<=self.port<=65535):
+            raise ValueError("explicit single PostgreSQL TLS host and port required")
+
+    def check(self,conn):
+        # Verify both actual server TLS state and libpq client verification
+        # mode. Endpoint/CA trust remains an operator responsibility.
+        params=conn.info.get_parameters()
+        if (conn.info.host!=self.host or str(conn.info.port)!=str(self.port)
+                or params.get("sslmode")!="verify-full"
+                or params.get("hostaddr") or not params.get("sslrootcert")):
+            raise DeploymentError("pinned verify-full PostgreSQL endpoint required")
+        row=conn.execute("SELECT ssl,version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()").fetchone()
+        if not row or row[0] is not True or row[1] not in ("TLSv1.2","TLSv1.3"):
+            raise DeploymentError("verified PostgreSQL TLS session required")
+
+
+class NativeDeployment:
+    """Fixed role inventory for one listener; no owner credentials retained."""
+    def __init__(self,endpoint,databases):
+        if (type(endpoint) is not NativeEndpoint or type(databases) is not dict or not databases
+                or not set(databases)<=set(_PROFILES)
+                or any(not isinstance(db,PostgresDatabase) for db in databases.values())
+                or len({db.target.database for db in databases.values()})!=1
+                or len({db.target.role for db in databases.values()})!=len(databases)):
+            raise ValueError("distinct native runtime targets and explicit endpoint required")
+        self.endpoint=endpoint
+        self.databases=MappingProxyType(dict(databases))
+
+    def verify_owner(self,owner):
+        """Read-only offline preflight; run separately from the listener process."""
+        targets=tuple(self.databases.values())
+        if (not isinstance(owner,PostgresDatabase) or owner.target.database!=targets[0].target.database
+                or owner.target.role in {db.target.role for db in targets}):
+            raise ValueError("separate owner connection required")
+        try:
+            with owner.transaction(read_only=True) as conn:
+                self.endpoint.check(conn)
+                if conn.execute("SELECT session_user, current_user").fetchone()!=(owner.target.role,owner.target.role):
+                    raise DeploymentError("owner session identity mismatch")
+                if SchemaMigrator._ledger(conn)!=18:
+                    raise DeploymentError("reviewed migration ledger v18 required")
+                if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
+                    raise DeploymentError("offline recovery hold")
+                quarantined=conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                                         ("recovery.quarantined",)).fetchone()
+                fence=conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()
+                if not fence:
+                    raise DeploymentError("recovery inventory unavailable")
+                for name,db in self.databases.items():
+                    if quarantined or fence[0] is not None:
+                        from .postgres_recovery_release import _verify_release_gate
+                        _verify_release_gate(conn,db.target.role)
+                    if _PROFILES[name](owner,db.target.role)._inspect(conn):
+                        raise DeploymentError("runtime privileges incomplete")
+            return {"verified":True,"schema_version":18,"profiles":sorted(self.databases)}
+        except PersistenceError:
+            raise
+        except Exception:
+            raise DeploymentError("native owner preflight failed") from None
+
+    def verify_runtime(self):
+        """Fresh actual-role catalog and TLS checks, no migration owner needed."""
+        for name,db in self.databases.items():
+            _PROFILES[name](db,db.target.role,runtime_only=True).verify_runtime(connection_check=self.endpoint.check)
+        return {"verified":True,"profiles":sorted(self.databases)}
+
+
+class _ReadinessGate:
+    def __init__(self,app,state,deployment):
+        self.app,self.state,self.deployment=app,state,deployment
+
+    async def __call__(self,scope,receive,send):
+        if scope["type"]!="http":
+            return await self.app(scope,receive,send)
+        if scope["path"]=="/readyz" and scope["method"]=="GET":
+            # Private health probe only; no database names, roles or errors.
+            if self.state["ready"]:
+                async with self.state["lock"]:
+                    if self.state["ready"]:
+                        try:
+                            await asyncio.to_thread(self.deployment.verify_runtime)
+                        except Exception:
+                            self.state["ready"]=False
+            ready=self.state["ready"]
+            response=JSONResponse({"status":"ready" if ready else "not-ready"},
+                status_code=200 if ready else 503,headers={"Cache-Control":"no-store"})
+            return await response(scope,receive,send)
+        if not self.state["ready"]:
+            return await JSONResponse({"detail":"Service not ready"},status_code=503,
+                headers={"Cache-Control":"no-store"})(scope,receive,send)
+        return await self.app(scope,receive,send)
+
+
+def guard_native_listener(app,deployment):
+    """Install before serving; operator must separately run owner preflight.
+
+    Readiness failure latches the listener closed until controlled restart.
+    Use Uvicorn lifespan=on, a private TLS listener and private probe access.
+    This is not a continuous schema audit or a production activation grant.
+    """
+    if (not isinstance(app,FastAPI) or type(deployment) is not NativeDeployment
+            or getattr(app.state,"native_deployment_guard",False)):
+        raise ValueError("one explicit native deployment guard required")
+    state={"ready":False,"lock":None}
+    previous=app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application):
+        state["ready"]=False
+        state["lock"]=asyncio.Lock()
+        try:
+            await asyncio.to_thread(deployment.verify_runtime)
+        except Exception:
+            raise DeploymentError("native startup preflight failed") from None
+        async with previous(application) as value:
+            state["ready"]=True
+            try:
+                yield value
+            finally:
+                state["ready"]=False
+
+    app.router.lifespan_context=lifespan
+    app.add_middleware(_ReadinessGate,state=state,deployment=deployment)
+    app.state.native_deployment_guard=True
+    return app
