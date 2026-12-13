@@ -34,7 +34,8 @@ def server_context(*,certificate,key,client_ca):
     context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version=ssl.TLSVersion.TLSv1_2
     context.verify_mode=ssl.CERT_REQUIRED
-    context.load_cert_chain(certificate,key)
+    # A supervised service must not prompt for a private-key passphrase.
+    context.load_cert_chain(certificate,key,password=lambda: b"")
     context.load_verify_locations(cafile=client_ca)
     return context
 
