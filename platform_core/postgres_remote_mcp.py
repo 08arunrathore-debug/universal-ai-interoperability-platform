@@ -29,8 +29,9 @@ from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 from .postgres_persistence import PostgresDatabase, PersistenceError
 from .postgres_semantic_api import semantic_configuration
+from .postgres_mcp_server import validate_ingestion_target, ingestion_arguments, Bool
 from .semantic_memory import EmbeddingUnavailable
-from .remote_mcp import _Authentication, _allowlist, _https_url, _STATE_KEY
+from .remote_mcp import _Authentication, _allowlist, _https_url, _STATE_KEY, _required_scopes
 from .token_verifier import TokenVerifier
 from .workload_identity import WorkloadRegistry, WorkloadMiddleware, require_matching_workload, workload_required
 
@@ -61,7 +62,7 @@ _TOOL_SCOPES={
 
 def create_native_remote_app(context_database,document_database,knowledge_database,promotion_database,
                              bindings,verifier,*,audit_store,resource_url,issuer_url,
-                             allowed_hosts,allowed_origins,workloads=None,semantic_database=None,embedder=None):
+                             allowed_hosts,allowed_origins,workloads=None,semantic_database=None,embedder=None,ingestion_database=None):
     targets=(context_database,document_database,knowledge_database,promotion_database)
     subject_type="human" if workloads is None else "service"
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
@@ -72,7 +73,8 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
             or (workloads is not None and (type(bindings) is not NativeServiceBindings
                 or type(workloads) is not WorkloadRegistry or workloads._store is not audit_store))):
         raise ValueError("explicit native role targets and matching identity configuration required")
-    semantic_factory=semantic_configuration(semantic_database,embedder,targets)
+    validate_ingestion_target(ingestion_database,targets,subject_type)
+    semantic_factory=semantic_configuration(semantic_database,embedder,targets+((ingestion_database,) if ingestion_database is not None else ()))
     hosts=_allowlist(allowed_hosts,"allowed_hosts",allow_empty=False)
     origins=_allowlist(allowed_origins,"allowed_origins",allow_empty=True)
     for origin in origins:
@@ -90,6 +92,9 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
     metadata_url="https://"+resource.netloc+metadata_path
     guard=_HumanDatabase if workloads is None else _ServiceDatabase
     scopes=dict(_TOOL_SCOPES)
+    ingestion_scopes=("knowledge.write","knowledge.ingest")
+    if ingestion_database is not None:
+        scopes["knowledge_ingest"]=ingestion_scopes
     if semantic_factory is not None:
         scopes.update(knowledge_semantic_index="knowledge.write",knowledge_semantic_search="knowledge.read")
     if workloads is None:
@@ -111,7 +116,7 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
     async def call(ctx,scope,store_type,database,method,*args,**kwargs):
         request=ctx.request_context.request
         bound=request.scope.get("state",{}).get(_STATE_KEY) if request is not None else None
-        if not isinstance(bound,tuple) or len(bound)!=2 or scope not in bound[1]:
+        if not isinstance(bound,tuple) or len(bound)!=2 or not all(value in bound[1] for value in _required_scopes(scope)):
             raise ValueError("Access denied")
         principal=bound[0]
         def operation():
@@ -242,6 +247,13 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
             """Search explicitly indexed current authorized knowledge; semantic or hybrid."""
             return await call(ctx,"knowledge.read",semantic_factory,semantic_database,"search",project_id,namespace_id,query,limit=limit,mode=mode)
 
+    if ingestion_database is not None:
+        @server.tool(structured_output=True)
+        async def knowledge_ingest(project_id:str,ctx:Context,namespace_id:str,kind:str,source_id:str,source_version:Int,request_key:str,consent:Bool)->dict[str,Any]:
+            """Explicitly import a pinned context, handoff or completed task into your private namespace."""
+            method,args=ingestion_arguments(kind,source_id,source_version,request_key,consent)
+            return await call(ctx,ingestion_scopes,PostgresKnowledgeStore,ingestion_database,method,project_id,namespace_id,*args,consent=True)
+
     if subject_type=="service":
         @server.tool(structured_output=True)
         async def knowledge_promote_request(project_id:str,ctx:Context,source_namespace:str,knowledge_id:str,source_version:Int,target_namespace:str,request_key:str)->dict[str,Any]:
@@ -257,7 +269,7 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
     app=server.streamable_http_app()
     async def metadata(request):
         return JSONResponse({"resource":resource_url,"authorization_servers":[issuer_url],
-            "bearer_methods_supported":["header"],"scopes_supported":list(dict.fromkeys([base_scope,*scopes.values()]))})
+            "bearer_methods_supported":["header"],"scopes_supported":list(dict.fromkeys([base_scope,*(scope for required in scopes.values() for scope in _required_scopes(required))]))})
     app.routes.insert(0,Route(metadata_path,endpoint=metadata,methods=["GET"]))
     app.add_middleware(_Authentication,verifier=verifier,identities=None,
         identity_resolver=resolve,tool_scopes=scopes,metadata_path=metadata_path,

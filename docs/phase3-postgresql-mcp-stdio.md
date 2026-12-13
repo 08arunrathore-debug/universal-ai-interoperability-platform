@@ -81,3 +81,15 @@ metadata for explicitly indexed current authorized revisions only, in semantic
 or hybrid mode. Without the pair, the tools are absent. No model downloads or
 automatic indexing occur. Disposable native CI uses separate stdio subprocesses
 and deterministic fixture vectors against real pgvector, not external AI hosts.
+
+## Optional private knowledge ingestion
+
+For a service-bound bridge only, supply a separately verified
+`ingestion_database` (IngestionRuntimeRole). It must target the same database
+and a role distinct from context, document, knowledge, promotion and semantic.
+The `knowledge_ingest` tool requires explicit boolean consent, a source kind
+(context, handoff, task), source ID, pinned source version, namespace and
+request key. Handoff/task sources have version 1. The store permits private
+namespace owners only and revalidates current source access, DLP, provenance,
+classification and immutable lineage. No automatic ingestion or shared copy.
+Human bridges reject ingestion configuration. Without it the tool is absent.

@@ -19,14 +19,15 @@ class FixtureEmbedder:
 def main():
     config=json.loads(os.environ.pop("UAI_NATIVE_MCP_TEST_CONFIG"))
     databases=[]
-    for name in ("context","document","knowledge","promotion","semantic"):
+    for name in ("context","document","knowledge","promotion","semantic","ingest"):
         role=config["roles"][name]
         if role["database"]!="uai_ci_test" or role["role"]!="uai_ci_"+name:
             raise ValueError("disposable CI targets only")
         databases.append(PostgresDatabase(PostgresTarget(role["database"],role["role"]),
             lambda dsn=role["dsn"]:psycopg.connect(dsn,autocommit=True)))
     server=create_native_server(*databases[:4],semantic_database=databases[4],embedder=FixtureEmbedder(),principal=Principal(config["tenant"],config["user"]),
-                                project=config["project"],subject_type=config["subject_type"])
+                                project=config["project"],subject_type=config["subject_type"],
+                                ingestion_database=databases[5] if config["subject_type"]=="service" else None)
     server.run(transport="stdio")
 
 
