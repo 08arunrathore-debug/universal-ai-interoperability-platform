@@ -47,3 +47,31 @@ startup failure and readiness latching. CI PostgreSQL is not a production
 verify-full TLS endpoint; successful combined production TLS startup,
 actual IdP, service supervision, network policies, monitoring, restore
 drill and production acceptance remain pending. No paid service needed.
+
+## Certificate-verified disposable deployment gate
+
+The required hosted PostgreSQL job now generates a private temporary CA and
+an IP-SAN server certificate, enables TLS on the existing pinned disposable
+container and connects with explicit sslmode=verify-full. It deletes the
+temporary key directory and container on exit. All native persistence
+scenarios in that job use certificate-verified connections. No external
+certificate issuer or paid infrastructure is required.
+
+Use deployment.runtime_database(profile) as the actual app dependency, not
+the original unguarded database. Every guarded transaction independently
+checks the endpoint, TLS mode and negotiated protocol, session identity
+and recovery hold before yielding to application SQL. Migration through
+that wrapper is forbidden. Full catalog/grant checks still run at startup
+and private readiness probes rather than every request. Operator preflight
+remains separate and mandatory; the guard cannot attest arbitrary app
+dependency wiring.
+
+The additional required fixture verifies owner and runtime preflight
+against the real TLS database, wrong-CA connection rejection, denial of
+sslmode=require even when encryption is negotiated, startup and readiness
+using the guarded native content listener, privilege drift detection,
+latched request denial and controlled restart after fixture grant repair.
+HTTP uses ASGI in this scenario; actual workload network TLS is covered
+separately. This is not a live production deployment. Service supervision,
+private network policy, continuous monitoring and operational drills
+remain separate acceptance work.

@@ -4,7 +4,7 @@ Owner inspection is a separate operator action, never a listener dependency.
 No migrations, role grants, credentials, service activation or public bind.
 """
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import re
 from types import MappingProxyType
@@ -59,6 +59,26 @@ class NativeEndpoint:
             raise DeploymentError("verified PostgreSQL TLS session required")
 
 
+class _VerifiedRuntimeDatabase(PostgresDatabase):
+    """Use the reviewed endpoint on every actual application transaction."""
+    def __init__(self,database,endpoint):
+        self.target=database.target
+        self._base=database
+        self._endpoint=endpoint
+
+    @contextmanager
+    def transaction(self,*,read_only=False,migration=False):
+        if migration is not False:
+            raise DeploymentError("runtime migration forbidden")
+        with self._base.transaction(read_only=read_only) as conn:
+            self._endpoint.check(conn)
+            if conn.execute("SELECT session_user, current_user").fetchone()!=(self.target.role,self.target.role):
+                raise DeploymentError("runtime session identity mismatch")
+            if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
+                raise DeploymentError("offline recovery hold")
+            yield conn
+
+
 class NativeDeployment:
     """Fixed role inventory for one listener; no owner credentials retained."""
     def __init__(self,endpoint,databases):
@@ -69,7 +89,14 @@ class NativeDeployment:
                 or len({db.target.role for db in databases.values()})!=len(databases)):
             raise ValueError("distinct native runtime targets and explicit endpoint required")
         self.endpoint=endpoint
-        self.databases=MappingProxyType(dict(databases))
+        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint)
+                                         for name,db in databases.items()})
+
+    def runtime_database(self,profile):
+        """Pass this guarded target, not the raw factory, to the app builder."""
+        if profile not in self.databases:
+            raise ValueError("unconfigured runtime profile")
+        return self.databases[profile]
 
     def verify_owner(self,owner):
         """Read-only offline preflight; run separately from the listener process."""

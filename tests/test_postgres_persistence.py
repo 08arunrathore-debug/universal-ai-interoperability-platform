@@ -488,7 +488,7 @@ class RealPostgresTests(unittest.TestCase):
             with database.transaction() as conn:
                 conn.execute("REVOKE DELETE ON uai_persistence.contexts FROM uai_ci_context")
         self.assertTrue(check.verify_runtime()["verified"])
-        # Disposable CI connections are not production verify-full TLS targets.
+        # A mismatched configured endpoint must fail closed.
         preflight=NativeDeployment(NativeEndpoint("production.invalid"),{"context":roles["context"]})
         from platform_core.postgres_persistence import PersistenceError
         with self.assertRaises(PersistenceError):
@@ -532,6 +532,10 @@ class RealPostgresTests(unittest.TestCase):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','p','reviewer','writer'),('t','p','worker','writer')")
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('t','writer',2,'human'),('t','reviewer',2,'human'),('t','worker',2,'service')")
         reviewer,worker=Principal("t","reviewer"),Principal("t","worker")
+        if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
+            import asyncio
+            from native_deployment_tls_fixture import verify_native_deployment_tls
+            asyncio.run(verify_native_deployment_tls(self,database,dsn,roles,role_dsns,writer))
         intents=PostgresTaskIntentStore(roles["intent"])
         task=intents.submit(writer,"p","agent","summarize","ci-admit",["text.generate"],
                             [dict(context_id=ident,version=1)],max_tokens=256)
