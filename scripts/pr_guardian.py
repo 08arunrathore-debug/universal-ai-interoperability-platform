@@ -95,6 +95,13 @@ class GitHub:
         return p
 
 
+class CIProblems(list):
+    """Block on incomplete CI, but distinguish waiting from actual failures."""
+    def __init__(self, waiting, failed):
+        super().__init__(failed + waiting)
+        self.pending = bool(waiting) and not failed
+
+
 def ci_state(gh, pr):
     sha=pr["head"]["sha"]
     runs=gh.pages("/actions/runs?event=pull_request&head_sha="+sha,"workflow_runs")
@@ -103,23 +110,26 @@ def ci_state(gh, pr):
         name=run["name"]
         if name not in REQUIRED:
             continue
-        # Require the exact head plus the PR association, not an unrelated run.
         if run["head_sha"]!=sha or not any(p["number"]==pr["number"] for p in run["pull_requests"]):
             continue
         if name not in chosen or run["id"]>chosen[name]["id"]:
             chosen[name]=run
-    problems=[]
-    if set(chosen)!=set(REQUIRED):
-        problems.append("Required workflow inventory is incomplete.")
+    waiting=[]; failed=[]
+    for name in sorted(set(REQUIRED)-set(chosen)):
+        waiting.append(name+" has not reported a matching workflow run.")
     for name,run in chosen.items():
-        if run["status"]!="completed" or run["conclusion"]!="success":
-            problems.append(name+" is "+str(run["conclusion"] or run["status"])+".")
+        if run["status"]!="completed":
+            waiting.append(name+" is "+str(run["status"])+".")
+            continue
+        if run["conclusion"]!="success":
+            failed.append(name+" concluded "+str(run["conclusion"])+".")
             continue
         jobs=gh.pages("/actions/runs/"+str(run["id"])+"/jobs?filter=latest","jobs")
         if ({j["name"] for j in jobs}!=REQUIRED[name] or
+                len(jobs)!=len(REQUIRED[name]) or
                 any(j["status"]!="completed" or j["conclusion"]!="success" for j in jobs)):
-            problems.append(name+" has missing, skipped or unsuccessful jobs.")
-    return problems
+            failed.append(name+" has missing, duplicate, skipped or unsuccessful jobs.")
+    return CIProblems(waiting,failed)
 
 
 def sensitive(path):
@@ -259,14 +269,16 @@ def safe(value):
     return redact_secrets(str(value)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
 
 
-def report(gh,pr,problems,findings,passed):
+def report(gh,pr,problems,findings,passed,*,pending=False):
     sha=pr["head"]["sha"]; base=pr["base"]["sha"]
     current=gh.pr(pr["number"])
     if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
         raise Blocked("head or base changed during review")
+    state="pending" if pending and not passed else ("success" if passed else "failure")
+    heading={"pending":"Waiting for required CI — merge blocked","success":"Review passed","failure":"Merge blocked / manual review required"}[state]
     lines=[MARKER,"## ArunLabs PR Guardian","",
            "Head: "+sha+" · Base: "+base,
-           "**"+("Review passed" if passed else "Merge blocked / manual review required")+"**",""]
+           "**"+heading+"**",""]
     lines+=["- "+safe(p) for p in problems]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
@@ -282,7 +294,7 @@ def report(gh,pr,problems,findings,passed):
         gh.api("/issues/comments/"+str(existing["id"]),"PATCH",{"body":body})
     else:
         gh.api("/issues/"+str(pr["number"])+"/comments","POST",{"body":body})
-    gh.api("/statuses/"+sha,"POST",{"state":"success" if passed else "failure",
+    gh.api("/statuses/"+sha,"POST",{"state":state,
         "context":STATUS,"description":"base:"+base,
         "target_url":"https://github.com/"+gh.repo+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]})
 
@@ -290,6 +302,9 @@ def report(gh,pr,problems,findings,passed):
 def review(gh,number):
     pr=gh.pr(number)
     problems=ci_state(gh,pr)
+    if getattr(problems,"pending",False):
+        report(gh,pr,problems,[],False,pending=True)
+        return
     findings=[]; manual=[]
     if not problems:
         try:
@@ -387,7 +402,7 @@ def main():
         if sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
             if problems:
-                report(gh,pr,problems,[],False)
+                report(gh,pr,problems,[],False,pending=getattr(problems,"pending",False))
             else:
                 gh.api("/statuses/"+pr["head"]["sha"],"POST",{"state":"pending",
                     "context":STATUS,"description":"base:"+pr["base"]["sha"],
