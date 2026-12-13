@@ -1,5 +1,4 @@
 """Unit tests for Ruff transport, safe reporting, and baseline handling."""
-import hashlib
 import json
 from pathlib import Path
 import subprocess
