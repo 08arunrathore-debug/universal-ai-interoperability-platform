@@ -74,8 +74,10 @@ class GuardianQualityIntegration(unittest.TestCase):
         self.pr={"number":7,"head":{"sha":"a"*40},"base":{"sha":"b"*40}}
         self.gh.pr.return_value=self.pr
 
+    @patch("scripts.pr_guardian.Ruff")
     @patch("scripts.pr_guardian.source_text")
-    def test_static_reads_exact_head_and_base(self,read):
+    def test_static_reads_exact_head_and_base(self,read,ruff):
+        ruff.return_value.new_findings.return_value=[]
         read.side_effect=["x=1\n","x=1\neval('fixture')\n"]
         files=[{"filename":"platform_core/sample.py","status":"modified",
                 "patch":"@@ -1 +1,2 @@\n x=1\n+eval('fixture')"}]
@@ -83,6 +85,7 @@ class GuardianQualityIntegration(unittest.TestCase):
         self.assertEqual(result[0]["origin"],"deterministic:SEC002")
         self.assertEqual(result[0]["line"],"new:2")
         self.assertEqual([c.args[2] for c in read.call_args_list],["b"*40,"a"*40])
+        ruff.return_value.new_findings.assert_called_once_with("x=1\n","x=1\neval('fixture')\n")
 
     @patch("scripts.pr_guardian.report")
     @patch("scripts.pr_guardian.ai_review")
