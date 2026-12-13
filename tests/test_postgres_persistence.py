@@ -708,6 +708,116 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._live_vault_broker(database,roles["broker"],writer,reviewer,worker))
         if os.environ.get("UAI_TEST_POSTGRES_NATIVE_HTTP")=="1":
             asyncio.run(self._native_http_checks(database,roles,writer,reviewer,worker))
+            asyncio.run(self._native_knowledge_http_checks(database,roles,writer,reviewer,worker))
+
+    async def _native_knowledge_http_checks(self,database,roles,writer,reviewer,worker):
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        import httpx
+        from platform_core.context_store import ContextStore, Principal
+        from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
+        from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
+        from platform_core.postgres_knowledge_store import PostgresKnowledgeStore
+        from platform_core.postgres_knowledge_promotion import PromotionAdmin, PostgresKnowledgePromotion
+        from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+
+        service=Principal("t","service")
+        other=Principal("http-other","other")
+        with database.transaction() as conn:
+            conn.execute("UPDATE uai_persistence.memberships SET role='writer' WHERE tenant_id='t' AND project_id='p' AND user_id=%s",(reviewer.user_id,))
+        admin=KnowledgeNamespaceAdmin(database)
+        for actor in (writer,reviewer,service):
+            admin.set_grant("t","p","shared",actor.user_id,"writer",expected_revision=0)
+        PromotionAdmin(database).set_approver("t","p","shared",reviewer.user_id,True,expected_revision=0)
+        private=PostgresKnowledgeStore(roles["knowledge"]).publish(
+            service,"p","private","Private promotion fixture","Reviewed private source","http-private")
+        pending=PostgresKnowledgePromotion(roles["promotion"]).request_promotion(
+            service,"p","private",private["knowledge_id"],1,"shared","http-promotion")
+        pid=pending["promotion_id"]
+
+        issuer="https://issuer.example"
+        scopes="platform.access knowledge.read knowledge.write knowledge.approve knowledge.share"
+        claims={"active":True,"iss":issuer,"sub":"writer-sub","aud":"native-api",
+                "scope":scopes,"token_type":"Bearer","exp":time.time()+3600}
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield json.dumps(claims).encode()
+        verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
+            client_secret="fixture",issuer=issuer,audience="native-api",required_scope="platform.access"),
+            transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
+        bindings=NativeHumanBindings({(issuer,"writer-sub"):writer,(issuer,"reviewer-sub"):reviewer,
+            (issuer,"service-sub"):service,(issuer,"worker-sub"):worker,(issuer,"other-sub"):other})
+        with tempfile.TemporaryDirectory() as tmp:
+            audit=ContextStore(Path(tmp)/"audit.sqlite")
+            app=create_postgres_app(roles["context"],roles["document"],bindings,verifier,audit_store=audit,
+                                    knowledge_database=roles["knowledge"],promotion_database=roles["promotion"])
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="https://native.example") as client:
+                root="/v1/projects/p/knowledge"
+                headers={"Authorization":"Bearer fixture-access"}
+                async def call(method,path,status,body=None):
+                    kwargs={} if body is None else {"json":body}
+                    response=await client.request(method,root+path,headers=headers,**kwargs)
+                    self.assertEqual(response.status_code,status,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    return response.json()
+
+                namespaces=await call("GET","",200)
+                self.assertEqual([item["namespace_id"] for item in namespaces["items"]],["shared"])
+                await call("GET","/private/items/"+private["knowledge_id"],404)
+                claims["sub"]="service-sub"
+                await call("GET","/private/items/"+private["knowledge_id"],404)
+                claims["sub"]="writer-sub"
+                body={"title":"HTTP knowledge fixture","content":"first revision","request_key":"http-knowledge"}
+                item=await call("POST","/shared/items",201,body)
+                self.assertEqual(await call("POST","/shared/items",201,body),item)
+                kid=item["knowledge_id"]
+                path="/shared/items/"+kid
+                await call("PUT",path,200,{"title":body["title"],"content":"second revision",
+                    "request_key":"http-update","expected_version":1})
+                await call("PUT",path,409,{"title":body["title"],"content":"stale",
+                    "request_key":"http-stale","expected_version":1})
+                self.assertEqual((await call("GET",path+"?version=1",200))["content"],"first revision")
+                self.assertEqual((await call("GET",path,200))["content"],"second revision")
+                history=await call("GET",path+"/history",200)
+                self.assertEqual([row["version"] for row in history["items"]],[1,2])
+                self.assertTrue(all("content" not in row for row in history["items"]))
+                search=await call("POST","/shared/search",200,{"query":"HTTP knowledge fixture"})
+                self.assertIn(kid,[row["knowledge_id"] for row in search["items"]])
+                await call("GET","/shared/items/"+pid,404)
+                await call("GET","/shared/promotions/"+pid,404)
+                claims["sub"]="reviewer-sub"
+                queue=await call("GET","/shared/promotions",200)
+                self.assertIn(pid,[row["promotion_id"] for row in queue["items"]])
+                review=await call("GET","/shared/promotions/"+pid,200)
+                self.assertEqual(review["content"],"Reviewed private source")
+                decision={"approved":True,"expected_revision":1,"binding_hash":review["binding_hash"]}
+                await call("POST","/shared/promotions/"+pid+"/decision",200,decision)
+                claims["sub"]="writer-sub"
+                self.assertEqual((await call("GET","/shared/items/"+pid,200))["content"],"Reviewed private source")
+                browse=await call("GET","/shared/items",200)
+                self.assertIn(pid,[row["knowledge_id"] for row in browse["items"]])
+                await call("GET","/private/items/"+private["knowledge_id"],404)
+                claims["sub"]="other-sub"
+                await call("GET",path,404)
+                claims["sub"]="writer-sub"
+                claims["scope"]="platform.access knowledge.read"
+                await call("POST","/shared/items",403,body)
+                claims["scope"]=scopes
+                admin.set_grant("t","p","shared",writer.user_id,None,expected_revision=1)
+                await call("GET",path,404)
+                self.assertEqual((await call("GET","",200))["items"],[])
+                claims["sub"]="reviewer-sub"
+                await call("POST","/shared/promotions/"+pid+"/revoke",200,{"expected_revision":2})
+                await call("GET","/shared/items/"+pid,404)
+                self.assertNotIn(pid,[row["knowledge_id"] for row in
+                    (await call("GET","/shared/items",200))["items"]])
+            with audit._connect() as conn:
+                rows=[dict(row) for row in conn.execute("SELECT * FROM security_events")]
+                self.assertNotIn("Reviewed private source",json.dumps(rows))
+        print("Native PostgreSQL shared knowledge HTTP, private isolation, pinned promotion review and revocation verified")
 
     async def _native_http_checks(self,database,roles,writer,reviewer,worker):
         import base64
