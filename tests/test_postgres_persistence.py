@@ -704,6 +704,161 @@ class RealPostgresTests(unittest.TestCase):
         # container. No database creation against caller-supplied environments.
         if not live and os.environ.get("GITHUB_ACTIONS") == "true":
             self._backup_roundtrip(database, dsn)
+        if os.environ.get("UAI_TEST_POSTGRES_LIVE_VAULT")=="1":
+            asyncio.run(self._live_vault_broker(database,roles["broker"],writer,reviewer,worker))
+
+    async def _live_vault_broker(self,database,runtime,writer,reviewer,worker):
+        """Combined real Vault and restricted native PostgreSQL; HTTP effect mocked."""
+        import httpx
+        from unittest.mock import patch
+        from vault_live_fixture import temporary_vault
+        from platform_core.context_store import AccessDenied, Conflict
+        from platform_core.postgres_approved_actions import ExternalActionUnavailable
+        from platform_core.postgres_credential_broker import (
+            ConnectorCredentialAdmin, PostgresBrokeredActions, brokered_binding)
+        from platform_core.postgres_recovery_verification import _tables
+
+        project="p"
+        kind="github.vault"
+        reference="uaip/github"
+        first="fixture-connector-token-version-one"
+        second="fixture-connector-token-version-two"
+        effects=[]
+        expected=[first]
+        lose_response=[False]
+        async def endpoint(request):
+            # Mock transport is the only business endpoint; no SaaS is contacted.
+            self.assertEqual((request.method,str(request.url)),
+                             ("POST","https://api.github.com/repos/owner/repo/issues"))
+            self.assertTrue(request.headers.get("authorization")=="Bearer "+expected[0],
+                            "unexpected credential at fixture endpoint")
+            effects.append(request.method)
+            if lose_response[0]:
+                raise httpx.ReadError("fixture lost acknowledgement",request=request)
+            return httpx.Response(201,json={"number":len(effects)})
+
+        async with temporary_vault(self,token_ttl="90s",token_max_ttl="180s",
+                                   secret_id_ttl="300s") as (write,role,session,provider):
+            providers={"live-vault":provider}
+            admin=ConnectorCredentialAdmin(database,providers)
+            descriptor=admin.provision("t",project,"vault-github",kind,"github","owner/repo",
+                                       "live-vault",reference,material_version=1)
+
+            def service(config):
+                return PostgresBrokeredActions(runtime,{("t",project,kind):
+                    brokered_binding(config,transport=httpx.MockTransport(endpoint))},providers)
+
+            def request(broker,label,approve=True):
+                action=broker.submit(writer,project,kind,
+                    {"operation":"create_issue","title":"Vault fixture","body":"Reviewed"},
+                    "vault-ci-"+label)["action_id"]
+                binding=broker.preview(reviewer,project,action,worker.user_id)["approval_binding"]
+                if approve:
+                    broker.decide(reviewer,project,action,worker.user_id,
+                                  approval_binding=binding,approved=True)
+                return action,binding
+
+            async def execute(broker,action,binding):
+                return await broker.run(worker,project,action,approval_binding=binding)
+
+            def use(action):
+                with database.transaction(read_only=True) as conn:
+                    return conn.execute("""SELECT binding_revision,material_version
+                        FROM uai_persistence.connector_credential_uses
+                        WHERE tenant_id='t' AND project_id='p' AND action_id=%s""",(action,)).fetchone()
+
+            def unresolved(broker,action):
+                state=broker.get(writer,project,action)
+                self.assertIn(state["status"],("running","expired"))
+                self.assertIsNone(state["result"])
+
+            broker=service(descriptor)
+            # Spy on the real provider: no mock secret or authentication result.
+            with patch.object(provider,"read",wraps=provider.read) as reads:
+                action,binding=request(broker,"unapproved",approve=False)
+                with self.assertRaises(AccessDenied):
+                    await execute(broker,action,binding)
+                reads.assert_not_called()
+                self.assertIsNone(session._grant)
+                self.assertIsNone(use(action))
+                self.assertEqual(effects,[])
+                broker.decide(reviewer,project,action,worker.user_id,
+                              approval_binding=binding,approved=True)
+                result=await execute(broker,action,binding)
+                self.assertEqual(result["status"],"completed")
+                self.assertEqual(result["result"]["number"],1)
+                self.assertEqual(use(action),(1,1))
+                self.assertEqual(reads.call_count,1)
+                self.assertIsNotNone(session._grant)
+                with self.assertRaises(Conflict):
+                    await execute(broker,action,binding)
+                self.assertEqual(reads.call_count,1)
+
+                # Vault has a newer version than the independently approved binding.
+                stale,stale_binding=request(broker,"version-mismatch")
+                pending,pending_binding=request(broker,"stale-approval")
+                await write("secret/data/uaip/github",{"data":{"token":second}})
+                with self.assertRaises(ExternalActionUnavailable):
+                    await execute(broker,stale,stale_binding)
+                self.assertIsNone(use(stale))
+                unresolved(broker,stale)
+                with self.assertRaises(Conflict):
+                    await execute(broker,stale,stale_binding)
+                self.assertEqual(len(effects),1)
+                self.assertEqual(reads.call_count,2)
+
+                descriptor=admin.rotate("t",project,"vault-github",reference=reference,
+                                        material_version=2,enabled=True,expected_revision=1)
+                with self.assertRaises((AccessDenied,Conflict)):
+                    await execute(broker,pending,pending_binding)
+                self.assertIsNone(use(pending))
+                self.assertEqual(reads.call_count,2)
+
+                expected[0]=second
+                rotated=service(descriptor)
+                action,binding=request(rotated,"rotated")
+                self.assertEqual((await execute(rotated,action,binding))["status"],"completed")
+                self.assertEqual(use(action),(2,2))
+                self.assertEqual(len(effects),2)
+
+                # Revoke the actual cached Vault token, not a simulated provider error.
+                revoked_token=session._grant.token
+                await write("auth/token/revoke",{"token":revoked_token})
+                denied,denied_binding=request(rotated,"revoked")
+                with self.assertRaises(ExternalActionUnavailable):
+                    await execute(rotated,denied,denied_binding)
+                self.assertIsNone(use(denied))
+                unresolved(rotated,denied)
+                self.assertEqual(len(effects),2)
+                with self.assertRaises(Conflict):
+                    await execute(rotated,denied,denied_binding)
+
+                replacement=(await write("auth/approle/role/uaip/secret-id",{}))["data"]["secret_id"]
+                session.replace_credentials(role,replacement)
+                action,binding=request(rotated,"recovered")
+                self.assertEqual((await execute(rotated,action,binding))["status"],"completed")
+                self.assertEqual(use(action),(2,2))
+                self.assertEqual(len(effects),3)
+
+                # A request with a lost acknowledgement is never automatically replayed.
+                lose_response[0]=True
+                ambiguous,ambiguous_binding=request(rotated,"lost-response")
+                with self.assertRaisesRegex(ExternalActionUnavailable,"outcome uncertain"):
+                    await execute(rotated,ambiguous,ambiguous_binding)
+                self.assertEqual(use(ambiguous),(2,2))
+                unresolved(rotated,ambiguous)
+                with self.assertRaises(Conflict):
+                    await execute(rotated,ambiguous,ambiguous_binding)
+                self.assertEqual(len(effects),4)
+
+                # Check the entire native logical row inventory, not just payloads.
+                secrets=(first,second,revoked_token,session._grant.token,replacement)
+                with database.transaction(read_only=True) as conn:
+                    for table in _tables(18):
+                        rows=conn.execute("SELECT to_jsonb(t)::text FROM "+table+" AS t").fetchall()
+                        self.assertFalse(any(secret in row[0] for row in rows for secret in secrets),
+                                         "credential material persisted in native logical rows")
+        print("Native PostgreSQL real Vault TLS/AppRole broker: approval, KV rotation, revoked token, no replay and no credential persistence verified")
 
     def _backup_roundtrip(self, database, dsn):
         import subprocess
