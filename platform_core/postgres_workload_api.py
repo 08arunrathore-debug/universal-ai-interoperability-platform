@@ -21,7 +21,7 @@ class _ServiceDatabase(_HumanDatabase):
 
 
 def create_postgres_workload_app(knowledge_database,promotion_database,bindings,verifier,*,
-                                  audit_store,workloads):
+                                  audit_store,workloads,ingestion_database=None):
     """Build only the workload knowledge routes, not human or execution routes.
 
     The certificate registry and HTTP security events use an explicitly
@@ -38,7 +38,16 @@ def create_postgres_workload_app(knowledge_database,promotion_database,bindings,
             or not isinstance(audit_store,ContextStore)
             or type(workloads) is not WorkloadRegistry or workloads._store is not audit_store):
         raise ValueError("explicit native workload role targets, verifier and shared security metadata store required")
+    if ingestion_database is not None:
+        if (not isinstance(ingestion_database,PostgresDatabase)
+                or ingestion_database.target.database!=knowledge_database.target.database
+                or ingestion_database.target.role in (knowledge_database.target.role,promotion_database.target.role)):
+            raise ValueError("distinct native ingestion role required")
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,
                                                database_type=_ServiceDatabase,workloads=workloads)
-    register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,service=True)
+    register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,service=True,
+                                     ingestion_database=ingestion_database)
+    from .postgres_discovery_api import register_discovery_routes
+    register_discovery_routes(app,principal_for,invoke,knowledge_database,
+                              application_database=knowledge_database,service=True)
     return app
