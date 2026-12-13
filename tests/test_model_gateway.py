@@ -4,8 +4,10 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 from platform_core.content_policy import ContentRejected
+from platform_core.dlp_policy import ProjectDLP
 from platform_core.context_store import AccessDenied, ContextStore, NotFound, Principal
 from platform_core.model_gateway import GatewayUnavailable, LiteLLMLocalClient, LocalModelTarget, ModelGateway, ModelRegistry
 
@@ -88,6 +90,23 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(GatewayUnavailable):
                 await self.gateway.complete(self.writer, "project", "local-model", self.messages)
         self.assertEqual(self.store.audit_list(self.writer, "project")["items"], [])
+
+    async def test_identifier_collision_exhaustion_fails_closed(self):
+        collision=UUID("44a7d1d1-7cf5-4017-9436-6984e3b44cfd")
+        with patch("platform_core.model_gateway.uuid4",return_value=collision) as identifiers:
+            with self.assertRaisesRegex(GatewayUnavailable,"identifier generation"):
+                await self.gateway.complete(self.writer,"project","local-model",self.messages)
+        self.assertEqual(identifiers.call_count,16)
+        self.assertEqual(len(self.client.calls),1)
+        self.assertEqual(self.store.audit_list(self.writer,"project")["items"],[])
+
+    async def test_strict_dlp_still_rejects_model_personal_data(self):
+        ProjectDLP(self.store).configure("tenant","project",personal_data=True,expected_revision=0)
+        self.client.result={"text":"123-45-6789","usage":None}
+        with self.assertRaises(ContentRejected):
+            await self.gateway.complete(self.writer,"project","local-model",self.messages)
+        self.assertFalse(any(event["operation"]=="model.complete" for event in
+            self.store.audit_list(self.writer,"project")["items"]))
 
     async def test_cancellation_does_not_report_success(self):
         started = asyncio.Event()
