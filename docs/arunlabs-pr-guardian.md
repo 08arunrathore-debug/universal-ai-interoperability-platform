@@ -148,3 +148,27 @@ cyclomatic complexity or measured runtime performance. External linters,
 coverage baselines, full secret scanning and dependency vulnerability
 analysis remain separate checks. Existing required CI is unchanged.
 Nine deterministic-analysis and gate integration regressions are included.
+
+
+## Review diagnostics and lifecycle
+
+The Guardian distinguishes waiting for required CI, review running, review
+passed, changes required, and review passed with independent manual merge
+required. The check status remains pending until review actually finishes.
+The Actions job summary includes the same report as the PR comment.
+
+Failures use stable sanitized diagnostic codes, including MODEL_UNAVAILABLE,
+MODEL_TIMEOUT, MODEL_HTTP, MODEL_RESPONSE, MODEL_TRUNCATED, MODEL_INCOMPLETE,
+REVIEW_JSON, REVIEW_SCHEMA, REVIEW_EVIDENCE, CONTEXT_SECRET, PATCH_SCOPE,
+PATCH_INCOMPLETE, SOURCE_UNAVAILABLE, STATIC_ANALYSIS, MODEL_SETUP and
+INTERNAL_REVIEW. File-scoped failures identify the affected file. Raw provider
+errors, model output and response bodies are not logged or copied into comments.
+Completed findings from other files remain visible if one file cannot be
+reviewed. A failure or incomplete result still prevents unattended merging.
+
+The local model is requested to return JSON constrained by the review schema.
+The Guardian independently validates every category and finding against the
+patch; constrained output is not a substitute for evidence validation.
+A successful workflow run is not proof that every review passed: inspect the
+commit status, PR comment and Actions job summary. No automatic merge policy
+has been relaxed.
