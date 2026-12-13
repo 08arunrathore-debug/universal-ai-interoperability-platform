@@ -240,7 +240,7 @@ def validate_review(value, path, patch):
     return findings,uncertain
 
 
-def ai_review(gh,pr,files):
+def _verify_model():
     try:
         tags=request("http://127.0.0.1:11434/api/tags",timeout=10)
         if not any(m["name"]==MODEL and m["digest"]==MODEL_DIGEST for m in tags["models"]):
@@ -249,50 +249,70 @@ def ai_review(gh,pr,files):
         raise
     except Exception:
         raise ReviewDiagnostic("MODEL_UNAVAILABLE") from None
+
+
+def _base_context(gh,pr,f):
+    if f["status"]=="added":
+        return ""
+    try:
+        source=source_text(gh,f["filename"],pr["base"]["sha"])
+        return source if len(source)<=6000 else ""
+    except Exception:
+        return ""
+
+
+def _review_prompt(gh,pr,f):
+    path=f["filename"]
+    base_context=_base_context(gh,pr,f)
+    if contains_secret(f["patch"]) or contains_secret(base_context):
+        raise ReviewDiagnostic("CONTEXT_SECRET",path)
+    return json.dumps({"title":redact_secrets(pr["title"])[:300],
+        "description":redact_secrets(pr["body"] or "")[:2000],
+        "file":path,"patch":f["patch"],"base_context":base_context},ensure_ascii=True)
+
+
+def _review_response(response,path,patch):
+    if not isinstance(response,dict):
+        raise ReviewDiagnostic("MODEL_RESPONSE",path)
+    if response.get("done_reason")=="length":
+        raise ReviewDiagnostic("MODEL_TRUNCATED",path)
+    if response.get("done") is not True or response.get("done_reason")!="stop":
+        raise ReviewDiagnostic("MODEL_INCOMPLETE",path)
+    message=response.get("message")
+    if not isinstance(message,dict) or not isinstance(message.get("content"),str):
+        raise ReviewDiagnostic("MODEL_RESPONSE",path)
+    try:
+        value=json.loads(message["content"])
+    except (ValueError,TypeError):
+        raise ReviewDiagnostic("REVIEW_JSON",path) from None
+    return validate_review(value,path,patch)
+
+
+def _review_file(gh,pr,f,policy):
+    path=f["filename"]
+    prompt=_review_prompt(gh,pr,f)
+    try:
+        response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
+            "model":MODEL,"stream":False,"format":REVIEW_SCHEMA,
+            "options":{"temperature":0,"num_ctx":8192,"num_predict":1600},
+            "messages":[{"role":"system","content":policy},{"role":"user","content":prompt}]})
+    except Exception as exc:
+        raise request_diagnostic(exc,path) from None
+    return _review_response(response,path,f["patch"])
+
+
+def ai_review(gh,pr,files):
+    _verify_model()
     policy=POLICY.read_text()
     findings=[]; uncertain=False; diagnostics=[]
     for f in files:
-        path=f["filename"]
         try:
-            base_context=""
-            if f["status"]!="added":
-                try:
-                    base_context=source_text(gh,path,pr["base"]["sha"])
-                    if len(base_context)>6000:
-                        base_context=""
-                except Exception:
-                    base_context=""
-            if contains_secret(f["patch"]) or contains_secret(base_context):
-                raise ReviewDiagnostic("CONTEXT_SECRET",path)
-            prompt=json.dumps({"title":redact_secrets(pr["title"])[:300],
-                "description":redact_secrets(pr["body"] or "")[:2000],
-                "file":path,"patch":f["patch"],"base_context":base_context},ensure_ascii=True)
-            try:
-                response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
-                    "model":MODEL,"stream":False,"format":REVIEW_SCHEMA,
-                    "options":{"temperature":0,"num_ctx":8192,"num_predict":1600},
-                    "messages":[{"role":"system","content":policy},{"role":"user","content":prompt}]})
-            except Exception as exc:
-                raise request_diagnostic(exc,path) from None
-            if not isinstance(response,dict):
-                raise ReviewDiagnostic("MODEL_RESPONSE",path)
-            if response.get("done_reason")=="length":
-                raise ReviewDiagnostic("MODEL_TRUNCATED",path)
-            if response.get("done") is not True or response.get("done_reason")!="stop":
-                raise ReviewDiagnostic("MODEL_INCOMPLETE",path)
-            message=response.get("message")
-            if not isinstance(message,dict) or not isinstance(message.get("content"),str):
-                raise ReviewDiagnostic("MODEL_RESPONSE",path)
-            try:
-                value=json.loads(message["content"])
-            except (ValueError,TypeError):
-                raise ReviewDiagnostic("REVIEW_JSON",path) from None
-            part,unsure=validate_review(value,path,f["patch"])
+            part,unsure=_review_file(gh,pr,f,policy)
             findings.extend(part); uncertain|=unsure
         except DiagnosticBase as exc:
             diagnostics.append(exc.message())
         except Exception:
-            diagnostics.append(ReviewDiagnostic("INTERNAL_REVIEW",path).message())
+            diagnostics.append(ReviewDiagnostic("INTERNAL_REVIEW",f["filename"]).message())
     return findings,uncertain,diagnostics
 
 
@@ -301,20 +321,20 @@ def safe(value):
     return redact_secrets(str(value)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
 
 
-def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
-    sha=pr["head"]["sha"]; base=pr["base"]["sha"]
-    current=gh.pr(pr["number"])
-    if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
-        raise Blocked("head or base changed during review")
+def _review_state(passed,pending,phase):
     state="pending" if pending and not passed else ("success" if passed else "failure")
-    heading={"pending":"Waiting for required CI — merge blocked","success":"Review passed","failure":"Merge blocked / manual review required"}[state]
-    if phase=="reviewing":
+    heading={"pending":"Waiting for required CI — merge blocked",
+             "success":"Review passed","failure":"Merge blocked / manual review required"}[state]
+    if phase=="reviewing" and state=="pending":
         heading="AI and deterministic review running — merge blocked"
     elif phase=="manual" and passed:
         heading="Review passed — independent manual merge required"
+    return state,heading
+
+
+def _render_report(sha,base,heading,problems,findings):
     lines=[MARKER,"## ArunLabs PR Guardian","",
-           "Head: "+sha+" · Base: "+base,
-           "**"+heading+"**",""]
+           "Head: "+sha+" · Base: "+base,"**"+heading+"**",""]
     lines+=["- "+safe(p) for p in problems]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
@@ -322,12 +342,11 @@ def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
                 "Finding: "+safe(f["explanation"]),
                 "Suggestion: "+safe(f["suggestion"])]
     lines+=["","AI review is advisory evidence, not proof of correctness. Existing CI and protected branch rules remain authoritative."]
-    body="\n".join(lines)[:60000]
-    summary=os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary,"a",encoding="utf-8") as out:
-            out.write(body+"\n\n")
-    print("Guardian review state:",state,"|",phase or "final",flush=True)
+    return "\n".join(lines)[:60000]
+
+
+def _publish_report(gh,pr,body,state):
+    sha=pr["head"]["sha"]; base=pr["base"]["sha"]
     comments=gh.pages("/issues/"+str(pr["number"])+"/comments")
     existing=next((c for c in comments if c["user"]["login"]=="github-actions[bot]"
                    and c["body"].startswith(MARKER)),None)
@@ -338,6 +357,21 @@ def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
     gh.api("/statuses/"+sha,"POST",{"state":state,
         "context":STATUS,"description":"base:"+base,
         "target_url":"https://github.com/"+gh.repo+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]})
+
+
+def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
+    sha=pr["head"]["sha"]; base=pr["base"]["sha"]
+    current=gh.pr(pr["number"])
+    if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
+        raise Blocked("head or base changed during review")
+    state,heading=_review_state(passed,pending,phase)
+    body=_render_report(sha,base,heading,problems,findings)
+    summary=os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary,"a",encoding="utf-8") as out:
+            out.write(body+"\n\n")
+    print("Guardian review state:",state,"|",phase or "final",flush=True)
+    _publish_report(gh,pr,body,state)
 
 
 def review(gh,number):
