@@ -167,6 +167,9 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
             raise ValueError("distinct native knowledge and promotion role targets required")
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,database_type=_HumanDatabase)
 
+    from .postgres_discovery_api import register_discovery_routes
+    register_discovery_routes(app,principal_for,invoke,context_database,application_database=knowledge_database)
+
     @app.get("/healthz")
     async def health():
         return {"status":"ok"}
