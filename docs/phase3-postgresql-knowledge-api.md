@@ -13,7 +13,8 @@ same serializable transaction. Private namespaces remain owned exclusively
 by their designated service principal. A bearer token mapped to a service
 principal cannot access them. Do not weaken this restriction to enable
 private knowledge or promotion requests. Those operations need independent
-workload authentication and a separate service transport.
+workload authentication and a separate service transport, now provided by the
+[native workload knowledge API](phase3-postgresql-workload-api.md).
 
 ## Routes
 
@@ -52,8 +53,7 @@ The tests must pass before claiming verified acceptance.
 
 ## Remaining work
 
-Authenticated service/workload identity and private application operations
-(including promotion requests), lineage ingestion, semantic and organization
+Independent workload TLS deployment validation, lineage ingestion, semantic and organization
 knowledge routes, native project discovery, real IdP and independent AI
 host acceptance, and MCP transport remain outstanding. No public listener,
 production deployment or fallback to SQLite knowledge is introduced.
