@@ -711,6 +711,131 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_knowledge_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
             asyncio.run(self._native_discovery_ingestion_checks(database,roles,writer,reviewer,worker,second["task_id"],task["task_id"]))
+            asyncio.run(self._native_organization_http_checks(database,roles,writer,reviewer))
+
+    async def _native_organization_http_checks(self,database,roles,writer,reviewer):
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        import httpx
+        from platform_core.context_store import ContextStore, Principal
+        from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
+        from platform_core.postgres_workload_api import NativeServiceBindings, create_postgres_workload_app
+        from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
+        from platform_core.postgres_knowledge_store import PostgresKnowledgeStore
+        from platform_core.postgres_knowledge_organization import OrganizationKnowledgeAdmin
+        from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+        from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
+
+        source_project="org-source"
+        recipient_project="org-recipient"
+        service=Principal("t","org-service")
+        other=Principal("http-other","other")
+        with database.transaction() as conn:
+            for project in (source_project,recipient_project):
+                conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
+            for project,user,role in ((source_project,writer.user_id,"writer"),
+                    (recipient_project,reviewer.user_id,"viewer"),
+                    (recipient_project,service.user_id,"writer")):
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,%s)",(project,user,role))
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('t','org-service',2,'service')")
+            conn.execute("INSERT INTO uai_persistence.applications VALUES ('t',%s,'org-app','Receiver','codex','stdio','enabled','writer','now')",(recipient_project,))
+        namespaces=KnowledgeNamespaceAdmin(database)
+        shared=namespaces.provision("t",source_project,classification="internal")
+        namespaces.set_grant("t",source_project,shared,writer.user_id,"writer",expected_revision=0)
+        namespaces.provision("t",recipient_project,classification="internal",
+                             application_id="org-app",service_principal=service.user_id)
+        store=PostgresKnowledgeStore(roles["knowledge"])
+        authored=store.publish(writer,source_project,shared,"Organization fixture","Pinned approved body","org-http-source")
+        admin=OrganizationKnowledgeAdmin(database)
+        collection=admin.provision("t",source_project,shared,writer.user_id,"Organization collection",
+                                   classification="internal",consent=True)
+        preview=admin.preview("t",collection,authored["knowledge_id"],1)
+        export=admin.export("t",collection,authored["knowledge_id"],1,binding=preview["binding"],consent=True)
+        admin.set_grant("t",collection,recipient_project,reviewer.user_id,True,expected_revision=0,consent=True)
+        admin.set_grant("t",collection,recipient_project,service.user_id,True,expected_revision=0,consent=True)
+        store.publish(writer,source_project,shared,"Organization fixture","New unexported body","org-http-update",
+                      knowledge_id=authored["knowledge_id"],expected_version=1)
+        issuer="https://issuer.example"
+        scopes="platform.access knowledge.read knowledge.organization.read"
+        claims={"active":True,"iss":issuer,"sub":"reviewer-sub","aud":"org-api",
+                "scope":scopes,"token_type":"Bearer","exp":time.time()+3600}
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield json.dumps(claims).encode()
+        verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
+            client_secret="fixture",issuer=issuer,audience="org-api",required_scope="platform.access"),
+            transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
+        mappings={(issuer,"reviewer-sub"):reviewer,(issuer,"service-sub"):service,
+                  (issuer,"writer-sub"):writer,(issuer,"other-sub"):other}
+        with tempfile.TemporaryDirectory() as tmp:
+            audit=ContextStore(Path(tmp)/"audit.sqlite")
+            human=create_postgres_app(roles["context"],roles["document"],NativeHumanBindings(mappings),
+                verifier,audit_store=audit,knowledge_database=roles["knowledge"],
+                promotion_database=roles["promotion"],organization_database=roles["organization"])
+            registry=WorkloadRegistry(audit)
+            uri="spiffe://fixture.example/org-service"
+            registry.provision("d"*64,uri,"t",service.user_id)
+            peer=VerifiedPeer("d"*64,(uri,),time.time()-60,time.time()+3600)
+            workload=create_postgres_workload_app(roles["knowledge"],roles["promotion"],
+                NativeServiceBindings(mappings),verifier,audit_store=audit,workloads=registry,
+                organization_database=roles["organization"])
+            async def adapter(scope,receive,send):
+                await workload({**scope,"uaip.verified_peer":peer},receive,send)
+            root="/v1/projects/"+recipient_project+"/knowledge/organization"
+            path=root+"/"+collection+"/exports/"+export
+            headers={"Authorization":"Bearer fixture"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),base_url="https://human.example") as client, \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=adapter),base_url="https://workload.example") as service_client:
+                async def call(client,method,path,status,body=None):
+                    kwargs={} if body is None else {"json":body}
+                    response=await client.request(method,path,headers=headers,**kwargs)
+                    self.assertEqual(response.status_code,status,f"{method} {path}: {response.text}")
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    return response.json()
+                for scope in ("knowledge.read","knowledge.organization.read"):
+                    claims["scope"]="platform.access "+scope
+                    await call(client,"GET",root,403)
+                claims["scope"]=scopes
+                self.assertEqual((await call(client,"GET",root,200))["items"],
+                    [{"collection_id":collection,"title":"Organization collection","classification":"internal"}])
+                self.assertEqual((await call(client,"GET",root+"?after="+collection,200))["items"],[])
+                found=await call(client,"POST",root+"/"+collection+"/search",200,{"query":"Pinned approved"})
+                self.assertEqual([row["export_id"] for row in found["items"]],[export])
+                self.assertNotIn("content",found["items"][0])
+                result=await call(client,"GET",path,200)
+                self.assertEqual(result["content"],"Pinned approved body")
+                self.assertEqual(result["source_version"],1)
+                self.assertNotIn("source_id",result)
+                await call(client,"GET","/v1/projects/"+source_project+"/knowledge/"+shared+
+                           "/items/"+authored["knowledge_id"],404)
+                claims["sub"]="other-sub"
+                await call(client,"GET",path,404)
+                claims["sub"]="service-sub"
+                await call(client,"GET",path,404)
+                self.assertEqual((await call(service_client,"GET",path,200))["content"],"Pinned approved body")
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id=%s AND application_id='org-app'",(recipient_project,))
+                await call(service_client,"GET",path,404)
+                self.assertEqual((await call(service_client,"GET",root,200))["items"],[])
+                claims["sub"]="reviewer-sub"
+                with database.transaction() as conn:
+                    conn.execute("INSERT INTO uai_persistence.project_access_policies VALUES ('t',%s,1,%s,%s,1)",
+                                 (source_project,'{"*":["viewer","writer"],"knowledge.organization.consume":[]}','["human","service"]'))
+                await call(client,"GET",path,404)
+                with database.transaction() as conn:
+                    conn.execute("DELETE FROM uai_persistence.project_access_policies WHERE tenant_id='t' AND project_id=%s",(source_project,))
+                await call(client,"GET",path,200)
+                admin.set_grant("t",collection,recipient_project,reviewer.user_id,False,expected_revision=1)
+                await call(client,"GET",path,404)
+                self.assertEqual((await call(client,"GET",root,200))["items"],[])
+                admin.set_grant("t",collection,recipient_project,reviewer.user_id,True,expected_revision=2,consent=True)
+                admin.revoke("t",collection,expected_revision=1,export_id=export)
+                await call(client,"GET",path,404)
+                self.assertEqual((await call(client,"POST",root+"/"+collection+"/search",200,{"query":"Pinned approved"}))["items"],[])
+                await call(client,"POST",root+"/"+collection+"/exports",404,{})
+        print("Native PostgreSQL organization HTTP: scoped same-tenant pinned exports, live policy and grant revocation verified")
 
     async def _native_discovery_ingestion_checks(self,database,roles,writer,reviewer,worker,restricted,cancelled):
         import json
