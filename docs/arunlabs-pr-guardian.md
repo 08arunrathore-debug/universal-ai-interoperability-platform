@@ -18,8 +18,10 @@ performance, maintainability, tests and architecture. The model must supply
 structured, patch-grounded evidence; incomplete reviews, uncertain categories,
 medium/high/critical findings, missing diffs and model failures block automatic
 merge. Reports include severity, file, diff location and suggested correction.
-This is a first-generation bounded review, not whole-repository proof, a full
-static analyzer, coverage measurement or a substitute for human review.
+The deterministic review additionally compares AST findings against the base
+commit and checks added patch lines for recognizable credential formats. It
+is a bounded review, not whole-repository proof, a full static analyzer,
+coverage measurement or a substitute for human review.
 The small local model may miss defects or over-report concerns.
 
 ## Enable safe automatic merging (owner configuration)
@@ -111,3 +113,38 @@ enabling unattended merges. No secret is generated or provisioned by this PR.
 
 References: GitHub secure-use reference, workflow-run and GITHUB_TOKEN
 documentation, branch rules REST API, environment deployment protection.
+
+## Deterministic quality rules
+
+The Guardian now runs a standard-library-only, non-executing analysis on
+bounded source snapshots from the exact base/head and complete PR patches.
+Reports distinguish deterministic rules from AI suggestions.
+
+| Rule | Severity | Check |
+|---|---|---|
+| SEC001 | Critical | Added recognizable credential/private-key pattern |
+| SEC002 | High | Dynamic eval/exec |
+| SEC003 | High | Subprocess calls enabling shell=True |
+| SEC004 | High | Recognized HTTP client calls explicitly disabling TLS verification |
+| SEC005 | High | Unsafe pickle/dill deserialization |
+| TEST001 | High | New recognized test skips or expected-failure mechanisms |
+| REL001 | Medium | Bare exception handler |
+| QUAL001 | Low | Functions exceeding 15 branch constructs or 100 lines |
+
+Python syntax, bounded AST size and base comparison failures stop review.
+A multiset comparison of structural fingerprints avoids repeating unchanged
+preexisting findings despite line shifts and detects additional occurrences.
+Critical, high and medium findings block unattended merge; structural
+complexity suggestions are advisory. Credential patterns are never printed
+as evidence. Suspected credentials in added lines block model review, and
+recognized patterns elsewhere in the review context also prevent sending
+that context to the local model. PR comment text and PR metadata passed to
+the model are redacted on a best-effort pattern basis.
+
+The checks are conservative heuristics, not complete data-flow analysis.
+Alias resolution is approximate, intentional integration skips and
+synthetic credentials can require manual review, and branch counts are not
+cyclomatic complexity or measured runtime performance. External linters,
+coverage baselines, full secret scanning and dependency vulnerability
+analysis remain separate checks. Existing required CI is unchanged.
+Nine deterministic-analysis and gate integration regressions are included.
