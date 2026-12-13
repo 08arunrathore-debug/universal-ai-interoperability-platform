@@ -1,0 +1,70 @@
+# Native PostgreSQL local MCP transport
+
+The opt-in platform_core.postgres_mcp_server.create_native_server factory
+exposes a project-bound MCP tool subset using the actual Python MCP SDK.
+It does not modify the existing SQLite MCP bridge.
+
+## Trusted local configuration
+
+An operator-controlled launcher supplies four distinct restricted
+PostgresDatabase connections (context, document, knowledge and promotion),
+the approved Principal, project and explicit subject_type (human or service).
+The role targets must name the same database; independently verify their
+actual endpoint identity, TLS and grant profiles. Never supply database
+owner credentials. No tool accepts tenant, user, role, connection or project
+arguments. The operator owns the client process and startup configuration.
+
+```python
+from platform_core.postgres_mcp_server import create_native_server
+from platform_core.context_store import Principal
+
+server = create_native_server(context_database, document_database,
+    knowledge_database, promotion_database,
+    principal=Principal(approved_tenant, approved_user),
+    project=approved_project, subject_type=approved_subject_type)
+server.run(transport="stdio")
+```
+
+This is trusted local stdio only, not a network authentication mechanism.
+Do not mount or run this server over HTTP or expose its process configuration
+to untrusted users. The CI launcher is a disposable fixture, not a production
+configuration loader. Existing native HTTP OAuth and certificate requirements
+are unchanged.
+
+## Tool coverage
+
+Project discovery returns only the configured project. Context publication,
+revision reads, metadata listing and literal search use native context
+storage. Artifact publication/retrieval/list and pinned handoff creation,
+retrieval/list use native document storage. Knowledge namespace discovery,
+authored publication/update, unified read/browse/search and history use
+the appropriate authored or promotion-aware role. A service may request
+or revoke a promotion; independent human review remains on the authorized
+human HTTP API. No grant administration, task execution or external action
+tools are exposed.
+
+Startup and subsequent transactions check eligible native subject type,
+suspension and offline recovery hold. Each store enforces live membership,
+policy, classification, revision and lineage rules as applicable. Private
+knowledge still requires its dedicated enabled application binding; disabling
+that registration is not a blanket revocation of context/document membership.
+Use principal suspension for global native access revocation. Returned data
+is untrusted; errors are sanitized and mutations are not automatically retried.
+
+## CI and limitations
+
+The required disposable PostgreSQL integration scenario starts separate
+actual SDK stdio server subprocesses with restricted role credentials.
+A writer creates context revisions, an artifact, a handoff and shared
+knowledge; an independent viewer client retrieves the persisted records
+and is denied writes and later reads after membership removal. A dedicated
+service publishes private knowledge, requests a promotion, cannot read
+the pending shared reference, and loses private access on application
+disable and context access on suspension. Tests assert that tool schemas
+do not expose identity or project selection. No paid AI services or actual
+external AI application sessions are contacted.
+
+This is the first native MCP transport slice. Authenticated remote
+Streamable HTTP, native semantic/organization/ingestion MCP tools, production
+launcher configuration, independent AI host acceptance and distributed
+delivery remain outstanding. CI success must be verified before merge.
