@@ -52,6 +52,8 @@ class NativeHumanBindings:
 class _HumanDatabase(PostgresDatabase):
     """Check human eligibility inside the same transaction as the native store."""
 
+    _subject_type="human"
+
     def __init__(self,database,principal):
         self.target=database.target
         self._base=database
@@ -66,38 +68,22 @@ class _HumanDatabase(PostgresDatabase):
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()[0] is not None:
                 raise PersistenceError("offline recovery hold")
             if conn.execute("""SELECT subject_type FROM uai_persistence.principal_attributes
-                WHERE tenant_id=%s AND user_id=%s""",(principal.tenant_id,principal.user_id)).fetchone()!=("human",):
-                raise AccessDenied("explicit human principal required")
+                WHERE tenant_id=%s AND user_id=%s""",(principal.tenant_id,principal.user_id)).fetchone()!=(self._subject_type,):
+                raise AccessDenied("explicit eligible principal required")
             if conn.execute("""SELECT 1 FROM uai_persistence.principal_suspensions
                 WHERE tenant_id=%s AND user_id=%s""",(principal.tenant_id,principal.user_id)).fetchone():
                 raise AccessDenied("access denied")
             yield conn
 
 
-def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None):
-    """Opt-in HTTP subset; explicit SQLite store is security-event metadata only.
-
-    The operator must verify both native targets/role profiles and use the
-    same independently pinned database endpoint. This factory never provisions
-    roles or native data. Static human mappings require coordinated restart
-    for changes; live membership/suspension/subject checks remain native.
-    """
-    if (not isinstance(context_database,PostgresDatabase) or not isinstance(document_database,PostgresDatabase)
-            or context_database.target.database!=document_database.target.database
-            or context_database.target.role==document_database.target.role
-            or not isinstance(bindings,NativeHumanBindings) or not isinstance(verifier,TokenVerifier)
-            or not isinstance(audit_store,ContextStore)):
-        raise ValueError("explicit native role targets, bindings, verifier and security audit store required")
-    # Enable the knowledge slice only with both dedicated roles. No implicit fallback.
-    if knowledge_database is not None or promotion_database is not None:
-        targets=(context_database,document_database,knowledge_database,promotion_database)
-        if (any(not isinstance(db,PostgresDatabase) for db in targets)
-                or len({db.target.database for db in targets})!=1
-                or len({db.target.role for db in targets})!=len(targets)):
-            raise ValueError("distinct native knowledge and promotion role targets required")
+def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=None):
+    """Internal shared HTTP controls; factories choose the fixed subject type."""
     app=FastAPI(title="Native PostgreSQL context API prototype",docs_url=None,redoc_url=None,openapi_url=None)
     app.add_middleware(TelemetryMiddleware)
     app.add_middleware(BodyLimitMiddleware,max_body_bytes=2*1024*1024)
+    if workloads is not None:
+        from .workload_identity import WorkloadMiddleware
+        app.add_middleware(WorkloadMiddleware,registry=workloads)
     app.add_middleware(HTTPAuditMiddleware,store=audit_store)
 
     @app.middleware("http")
@@ -141,6 +127,9 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
             raise HTTPException(403,"Insufficient scope",headers=challenge)
         try:
             principal=bindings.resolve(claims.issuer,claims.subject)
+            if workloads is not None:
+                from .workload_identity import require_matching_workload
+                require_matching_workload(principal)
         except AccessDenied:
             raise HTTPException(403,"Access denied") from None
         verified_actor(principal)
@@ -148,9 +137,35 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
 
     async def invoke(store_type,database,method,principal,*args,**kwargs):
         def operation():
-            store=store_type(_HumanDatabase(database,principal))
+            store=store_type(database_type(database,principal))
             return getattr(store,method)(principal,*args,**kwargs)
         return await asyncio.to_thread(operation)
+
+    return app,principal_for,invoke
+
+
+def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None):
+    """Opt-in HTTP subset; explicit SQLite store is security-event metadata only.
+
+    The operator must verify both native targets/role profiles and use the
+    same independently pinned database endpoint. This factory never provisions
+    roles or native data. Static human mappings require coordinated restart
+    for changes; live membership/suspension/subject checks remain native.
+    """
+    if (not isinstance(context_database,PostgresDatabase) or not isinstance(document_database,PostgresDatabase)
+            or context_database.target.database!=document_database.target.database
+            or context_database.target.role==document_database.target.role
+            or type(bindings) is not NativeHumanBindings or not isinstance(verifier,TokenVerifier)
+            or not isinstance(audit_store,ContextStore)):
+        raise ValueError("explicit native role targets, bindings, verifier and security audit store required")
+    # Enable the knowledge slice only with both dedicated roles. No implicit fallback.
+    if knowledge_database is not None or promotion_database is not None:
+        targets=(context_database,document_database,knowledge_database,promotion_database)
+        if (any(not isinstance(db,PostgresDatabase) for db in targets)
+                or len({db.target.database for db in targets})!=1
+                or len({db.target.role for db in targets})!=len(targets)):
+            raise ValueError("distinct native knowledge and promotion role targets required")
+    app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,database_type=_HumanDatabase)
 
     @app.get("/healthz")
     async def health():
