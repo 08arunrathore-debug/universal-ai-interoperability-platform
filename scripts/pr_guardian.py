@@ -2,6 +2,8 @@
 
 Only GitHub API data is read from PR heads; never import or execute PR code.
 """
+import ast
+import base64
 import json
 import os
 from pathlib import Path
@@ -143,6 +145,47 @@ def files_for_review(gh,pr):
     return files
 
 
+def source_text(gh,path,sha):
+    """Read source as bounded text at an exact commit, never execute it."""
+    if not SHA.fullmatch(sha):
+        raise Blocked("unverified source reference")
+    data=gh.api("/contents/"+urllib.parse.quote(path,safe="/")+"?ref="+sha)
+    if data.get("type")!="file" or data.get("encoding")!="base64" or data["size"]>65536:
+        raise Blocked("source exceeds automated analysis bounds")
+    raw=base64.b64decode(data["content"])
+    if len(raw)!=data["size"]:
+        raise Blocked("incomplete source content")
+    return raw.decode("utf-8")
+
+
+def static_checks(gh,pr,files):
+    for f in files:
+        if f["filename"].endswith(".py") and f["status"]!="removed":
+            try:
+                ast.parse(source_text(gh,f["filename"],pr["head"]["sha"]))
+            except SyntaxError:
+                raise Blocked("Python syntax validation failed") from None
+
+
+def evidence_line(patch,evidence):
+    old=new=None
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            match=re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@",line)
+            if match:
+                old,new=map(int,match.groups())
+            continue
+        if old is None or not line:
+            continue
+        if evidence in line and line[0] in " +-":
+            return ("old:" + str(old)) if line[0]=="-" else ("new:" + str(new))
+        if line[0]!="+" and line[0] in " -":
+            old+=1
+        if line[0]!="-" and line[0] in " +":
+            new+=1
+    return "patch"
+
+
 def validate_review(value, path, patch):
     if (not isinstance(value,dict) or set(value)!={"checks","findings"}
             or not isinstance(value["checks"],dict) or set(value["checks"])!=set(CATEGORIES)
@@ -157,20 +200,31 @@ def validate_review(value, path, patch):
                            ("evidence","explanation","suggestion"))
                 or f["evidence"] not in patch):
             raise Blocked("AI review finding is not grounded in the patch")
-        findings.append({"path":path,**f})
+        findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),**f})
     uncertain=any(v!="pass" for v in value["checks"].values())
     return findings,uncertain
 
 
-def ai_review(files, title, body):
+def ai_review(gh,pr,files):
     tags=request("http://127.0.0.1:11434/api/tags",timeout=10)
     if not any(m["name"]==MODEL and m["digest"]==MODEL_DIGEST for m in tags["models"]):
         raise Blocked("pinned local review model unavailable")
     policy=POLICY.read_text()
     findings=[]; uncertain=False
     for f in files:
-        prompt=json.dumps({"title":title[:300],"description":body[:2000],
-                           "file":f["filename"],"patch":f["patch"]},ensure_ascii=True)
+        # Provide surrounding trusted base source when it fits. The model
+        # must mark uncertain when the diff and context are insufficient.
+        base_context=""
+        if f["status"]!="added":
+            try:
+                base_context=source_text(gh,f["filename"],pr["base"]["sha"])
+                if len(base_context)>6000:
+                    base_context=""
+            except Exception:
+                base_context=""
+        prompt=json.dumps({"title":pr["title"][:300],"description":(pr["body"] or "")[:2000],
+                           "file":f["filename"],"patch":f["patch"],
+                           "base_context":base_context},ensure_ascii=True)
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
             "model":MODEL,"stream":False,"format":"json","options":{"temperature":0,"num_ctx":8192,"num_predict":1200},
             "messages":[{"role":"system","content":policy},{"role":"user","content":prompt}]})
@@ -197,7 +251,7 @@ def report(gh,pr,problems,findings,passed):
     lines+=["- "+safe(p) for p in problems]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
-                "Evidence: "+safe(f["evidence"]),
+                "Location: "+safe(f["line"]),
                 "Finding: "+safe(f["explanation"]),
                 "Suggestion: "+safe(f["suggestion"])]
     lines+=["","AI review is advisory evidence, not proof of correctness. Existing CI and protected branch rules remain authoritative."]
@@ -226,7 +280,8 @@ def review(gh,number):
             if any(f["filename"].endswith(".py") and not f["filename"].startswith("tests/") for f in files) and not any(
                     f["filename"].startswith("tests/") for f in files):
                 problems.append("Python implementation changed without accompanying test changes; manual review required.")
-            findings,uncertain=ai_review(files,pr["title"],pr["body"] or "")
+            static_checks(gh,pr,files)
+            findings,uncertain=ai_review(gh,pr,files)
             if uncertain:
                 problems.append("At least one review category is uncertain or has concerns.")
             if any(f["severity"] in ("critical","high","medium") for f in findings):
@@ -266,7 +321,12 @@ def merge(gh,number,head,base):
     if not required.issubset(actual) or not any(r["type"]=="pull_request" for r in rules):
         raise Blocked("strict active branch ruleset does not require every gate")
     # Check all latest reported check runs, not merely the named required jobs.
+    merge_head=pr.get("merge_commit_sha")
+    if not isinstance(merge_head,str) or not SHA.fullmatch(merge_head):
+        raise Blocked("merge test commit unavailable")
     checks=gh.pages("/commits/"+head+"/check-runs?filter=latest","check_runs")
+    if merge_head!=head:
+        checks+=gh.pages("/commits/"+merge_head+"/check-runs?filter=latest","check_runs")
     if any(c["status"]!="completed" or c["conclusion"]!="success" for c in checks):
         raise Blocked("additional check not successful")
     latest_contexts={}
@@ -304,6 +364,9 @@ def main():
             if problems:
                 report(gh,pr,problems,[],False)
             else:
+                gh.api("/statuses/"+pr["head"]["sha"],"POST",{"state":"pending",
+                    "context":STATUS,"description":"base:"+pr["base"]["sha"],
+                    "target_url":"https://github.com/"+gh.repo+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]})
                 with open(os.environ["GITHUB_OUTPUT"],"a") as out:
                     out.write("ready=true\n")
         else:
