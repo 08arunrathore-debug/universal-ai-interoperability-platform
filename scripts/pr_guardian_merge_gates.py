@@ -1,5 +1,7 @@
 """Read-only merge gate inventory. Unknown evidence never becomes approval."""
+import base64
 from dataclasses import dataclass
+import os
 import re
 
 
@@ -25,7 +27,41 @@ def unknown(name,detail):
     return Gate(name,"unverified",detail)
 
 
-def rules_gates(gh,required):
+PROTECTED_OWNERS=("/.github/","/scripts/","/tests/test_pr_guardian*","/docs/arunlabs-pr-guardian.md")
+
+
+def _approval_gate(gh,pr,review_rules):
+    # A global fresh human approval is sufficient; a path-scoped rule allows
+    # ordinary PRs to merge without an extra human approval.
+    fresh=[p for p in review_rules if p.get("dismiss_stale_reviews_on_push") is True]
+    if any(p.get("required_approving_review_count",0)>=1 for p in fresh):
+        return gate("Independent review rule",True,"Fresh independent approving review is required.")
+    if not any(p.get("require_code_owner_review") is True for p in fresh):
+        return gate("Independent review rule",False,
+                    "Require approving reviews or CODEOWNERS review with stale approvals dismissed.")
+    reviewer=os.environ.get("GUARDIAN_REVIEWER","")
+    actor=os.environ.get("GUARDIAN_MERGE_ACTOR","")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}",reviewer) or reviewer.casefold()==actor.casefold():
+        return gate("Independent review rule",False,"Configure an independent GUARDIAN_REVIEWER account, distinct from the merge actor.")
+    try:
+        data=gh.api("/contents/.github/CODEOWNERS?ref="+pr["base"]["sha"])
+        if data.get("type")!="file" or data.get("encoding")!="base64" or data["size"]>65536:
+            raise ValueError("CODEOWNERS unavailable")
+        raw=base64.b64decode(data["content"])
+        if len(raw)!=data["size"]:
+            raise ValueError("CODEOWNERS incomplete")
+        lines=[line.split() for line in raw.decode("utf-8").splitlines()
+               if line.strip() and not line.lstrip().startswith("#")]
+        expected=[[pattern,"@"+reviewer] for pattern in PROTECTED_OWNERS]
+        # Require an explicit final block so a later rule cannot override it.
+        ok=lines[-len(expected):]==expected
+        return gate("Independent review rule",ok,
+                    "CODEOWNERS must end with the documented protected paths assigned to the independent reviewer.")
+    except Exception:
+        return unknown("Independent review rule","Could not verify the protected CODEOWNERS assignments.")
+
+
+def rules_gates(gh,pr,required):
     try:
         rules=gh.pages("/rules/branches/main")
         strict=set()
@@ -36,19 +72,29 @@ def rules_gates(gh,required):
         missing=sorted(required-strict)
         types={r["type"] for r in rules}
         review_rules=[r.get("parameters",{}) for r in rules if r["type"]=="pull_request"]
-        independent=any(p.get("require_code_owner_review") is True or
-                        p.get("required_approving_review_count",0)>=1 for p in review_rules)
         return [
             gate("Strict required checks",not missing,
                  "All required contexts present." if not missing else "Missing: "+", ".join(missing)),
             gate("Pull request protection","pull_request" in types,"Active main ruleset must require pull requests."),
             gate("Force push and deletion protection",{"non_fast_forward","deletion"}<=types,
                  "Active main ruleset must prohibit force pushes and deletion."),
-            gate("Independent review rule",independent,
-                 "Require independent approving review or designated CODEOWNERS review; owner must verify assignments."),
+            _approval_gate(gh,pr,review_rules),
         ]
     except Exception:
         return [unknown("Main ruleset","Active branch rules could not be read or validated.")]
+
+
+def _environment_gate(gh):
+    try:
+        data=gh.api("/environments/guardian-merge")
+        policy=data.get("deployment_branch_policy") or {}
+        if policy.get("custom_branch_policies") is not True or policy.get("protected_branches") is not False:
+            return gate("Protected merge environment",False,"guardian-merge must use a custom main-only deployment branch policy.")
+        branches=gh.pages("/environments/guardian-merge/deployment-branch-policies","branch_policies")
+        ok=len(branches)==1 and branches[0].get("name")=="main" and branches[0].get("type")=="branch"
+        return gate("Protected merge environment",ok,"Only the exact main branch may access the merge environment.")
+    except Exception:
+        return unknown("Protected merge environment","Could not read guardian-merge environment and deployment branch policies.")
 
 
 def _files_gate(gh,pr,sensitive):
@@ -115,7 +161,8 @@ def inspect_gates(gh,pr,*,required,status_context,sensitive,enabled,review_state
         _base_gate(gh,pr),
         _checks_gate(gh,pr,status_context),
     ]
-    result.extend(rules_gates(gh,required))
+    result.extend(rules_gates(gh,pr,required))
+    result.append(_environment_gate(gh))
     result.append(unknown("Protected merge credential",
         "Not exposed to review job. Run protected configuration audit; checked again immediately before merge."))
     return result
