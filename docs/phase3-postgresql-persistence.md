@@ -410,9 +410,9 @@ local records. A future release design must address any separately required
 historical read-only export, cross-project data import, cluster-level access
 controls and production cutover. The existing v1 encrypted backup format
 cannot include the fence schema and now refuses a release-gated database
-rather than omit it. Fence-aware backup/restore and successful disaster drills
-are mandatory before production activation; never remove the fence to obtain
-a backup. The new triggers also mean the pre-release clean reference
+rather than omit it. Fence-aware backup/restore and disposable disaster drills are implemented below;
+production operational acceptance is still mandatory. Never remove the fence
+to obtain a backup. The new triggers also mean the pre-release clean reference
 comparison is not a post-release schema verification mechanism; use the gate
 verification and independent catalog review.
 
@@ -461,9 +461,10 @@ restores. The runtime grant helper refuses execution whenever the hold
 exists, even if the archived release receipt is valid. An old release
 receipt cannot authorize a new target. Historical write guards remain
 intact, but every previously active scope and identity requires a fresh
-independent recovery review. No API removes the hold, enables runtime
-CONNECT, resumes workers or activates production. Do not manually remove
-the hold or reuse a partially restored target. A held database is not an
+independent recovery review. The restore API does not remove the hold, enable runtime CONNECT, resume
+workers or activate production. The separate [fresh-evidence release](postgres-held-recovery-release.md)
+API removes the hold only after validating and fencing every restored scope.
+Do not manually remove the hold or reuse a partially restored target. A held database is not an
 eligible v2 backup source. Retain original encrypted archives and external
 recovery evidence.
 
@@ -472,6 +473,6 @@ cluster-level or external-state integrity proof. Source ACLs are
 intentionally excluded. The operator must independently control endpoints,
 owners, role inheritance, external secret rotation and all old hosts.
 Eight archive regressions, an offline grant-hold regression and real
-PostgreSQL second-generation archive coverage are included. Fresh
-target release and disaster recovery drills remain necessary before
-production cutover.
+PostgreSQL second-generation archive coverage are included. Fresh target release and disposable failure drills have since been implemented.
+See the [recovery engineering acceptance record](recovery-engineering-acceptance.md)
+for current CI evidence and outstanding production cutover requirements.
