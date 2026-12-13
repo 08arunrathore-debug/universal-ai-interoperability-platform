@@ -1,4 +1,5 @@
 """Bounded, baseline-aware Bandit and Radon source analysis."""
+import ast
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
@@ -124,6 +125,17 @@ def _radon_item(item,lines):
 
 def _radon_results(result,lines):
     payload=_payload(result,(0,))
+    if not payload:
+        # Radon omits files with no complexity blocks. Independently parse
+        # the exact source to avoid treating a missing scan as clean.
+        try:
+            tree=ast.parse("\n".join(lines))
+        except (SyntaxError,ValueError):
+            raise AnalyzerError("Cannot validate empty Radon inventory.") from None
+        if any(isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))
+               for node in ast.walk(tree)):
+            raise AnalyzerError("Radon omitted expected complexity blocks.")
+        return []
     if set(payload)!={"review.py"}:
         raise AnalyzerError("Unexpected Radon file inventory.")
     items=payload["review.py"]
