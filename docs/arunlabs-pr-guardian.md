@@ -102,8 +102,8 @@ will not start merely because a label was added after CI finished.
 
 All model calls are local to an ephemeral hosted runner. Patches outside the complete bounded inventory, binary changes, unavailable
 source, missing models and ungrounded output are conservatively rejected. AI output never becomes executable instructions.
-The current rollout does not install Ruff, Bandit, Radon, mypy, Gitleaks,
-or coverage gates. Add reviewed pinned tools and baseline policies in a
+The current rollout includes pinned Ruff checks. Dedicated Bandit, Radon,
+mypy, Gitleaks and coverage gates are not yet installed. Add reviewed pinned tools and baseline policies in a
 separate PR before extending auto-merge to higher-risk code. GitHub settings,
 model quality, environment permissions, workflow trigger association and
 post-merge behavior must be verified in the actual repository before
@@ -142,8 +142,8 @@ the model are redacted on a best-effort pattern basis.
 The checks are conservative heuristics, not complete data-flow analysis.
 Alias resolution is approximate, intentional integration skips and
 synthetic credentials can require manual review, and branch counts are not
-cyclomatic complexity or measured runtime performance. External linters,
-coverage baselines, full secret scanning and dependency vulnerability
+cyclomatic complexity or measured runtime performance. Ruff adds a dedicated lint, security and complexity rule inventory.
+Coverage baselines, full secret scanning and dependency vulnerability
 analysis remain separate checks. Existing required CI is unchanged.
 Nine deterministic-analysis and gate integration regressions are included.
 
@@ -262,3 +262,66 @@ change rulesets or grant itself permissions. A read-only audit verifies
 observable settings but does not prove write scope, bypass exclusion or
 actual review quality. The first approved merge and main push CI must be
 observed before considering unattended merge operational.
+
+
+## Dedicated Ruff analysis
+
+Guardian pins Ruff 0.17.7 to the published Linux x86-64 wheel SHA-256
+in `.github/review/ruff-requirements.txt`. Installation is binary-only,
+hash-checked and dependency-free in a disposable runner virtual environment.
+The pinned release is an explicit tool choice, not a claim that it is
+vulnerability-free. Its version and hash require reviewed changes.
+
+The analyzer reads the same exact bounded base and head Python source
+snapshots as the existing AST scanner. It invokes Ruff with source on
+standard input, a fixed file name, isolated configuration, no cache,
+no automatic fixes, no inherited token or proxy environment, a 15-second
+timeout, and explicit rule selection. It ignores inline noqa suppressions.
+It never executes PR code or trusts PR-supplied lint configuration.
+The selected rules are:
+
+- High: F821, F823, S102, S301, S307, S501, S602, S506.
+- Medium: F811, B006, B008, S608.
+- Low: F401, F841, B018, C901.
+
+High and medium new findings block unattended merging; low findings
+are advisory. Diagnostic identities are hashed from rule, message and
+source line, with multiset subtraction of the base inventory to tolerate
+line shifts without hiding duplicate newly added findings. This conservative
+comparison is not semantic equivalence; some edited preexisting lines
+may be reported as new. Reports contain only trusted rule explanations,
+severity, path and location, not raw tool output or source snippets.
+
+A missing executable, version mismatch, timeout, malformed response,
+inconsistent exit code or exceeded analysis budget fails closed with
+LINTER_UNAVAILABLE. The Guardian workflow installs and smoke-tests Ruff
+before performing the review. The existing Python 3.13 CI job also runs
+the real executable smoke test, covering a clean source, new defect,
+preexisting shifted defect, and an attempted noqa suppression. Unit
+tests separately exercise failure handling, isolation and baseline logic.
+No new CI job name is introduced and the 14-job required inventory remains
+unchanged. Ruff includes selected Bandit-derived security checks and a
+McCabe complexity rule; separate Bandit/Radon tools and coverage analysis
+are not implemented by this change.
+
+
+## Structured changed-line evidence
+
+Each review chunk now supplies compact numbered diff rows. Only nonblank
+added and deleted rows receive identifiers such as L1 and L2; context
+lines and hunk headers are not valid finding anchors. The response schema
+restricts evidence to identifiers from that exact chunk, and independent
+validation resolves the chosen identifier to the original old/new line
+coordinate. No copied source snippet is necessary. Fabricated references,
+malformed responses and uncertain review categories remain blocking.
+A valid identifier anchors a finding but does not establish its semantic
+correctness; a diagnostic definition, test fixture or documented example
+must not be treated as evidence of a runtime failure. The policy explicitly
+requires the model to distinguish these cases.
+
+The previous PR review reported REVIEW_EVIDENCE across multiple chunks
+and mistook the LINTER_UNAVAILABLE message definition for an actual error.
+The Python 3.13 CI run instead verified installation and execution of the
+pinned Ruff binary. Regression tests verify the new evidence protocol;
+live model reliability requires confirmation after this trusted policy
+change lands on main. No merge gate is bypassed.

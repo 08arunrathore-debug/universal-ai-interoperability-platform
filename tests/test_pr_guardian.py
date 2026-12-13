@@ -114,7 +114,7 @@ class GuardianTests(unittest.TestCase):
                              "explanation":"problem","suggestion":"fix"}]
         with self.assertRaises(guardian.Blocked):
             guardian.validate_review(value,"docs/a.md",PATCH)
-        value["findings"][0]["evidence"]="new"
+        value["findings"][0]["evidence"]="L1"
         self.assertEqual(guardian.validate_review(value,"docs/a.md",PATCH)[0][0]["line"],"new:2")
 
     def test_sensitive_policy_and_truncated_patch(self):

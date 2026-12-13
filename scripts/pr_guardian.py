@@ -3,6 +3,7 @@
 Only GitHub API data is read from PR heads; never import or execute PR code.
 """
 import base64
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -15,11 +16,15 @@ if __package__:
     from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
+    from .pr_guardian_evidence import patch_inventory, render_inventory
+    from .pr_guardian_ruff import Ruff, RuffError
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
     from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
+    from pr_guardian_evidence import patch_inventory, render_inventory
+    from pr_guardian_ruff import Ruff, RuffError
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
 REQUIRED = {
@@ -193,6 +198,7 @@ def static_checks(gh,pr,files):
     # Do not send suspected credentials into model context.
     if any(f["severity"]=="critical" for f in findings):
         return findings
+    linter=None
     for f in files:
         path=f["filename"]
         if path.endswith(".py") and f["status"]!="removed":
@@ -201,6 +207,11 @@ def static_checks(gh,pr,files):
                 after=source_text(gh,path,pr["head"]["sha"])
                 findings.extend(i.report(path) for i in new_python_issues(
                     before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
+                if linter is None:
+                    linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
+                findings.extend(i.report(path) for i in linter.new_findings(before,after))
+            except RuffError:
+                raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
             except (SyntaxError,ValueError):
                 raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
             except Exception:
@@ -235,15 +246,19 @@ def validate_review(value, path, patch):
             or any(v not in ("pass","concern","uncertain") for v in value["checks"].values())
             or not isinstance(value["findings"],list) or len(value["findings"])>12):
         raise ReviewDiagnostic("REVIEW_SCHEMA",path)
+    try:
+        _,anchors=patch_inventory(patch)
+    except ValueError:
+        raise ReviewDiagnostic("PATCH_INCOMPLETE",path) from None
     findings=[]
     for f in value["findings"]:
         if (not isinstance(f,dict) or set(f)!={"severity","evidence","explanation","suggestion"}
                 or f["severity"] not in ("critical","high","medium","low")
                 or not all(isinstance(f[k],str) and 0<len(f[k])<=600 for k in
                            ("evidence","explanation","suggestion"))
-                or f["evidence"] not in patch):
+                or f["evidence"] not in anchors):
             raise ReviewDiagnostic("REVIEW_EVIDENCE",path)
-        findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),"origin":"AI",**f})
+        findings.append({"path":path,"line":anchors[f["evidence"]],"origin":"AI",**f})
     uncertain=any(v!="pass" for v in value["checks"].values())
     return findings,uncertain
 
@@ -275,7 +290,7 @@ def _review_prompt(pr,f,base_context):
         raise ReviewDiagnostic("CONTEXT_SECRET",path)
     return json.dumps({"title":redact_secrets(pr["title"])[:300],
         "description":redact_secrets(pr["body"] or "")[:2000],
-        "file":path,"patch":f["patch"],"base_context":base_context,
+        "file":path,"patch_lines":render_inventory(patch_inventory(f["patch"])[0]),"base_context":base_context,
         "chunk_index":f["chunk_index"],"chunk_total":f["chunk_total"]},ensure_ascii=False)
 
 
@@ -296,6 +311,17 @@ def _review_response(response,path,patch):
     return validate_review(value,path,patch)
 
 
+def _evidence_schema(patch):
+    _,anchors=patch_inventory(patch)
+    schema=deepcopy(REVIEW_SCHEMA)
+    findings=schema["properties"]["findings"]
+    if anchors:
+        findings["items"]["properties"]["evidence"]={"type":"string","enum":list(anchors)}
+    else:
+        findings["maxItems"]=0
+    return schema
+
+
 def _review_file(pr,f,policy,base_context):
     path=f["filename"]
     prompt=_review_prompt(pr,f,base_context)
@@ -303,7 +329,7 @@ def _review_file(pr,f,policy,base_context):
         raise ReviewDiagnostic("PATCH_BUDGET",path)
     try:
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
-            "model":MODEL,"stream":False,"format":REVIEW_SCHEMA,
+            "model":MODEL,"stream":False,"format":_evidence_schema(f["patch"]),
             "options":{"temperature":0,"num_ctx":16384,"num_predict":1600},
             "messages":[{"role":"system","content":policy},{"role":"user","content":prompt}]})
     except Exception as exc:
@@ -567,8 +593,9 @@ def main():
         pr=gh.pr(number)
         if os.environ["GITHUB_EVENT_NAME"]!="workflow_dispatch" and pr["head"]["sha"]!=run["head_sha"]:
             return
-        if sys.argv[1]=="setup-failed":
-            report(gh,pr,[ReviewDiagnostic("MODEL_SETUP").message()],[],False)
+        if sys.argv[1] in ("setup-failed","linter-setup-failed"):
+            code="MODEL_SETUP" if sys.argv[1]=="setup-failed" else "LINTER_UNAVAILABLE"
+            report(gh,pr,[ReviewDiagnostic(code).message()],[],False)
         elif sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
             if problems:

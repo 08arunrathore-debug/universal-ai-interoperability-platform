@@ -58,6 +58,19 @@ jobs:
           GUARDIAN_REVIEWER: ${{ vars.GUARDIAN_REVIEWER }}
           GUARDIAN_RULES_VERIFIED: ${{ vars.GUARDIAN_RULES_VERIFIED }}
         run: python scripts/pr_guardian.py preflight
+      - name: Install and verify pinned Ruff
+        id: ruff
+        if: steps.preflight.outputs.ready == 'true'
+        run: bash scripts/guardian-install-ruff.sh
+      - name: Publish linter setup failure
+        if: failure() && steps.ruff.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARDIAN_MERGE_ACTOR: ${{ vars.GUARDIAN_MERGE_ACTOR }}
+          GUARDIAN_AUTOMERGE: ${{ vars.GUARDIAN_AUTOMERGE }}
+          GUARDIAN_REVIEWER: ${{ vars.GUARDIAN_REVIEWER }}
+          GUARDIAN_RULES_VERIFIED: ${{ vars.GUARDIAN_RULES_VERIFIED }}
+        run: python scripts/pr_guardian.py linter-setup-failed
       - name: Local business logic and code review
         id: review
         if: steps.preflight.outputs.ready == 'true'
