@@ -79,6 +79,7 @@ jobs:
         shell: bash
         env:
           UAI_TEST_POSTGRES_LIVE_VAULT: '1'
+          UAI_TEST_POSTGRES_NATIVE_HTTP: '1'
         run: |
           set -euo pipefail
           export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
