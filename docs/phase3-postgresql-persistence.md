@@ -420,3 +420,58 @@ Tests cover explicit evidence/consent, rejected reconciliation and manifest,
 historical write denial, fresh scope creation, blocked grant on trigger
 tampering and archive refusal. A real disposable PostgreSQL test is included.
 No live release is performed.
+
+## Fence-aware encrypted archive v2
+
+A released version-18 database with permanent historical-project barriers can
+be archived with the explicit `backup_fenced` and `restore_fenced` APIs.
+The v1 format and API remain unchanged for ordinary sources and reject
+release-gated databases. A distinct authenticated v2 header and derived
+encryption/manifest keys prevent format confusion. The fixed custom dump
+includes both `uai_persistence` and `uai_recovery_fence`, with pgvector
+dependencies and without source privileges, ownership or tablespaces.
+
+```python
+from platform_core.postgres_fence_backup import backup_fenced, restore_fenced
+
+manifest = backup_fenced(source, private_archive, backup_key,
+                         tools=tools, writers_fenced=True)
+result = restore_fenced(isolated_target, private_archive, backup_key,
+                         tools=tools, isolated=True)
+assert result["verified"] and result["held"]
+assert not result["activation_allowed"]
+```
+
+Independently fence all source writers, DDL changes and sequence consumers
+throughout backup. The bounded authenticated manifest verifies the platform
+rows, historical scope inventory, release receipt, platform and sidecar
+catalog fingerprints, and exact safe audit sequence state before/after
+dump and after restore. The existing release verifier checks the complete
+historical trigger inventory, function body, disabled historical
+configurations and owner-only fence ACLs. The archive is authenticated
+before target writes. The restore must use a fresh, differently named,
+independently isolated, owner-only target with matching server major.
+Runtime grants are not copied. Known security-sensitive routine PUBLIC
+grants are revoked after restore, and unexpected nonowner grants fail
+closed.
+
+Before invoking pg_restore, a separately committed owner-only
+`uai_recovery_hold` schema is installed. It survives failed or uncertain
+restores. The runtime grant helper refuses execution whenever the hold
+exists, even if the archived release receipt is valid. An old release
+receipt cannot authorize a new target. Historical write guards remain
+intact, but every previously active scope and identity requires a fresh
+independent recovery review. No API removes the hold, enables runtime
+CONNECT, resumes workers or activates production. Do not manually remove
+the hold or reuse a partially restored target. A held database is not an
+eligible v2 backup source. Retain original encrypted archives and external
+recovery evidence.
+
+The manifest comparison is logical and bounded, not a complete physical,
+cluster-level or external-state integrity proof. Source ACLs are
+intentionally excluded. The operator must independently control endpoints,
+owners, role inheritance, external secret rotation and all old hosts.
+Eight archive regressions, an offline grant-hold regression and real
+PostgreSQL second-generation archive coverage are included. Fresh
+target release and disaster recovery drills remain necessary before
+production cutover.
