@@ -199,12 +199,19 @@ def release_held(restored,reference,manifest,backup_key,evidence,*,source_databa
             # DROP RESTRICT refuses an unexpected object in the hold schema.
             # All fences, the receipt and hold removal commit together.
             conn.execute("DROP SCHEMA uai_recovery_hold RESTRICT")
-            _fence_digest_connection(conn,key=fence_key,max_rows=max_rows)
+            committed_platform=_capture_connection(conn,18,platform_key,max_rows)
+            committed_fence=_fence_digest_connection(conn,key=fence_key,max_rows=max_rows)
         with restored.transaction(read_only=True) as conn:
             _check_isolated_connection(conn,major,require_empty=False)
             conn.execute("SET LOCAL row_security = off")
             if _hold_present(conn) or _verify_complete(conn,max_rows)!=count:
                 raise RecoveryError("held recovery release postcommit verification failed")
+            post_platform=_capture_connection(conn,18,platform_key,max_rows)
+            post_fence=_fence_digest_connection(conn,key=fence_key,max_rows=max_rows)
+            if (post_platform.server_major!=committed_platform.server_major
+                    or not hmac.compare_digest(post_platform.digest,committed_platform.digest)
+                    or not hmac.compare_digest(post_fence,committed_fence)):
+                raise RecoveryError("held recovery postcommit manifest mismatch")
             actual=conn.execute("SELECT manifest_digest FROM uai_recovery_fence.release_receipt WHERE singleton=1").fetchone()
             if not actual or not hmac.compare_digest(actual[0],receipt):
                 raise RecoveryError("held recovery receipt postcommit mismatch")
