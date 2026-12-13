@@ -1,0 +1,34 @@
+# Illustrative Linux systemd unit; install only after independent review.
+# Provision the dedicated account, locked Python environment and private files first.
+[Unit]
+Description=Unified AI private recovery checkpoint witness
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uaip-witness
+Group=uaip-witness
+WorkingDirectory=/opt/uaip
+ExecStartPre=/opt/uaip/.venv/bin/python -m platform_core.recovery_witness_service check --config /var/lib/uaip-witness/service.json
+ExecStart=/opt/uaip/.venv/bin/python -m platform_core.recovery_witness_service serve --config /var/lib/uaip-witness/service.json
+Restart=no
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/uaip-witness
+
+[Install]
+WantedBy=multi-user.target
