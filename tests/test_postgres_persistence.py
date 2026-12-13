@@ -1003,6 +1003,22 @@ class RealPostgresTests(unittest.TestCase):
                 self.assertEqual((await call("GET","/shared/items/"+pid,200))["content"],"private revision one")
                 await call("POST","/shared/semantic-index/"+pid,200)
                 self.assertIn(pid,[row["knowledge_id"] for row in (await call("POST","/shared/semantic-search",200,{"query":"Workload","mode":"hybrid"}))["items"]])
+                claims["sub"]="reviewer-sub"
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),
+                                              base_url="https://human.example") as reviewer_client:
+                    result=await reviewer_client.post(root+"/shared/semantic-search",
+                        headers=headers,json={"query":"Workload","mode":"hybrid"})
+                    self.assertEqual(result.status_code,200,result.text)
+                    self.assertIn(pid,[row["knowledge_id"] for row in result.json()["items"]])
+                    before=embedder.calls
+                    result=await reviewer_client.post(root+"/private/semantic-search",
+                        headers=headers,json={"query":"Workload"})
+                    self.assertEqual(result.status_code,404)
+                    self.assertEqual(embedder.calls,before)
+                claims["sub"]="service-sub"
+                embedder.fingerprint="unexpected-model"
+                await call("POST",search,503,{"query":"Workload"})
+                embedder.fingerprint="native-http-semantic-fixture-v1"
                 registry.set_enabled("a"*64,False)
                 await call("GET",path,401)
                 registry.set_enabled("a"*64,True)
