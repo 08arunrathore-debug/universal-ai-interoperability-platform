@@ -193,38 +193,58 @@ def source_text(gh,path,sha):
     return raw.decode("utf-8")
 
 
+def _python_snapshots(gh,pr,f):
+    path=f["filename"]
+    try:
+        before="" if f["status"]=="added" else source_text(gh,path,pr["base"]["sha"])
+        after=source_text(gh,path,pr["head"]["sha"])
+    except Exception:
+        raise ReviewDiagnostic("SOURCE_UNAVAILABLE",path) from None
+    return before,after
+
+
+def _python_findings(gh,pr,f,linter,metrics):
+    path=f["filename"]
+    before,after=_python_snapshots(gh,pr,f)
+    try:
+        issues=new_python_issues(before,after,
+            test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_"))
+    except (SyntaxError,ValueError):
+        raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
+    try:
+        issues.extend(linter.new_findings(before,after))
+    except RuffError:
+        raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
+    try:
+        issues.extend(metrics.new_findings(before,after))
+    except AnalyzerError:
+        raise ReviewDiagnostic("METRICS_UNAVAILABLE",path) from None
+    return [item.report(path) for item in issues]
+
+
+def _static_analyzers(path):
+    try:
+        linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
+    except RuffError:
+        raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
+    try:
+        metrics=SecurityMetrics(os.environ.get("GUARDIAN_BANDIT_BIN",""),
+                                os.environ.get("GUARDIAN_RADON_BIN",""))
+    except AnalyzerError:
+        raise ReviewDiagnostic("METRICS_UNAVAILABLE",path) from None
+    return linter,metrics
+
+
 def static_checks(gh,pr,files):
-    findings=[]
-    for f in files:
-        findings.extend(i.report(f["filename"]) for i in patch_secrets(f["patch"]))
+    findings=[item.report(f["filename"]) for f in files for item in patch_secrets(f["patch"])]
     # Do not send suspected credentials into model context.
     if any(f["severity"]=="critical" for f in findings):
         return findings
-    linter=None
-    metrics=None
-    for f in files:
-        path=f["filename"]
-        if path.endswith(".py") and f["status"]!="removed":
-            try:
-                before="" if f["status"]=="added" else source_text(gh,path,pr["base"]["sha"])
-                after=source_text(gh,path,pr["head"]["sha"])
-                findings.extend(i.report(path) for i in new_python_issues(
-                    before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
-                if linter is None:
-                    linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
-                findings.extend(i.report(path) for i in linter.new_findings(before,after))
-                if metrics is None:
-                    metrics=SecurityMetrics(os.environ.get("GUARDIAN_BANDIT_BIN",""),
-                                            os.environ.get("GUARDIAN_RADON_BIN",""))
-                findings.extend(i.report(path) for i in metrics.new_findings(before,after))
-            except AnalyzerError:
-                raise ReviewDiagnostic("METRICS_UNAVAILABLE",path) from None
-            except RuffError:
-                raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
-            except (SyntaxError,ValueError):
-                raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
-            except Exception:
-                raise ReviewDiagnostic("SOURCE_UNAVAILABLE",path) from None
+    python_files=[f for f in files if f["filename"].endswith(".py") and f["status"]!="removed"]
+    if python_files:
+        linter,metrics=_static_analyzers(python_files[0]["filename"])
+        for f in python_files:
+            findings.extend(_python_findings(gh,pr,f,linter,metrics))
     if len(findings)>100:
         raise Blocked("deterministic finding inventory exceeds bound")
     return findings
