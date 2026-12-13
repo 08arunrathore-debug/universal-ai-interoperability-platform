@@ -1,0 +1,210 @@
+"""Opt-in native task lifecycle resource server; separate human and workload listeners."""
+import asyncio
+from typing import Annotated
+
+from fastapi import Header, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Strict
+
+from .api import ContextReference
+from .content_policy import ContentRejected
+from .context_store import AccessDenied, Conflict, ContextStore, NotFound
+from .model_gateway import GatewayUnavailable
+from .postgres_api import NativeHumanBindings, _HumanDatabase, _native_http_base
+from .postgres_workload_api import NativeServiceBindings, _ServiceDatabase
+from .postgres_persistence import PostgresDatabase
+from .postgres_task_intents import PostgresTaskIntentStore
+from .postgres_execution_admission import PostgresExecutionAdmission
+from .postgres_execution_attempts import PostgresExecutionAttempts
+from .postgres_local_dispatch import PostgresLocalDispatch
+from .token_verifier import TokenVerifier
+from .workload_identity import WorkloadRegistry, workload_required
+
+Int=Annotated[int,Strict()]
+Bool=Annotated[bool,Strict()]
+
+
+class Body(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+
+
+class Submit(Body):
+    target_agent:str
+    objective:str
+    request_key:str
+    capabilities:list[str]
+    context_refs:list[ContextReference]
+    max_tokens:Int=256
+    max_runtime_seconds:Int=60
+
+
+class Revision(Body):
+    expected_revision:Int
+
+
+class Decision(Revision):
+    approved:Bool
+    binding:str
+
+
+class Worker(Body):
+    worker:str
+
+
+class Admission(Worker):
+    binding:str
+    consent:Bool
+
+
+class Claim(Body):
+    binding:str
+
+
+class ClaimRef(Body):
+    claim_id:str
+
+
+class Dispatch(ClaimRef):
+    dispatch_binding:str
+
+
+class DispatchConsent(Dispatch):
+    consent:Bool
+
+
+class Recovery(ClaimRef):
+    consent:Bool
+
+
+def create_postgres_task_app(intent_database,admission_database,attempt_database,dispatch_database,
+                             bindings,verifier,*,audit_store,workloads=None,local_client=None):
+    """Trusted operator supplies distinct verified roles and an optional local client.
+
+    Human routes never run inference. Workload routes require actual verified
+    peer metadata through the trusted TLS adapter. No automatic dispatch.
+    The optional local_client is a trusted operator/test seam, not request data.
+    """
+    targets=(intent_database,admission_database,attempt_database,dispatch_database)
+    if (any(not isinstance(db,PostgresDatabase) for db in targets)
+            or len({db.target.database for db in targets})!=1
+            or len({db.target.role for db in targets})!=len(targets)
+            or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)
+            or (workloads is None and type(bindings) is not NativeHumanBindings)
+            or (workloads is not None and (type(bindings) is not NativeServiceBindings
+                or type(workloads) is not WorkloadRegistry or workloads._store is not audit_store))):
+        raise ValueError("explicit distinct task runtime roles and matching identity configuration required")
+    if workloads is None and local_client is not None:
+        raise ValueError("local client is for workload listener only")
+    service=workloads is not None
+    guard=_ServiceDatabase if service else _HumanDatabase
+    app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,
+                                               database_type=guard,workloads=workloads)
+    root="/v1/projects/{project_id}/tasks"
+    task=root+"/{task_id}"
+    slot=asyncio.Semaphore(1)
+
+    async def principal(authorization,scope):
+        actor=await principal_for(authorization,scope)
+        if not service and await asyncio.to_thread(workload_required,audit_store,actor):
+            raise HTTPException(403,"Workload listener required")
+        return actor
+
+    async def call(authorization,scope,store,db,method,project,*args,**kwargs):
+        actor=await principal(authorization,scope)
+        try:
+            return await invoke(store,db,method,actor,project,*args,**kwargs)
+        except (AccessDenied,NotFound,ContentRejected):
+            raise HTTPException(404,"Not found") from None
+        except Conflict:
+            raise HTTPException(409,"Task state changed; inspect current state") from None
+        except (ValueError,TypeError):
+            raise HTTPException(422,"Invalid task request") from None
+
+    @app.get(root)
+    async def list_tasks(project_id:str,limit:Annotated[int,Query(ge=1,le=100)]=50,
+                         after:str|None=None,authorization:list[str]|None=Header(default=None)):
+        return await call(authorization,"task.read",PostgresTaskIntentStore,intent_database,
+                          "list",project_id,limit=limit,after=after)
+
+    @app.get(task)
+    async def get_task(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
+        return await call(authorization,"task.read",PostgresTaskIntentStore,intent_database,
+                          "get",project_id,task_id)
+
+    @app.get(task+"/events")
+    async def events(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
+        return await call(authorization,"task.read",PostgresTaskIntentStore,intent_database,
+                          "events",project_id,task_id)
+
+    @app.post(root,status_code=201)
+    async def submit(project_id:str,body:Submit,authorization:list[str]|None=Header(default=None)):
+        return await call(authorization,("task.submit","task.read"),PostgresTaskIntentStore,
+            intent_database,"submit",project_id,body.target_agent,body.objective,body.request_key,
+            body.capabilities,[ref.model_dump() for ref in body.context_refs],
+            max_tokens=body.max_tokens,max_runtime_seconds=body.max_runtime_seconds)
+
+    @app.post(task+"/cancel")
+    async def cancel(project_id:str,task_id:str,body:Revision,authorization:list[str]|None=Header(default=None)):
+        return await call(authorization,("task.cancel","task.read"),PostgresTaskIntentStore,
+                          intent_database,"cancel",project_id,task_id,expected_revision=body.expected_revision)
+
+    @app.get(task+"/execution")
+    async def execution(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
+        return await call(authorization,"task.read",PostgresExecutionAttempts,attempt_database,
+                          "get",project_id,task_id)
+
+    if not service:
+        @app.post(task+"/decision")
+        async def decision(project_id:str,task_id:str,body:Decision,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.approve","task.read"),PostgresTaskIntentStore,
+                intent_database,"decide",project_id,task_id,body.approved,
+                expected_revision=body.expected_revision,binding=body.binding)
+
+        @app.post(task+"/admission/preview")
+        async def admission_preview(project_id:str,task_id:str,body:Worker,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.execution.approve","task.read"),PostgresExecutionAdmission,
+                              admission_database,"preview",project_id,task_id,body.worker)
+
+        @app.post(task+"/admission/approve")
+        async def admission_approve(project_id:str,task_id:str,body:Admission,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.execution.approve","task.read"),PostgresExecutionAdmission,
+                admission_database,"approve",project_id,task_id,body.worker,binding=body.binding,consent=body.consent)
+
+        @app.post(task+"/dispatch/preview")
+        async def dispatch_preview(project_id:str,task_id:str,body:ClaimRef,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.local_dispatch.approve","task.read"),PostgresLocalDispatch,
+                              dispatch_database,"preview",project_id,task_id,body.claim_id)
+
+        @app.post(task+"/dispatch/approve")
+        async def dispatch_approve(project_id:str,task_id:str,body:DispatchConsent,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.local_dispatch.approve","task.read"),PostgresLocalDispatch,
+                dispatch_database,"approve",project_id,task_id,body.claim_id,
+                dispatch_binding=body.dispatch_binding,consent=body.consent)
+
+        @app.post(task+"/execution/recover")
+        async def recover(project_id:str,task_id:str,body:Recovery,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.execution.recover","task.read"),PostgresExecutionAttempts,
+                              attempt_database,"recover_expired",project_id,task_id,claim_id=body.claim_id,consent=body.consent)
+    else:
+        @app.post(task+"/admission/claim")
+        async def claim(project_id:str,task_id:str,body:Claim,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.execution.claim","task.read"),PostgresExecutionAdmission,
+                              admission_database,"claim",project_id,task_id,binding=body.binding)
+
+        @app.post(task+"/dispatch/run")
+        async def run(project_id:str,task_id:str,body:Dispatch,authorization:list[str]|None=Header(default=None)):
+            actor=await principal(authorization,("task.local_dispatch.run","task.read"))
+            if slot.locked():
+                raise HTTPException(503,"Local dispatch busy")
+            async with slot:
+                try:
+                    runner=PostgresLocalDispatch(guard(dispatch_database,actor),client=local_client)
+                    return await runner.run(actor,project_id,task_id,body.claim_id,dispatch_binding=body.dispatch_binding)
+                except (AccessDenied,NotFound,ContentRejected):
+                    raise HTTPException(404,"Not found") from None
+                except Conflict:
+                    raise HTTPException(409,"Task state changed; inspect current state") from None
+                except GatewayUnavailable:
+                    raise HTTPException(503,"Local dispatch unavailable; inspect current state") from None
+                except (ValueError,TypeError):
+                    raise HTTPException(422,"Invalid task request") from None
+    return app
