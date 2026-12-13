@@ -92,7 +92,7 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.audit_list(self.writer, "project")["items"], [])
 
     async def test_identifier_collision_exhaustion_fails_closed(self):
-        collision=UUID("44a7d1d1-7cf5-4017-9436-6984e3b44cfd")
+        collision=UUID("abcdefab-0014-4123-8123-1abcdefabcde")
         with patch("platform_core.model_gateway.uuid4",return_value=collision) as identifiers:
             with self.assertRaisesRegex(GatewayUnavailable,"identifier generation"):
                 await self.gateway.complete(self.writer,"project","local-model",self.messages)
