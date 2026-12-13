@@ -1,0 +1,115 @@
+"""PR Guardian rejects incomplete review, stale checks and unsafe merges."""
+import unittest
+from unittest.mock import Mock, patch
+from scripts import pr_guardian as guardian
+
+HEAD="a"*40
+BASE="b"*40
+PR={"number":42,"head":{"sha":HEAD},"base":{"sha":BASE},"changed_files":1,
+    "mergeable":True,"mergeable_state":"clean","labels":[{"name":"guardian-automerge"}],
+    "merge_commit_sha":"c"*40}
+PATCH="@@ -1,1 +1,2 @@\n old\n+new"
+
+
+class GuardianTests(unittest.TestCase):
+    def fixture(self):
+        gh=Mock()
+        gh.pr.return_value=PR.copy()
+        runs=[{"name":name,"id":i,"head_sha":HEAD,"status":"completed",
+               "conclusion":"success","pull_requests":[{"number":42}]}
+              for i,name in enumerate(guardian.REQUIRED,1)]
+        def pages(path,key=None):
+            if path.startswith("/actions/runs?"):
+                return runs
+            if path.startswith("/actions/runs/"):
+                index=int(path.split("/")[3])-1
+                return [{"name":name,"status":"completed","conclusion":"success"}
+                        for name in guardian.REQUIRED[list(guardian.REQUIRED)[index]]]
+            if path.startswith("/pulls/"):
+                return [{"filename":"docs/guide.md","status":"modified","patch":PATCH,
+                         "additions":1,"deletions":0}]
+            if path.endswith("/statuses"):
+                return [{"context":guardian.STATUS,"state":"success","description":"base:"+BASE,
+                         "creator":{"login":"github-actions[bot]"}}]
+            if path=="/rules/branches/main":
+                return [{"type":"pull_request"},{"type":"required_status_checks",
+                         "parameters":{"strict_required_status_checks_policy":True,
+                         "required_status_checks":[{"context":name} for name in
+                             set().union(*guardian.REQUIRED.values(),{guardian.STATUS})]}}]
+            if "/check-runs?" in path:
+                return [{"status":"completed","conclusion":"success"}]
+            raise AssertionError(path)
+        gh.pages.side_effect=pages
+        gh.api.side_effect=lambda path,*args: (
+            {"commit":{"sha":BASE}} if path=="/branches/main" else {"merged":True})
+        return gh,runs
+
+    def test_all_expected_ci_jobs_and_latest_failure(self):
+        gh,runs=self.fixture()
+        self.assertEqual(guardian.ci_state(gh,PR),[])
+        runs.append({**runs[0],"id":99,"conclusion":"failure"})
+        self.assertTrue(guardian.ci_state(gh,PR))
+
+    def test_missing_workflow_and_skipped_job(self):
+        gh,runs=self.fixture()
+        runs.pop()
+        self.assertTrue(guardian.ci_state(gh,PR))
+        gh,runs=self.fixture()
+        normal=gh.pages.side_effect
+        def pages(path,key=None):
+            rows=normal(path,key)
+            if path.startswith("/actions/runs/"):
+                rows[0]["conclusion"]="skipped"
+            return rows
+        gh.pages.side_effect=pages
+        self.assertTrue(guardian.ci_state(gh,PR))
+
+    def test_review_must_be_complete_and_grounded(self):
+        value={"checks":dict.fromkeys(guardian.CATEGORIES,"pass"),"findings":[]}
+        self.assertEqual(guardian.validate_review(value,"docs/a.md",PATCH),([],False))
+        value["checks"]["business_logic"]="uncertain"
+        self.assertTrue(guardian.validate_review(value,"docs/a.md",PATCH)[1])
+        value["findings"]=[{"severity":"high","evidence":"fabricated",
+                             "explanation":"problem","suggestion":"fix"}]
+        with self.assertRaises(guardian.Blocked):
+            guardian.validate_review(value,"docs/a.md",PATCH)
+        value["findings"][0]["evidence"]="new"
+        self.assertEqual(guardian.validate_review(value,"docs/a.md",PATCH)[0][0]["line"],"new:2")
+
+    def test_sensitive_policy_and_truncated_patch(self):
+        for path in (".github/workflows/ci.yml","platform_core/postgres_recovery_release.py",
+                     "scripts/pr_guardian.py","dependency-locks/dev.txt"):
+            self.assertTrue(guardian.sensitive(path))
+        gh,_=self.fixture()
+        self.assertEqual(len(guardian.files_for_review(gh,PR)),1)
+        with self.assertRaises(guardian.Blocked):
+            guardian.files_for_review(gh,{**PR,"changed_files":2})
+
+    def test_merge_requires_every_gate(self):
+        gh,_=self.fixture()
+        guardian.merge(gh,42,HEAD,BASE)
+        gh.api.assert_called_with("/pulls/42/merge","PUT",{"sha":HEAD,"merge_method":"merge"})
+        for variant in ({"labels":[]},{"mergeable":False},{"mergeable_state":"behind"},
+                        {"base":{"sha":"d"*40}}):
+            gh,_=self.fixture()
+            gh.pr.return_value={**PR,**variant}
+            with self.assertRaises(guardian.Blocked):
+                guardian.merge(gh,42,HEAD,BASE)
+            gh.api.assert_not_called()
+
+    def test_merge_refuses_missing_protection_or_unsuccessful_extra_check(self):
+        for bad_path in ("/rules/branches/main","/check-runs?"):
+            gh,_=self.fixture()
+            normal=gh.pages.side_effect
+            def pages(path,key=None):
+                if bad_path in path:
+                    return [] if bad_path.startswith("/rules") else [{"status":"completed","conclusion":"failure"}]
+                return normal(path,key)
+            gh.pages.side_effect=pages
+            with self.assertRaises(guardian.Blocked):
+                guardian.merge(gh,42,HEAD,BASE)
+            gh.api.assert_not_called()
+
+    def test_review_finding_cannot_be_used_as_an_instruction(self):
+        self.assertNotIn("@",guardian.safe("@owner"))
+        self.assertNotIn("<script>",guardian.safe("<script>"))
