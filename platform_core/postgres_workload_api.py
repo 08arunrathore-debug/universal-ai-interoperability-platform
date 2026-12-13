@@ -1,0 +1,44 @@
+"""Dedicated native workload knowledge listener, requiring TLS peer and OAuth.
+
+Only use with the trusted VerifiedH11Protocol adapter and TLS 1.3
+configuration in workload_server. Arbitrary forwarded headers are not peer
+metadata. No automatic credentials, schema changes, or public listener.
+"""
+from .context_store import ContextStore
+from .postgres_api import NativeHumanBindings, _HumanDatabase, _native_http_base
+from .postgres_persistence import PostgresDatabase
+from .postgres_knowledge_api import register_native_knowledge_routes
+from .token_verifier import TokenVerifier
+from .workload_identity import WorkloadRegistry
+
+
+class NativeServiceBindings(NativeHumanBindings):
+    """Exact, separately approved OAuth subject mappings for service identities."""
+
+
+class _ServiceDatabase(_HumanDatabase):
+    _subject_type="service"
+
+
+def create_postgres_workload_app(knowledge_database,promotion_database,bindings,verifier,*,
+                                  audit_store,workloads):
+    """Build only the workload knowledge routes, not human or execution routes.
+
+    The certificate registry and HTTP security events use an explicitly
+    supplied protected local metadata store. Native data and authorization
+    remain in PostgreSQL. The operator verifies exact runtime role grants,
+    endpoint identity, certificate enrollment and OAuth subject bindings.
+    """
+    if (not isinstance(knowledge_database,PostgresDatabase)
+            or not isinstance(promotion_database,PostgresDatabase)
+            or knowledge_database.target.database!=promotion_database.target.database
+            or knowledge_database.target.role==promotion_database.target.role
+            or type(bindings) is not NativeServiceBindings
+            or not isinstance(verifier,TokenVerifier)
+            or not isinstance(audit_store,ContextStore)
+            or type(workloads) is not WorkloadRegistry or workloads._store is not audit_store):
+        raise ValueError("explicit native workload role targets, verifier and shared security metadata store required")
+    app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,
+                                               database_type=_ServiceDatabase,workloads=workloads)
+    register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,service=True)
+    return app
