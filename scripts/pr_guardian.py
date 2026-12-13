@@ -2,7 +2,6 @@
 
 Only GitHub API data is read from PR heads; never import or execute PR code.
 """
-import ast
 import base64
 import json
 import os
@@ -11,6 +10,11 @@ import re
 import sys
 import urllib.request
 import urllib.parse
+
+if __package__:
+    from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
+else:
+    from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
 REQUIRED = {
     "Python checks": {"test (3.11)", "test (3.12)", "test (3.13)", "test (3.14)",
@@ -91,6 +95,13 @@ class GitHub:
         return p
 
 
+class CIProblems(list):
+    """Block on incomplete CI, but distinguish waiting from actual failures."""
+    def __init__(self, waiting, failed):
+        super().__init__(failed + waiting)
+        self.pending = bool(waiting) and not failed
+
+
 def ci_state(gh, pr):
     sha=pr["head"]["sha"]
     runs=gh.pages("/actions/runs?event=pull_request&head_sha="+sha,"workflow_runs")
@@ -99,23 +110,26 @@ def ci_state(gh, pr):
         name=run["name"]
         if name not in REQUIRED:
             continue
-        # Require the exact head plus the PR association, not an unrelated run.
         if run["head_sha"]!=sha or not any(p["number"]==pr["number"] for p in run["pull_requests"]):
             continue
         if name not in chosen or run["id"]>chosen[name]["id"]:
             chosen[name]=run
-    problems=[]
-    if set(chosen)!=set(REQUIRED):
-        problems.append("Required workflow inventory is incomplete.")
+    waiting=[]; failed=[]
+    for name in sorted(set(REQUIRED)-set(chosen)):
+        waiting.append(name+" has not reported a matching workflow run.")
     for name,run in chosen.items():
-        if run["status"]!="completed" or run["conclusion"]!="success":
-            problems.append(name+" is "+str(run["conclusion"] or run["status"])+".")
+        if run["status"]!="completed":
+            waiting.append(name+" is "+str(run["status"])+".")
+            continue
+        if run["conclusion"]!="success":
+            failed.append(name+" concluded "+str(run["conclusion"])+".")
             continue
         jobs=gh.pages("/actions/runs/"+str(run["id"])+"/jobs?filter=latest","jobs")
         if ({j["name"] for j in jobs}!=REQUIRED[name] or
+                len(jobs)!=len(REQUIRED[name]) or
                 any(j["status"]!="completed" or j["conclusion"]!="success" for j in jobs)):
-            problems.append(name+" has missing, skipped or unsuccessful jobs.")
-    return problems
+            failed.append(name+" has missing, duplicate, skipped or unsuccessful jobs.")
+    return CIProblems(waiting,failed)
 
 
 def sensitive(path):
@@ -159,12 +173,25 @@ def source_text(gh,path,sha):
 
 
 def static_checks(gh,pr,files):
+    findings=[]
     for f in files:
-        if f["filename"].endswith(".py") and f["status"]!="removed":
+        findings.extend(i.report(f["filename"]) for i in patch_secrets(f["patch"]))
+    # Do not send suspected credentials into model context.
+    if any(f["severity"]=="critical" for f in findings):
+        return findings
+    for f in files:
+        path=f["filename"]
+        if path.endswith(".py") and f["status"]!="removed":
             try:
-                ast.parse(source_text(gh,f["filename"],pr["head"]["sha"]))
-            except SyntaxError:
-                raise Blocked("Python syntax validation failed") from None
+                before="" if f["status"]=="added" else source_text(gh,path,pr["base"]["sha"])
+                after=source_text(gh,path,pr["head"]["sha"])
+                findings.extend(i.report(path) for i in new_python_issues(
+                    before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
+            except (SyntaxError,ValueError):
+                raise Blocked("Python syntax or source analysis failed") from None
+    if len(findings)>100:
+        raise Blocked("deterministic finding inventory exceeds bound")
+    return findings
 
 
 def evidence_line(patch,evidence):
@@ -200,7 +227,7 @@ def validate_review(value, path, patch):
                            ("evidence","explanation","suggestion"))
                 or f["evidence"] not in patch):
             raise Blocked("AI review finding is not grounded in the patch")
-        findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),**f})
+        findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),"origin":"AI",**f})
     uncertain=any(v!="pass" for v in value["checks"].values())
     return findings,uncertain
 
@@ -222,7 +249,9 @@ def ai_review(gh,pr,files):
                     base_context=""
             except Exception:
                 base_context=""
-        prompt=json.dumps({"title":pr["title"][:300],"description":(pr["body"] or "")[:2000],
+        if contains_secret(f["patch"]) or contains_secret(base_context):
+            raise Blocked("review context contains credential pattern")
+        prompt=json.dumps({"title":redact_secrets(pr["title"])[:300],"description":redact_secrets(pr["body"] or "")[:2000],
                            "file":f["filename"],"patch":f["patch"],
                            "base_context":base_context},ensure_ascii=True)
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
@@ -237,21 +266,23 @@ def ai_review(gh,pr,files):
 
 def safe(value):
     # Prevent model or PR content from injecting mentions, HTML or links.
-    return str(value).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
+    return redact_secrets(str(value)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
 
 
-def report(gh,pr,problems,findings,passed):
+def report(gh,pr,problems,findings,passed,*,pending=False):
     sha=pr["head"]["sha"]; base=pr["base"]["sha"]
     current=gh.pr(pr["number"])
     if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
         raise Blocked("head or base changed during review")
+    state="pending" if pending and not passed else ("success" if passed else "failure")
+    heading={"pending":"Waiting for required CI — merge blocked","success":"Review passed","failure":"Merge blocked / manual review required"}[state]
     lines=[MARKER,"## ArunLabs PR Guardian","",
            "Head: "+sha+" · Base: "+base,
-           "**"+("Review passed" if passed else "Merge blocked / manual review required")+"**",""]
+           "**"+heading+"**",""]
     lines+=["- "+safe(p) for p in problems]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
-                "Location: "+safe(f["line"]),
+                "Location: "+safe(f["line"])+" · Source: "+safe(f.get("origin","AI")),
                 "Finding: "+safe(f["explanation"]),
                 "Suggestion: "+safe(f["suggestion"])]
     lines+=["","AI review is advisory evidence, not proof of correctness. Existing CI and protected branch rules remain authoritative."]
@@ -263,7 +294,7 @@ def report(gh,pr,problems,findings,passed):
         gh.api("/issues/comments/"+str(existing["id"]),"PATCH",{"body":body})
     else:
         gh.api("/issues/"+str(pr["number"])+"/comments","POST",{"body":body})
-    gh.api("/statuses/"+sha,"POST",{"state":"success" if passed else "failure",
+    gh.api("/statuses/"+sha,"POST",{"state":state,
         "context":STATUS,"description":"base:"+base,
         "target_url":"https://github.com/"+gh.repo+"/actions/runs/"+os.environ["GITHUB_RUN_ID"]})
 
@@ -271,6 +302,9 @@ def report(gh,pr,problems,findings,passed):
 def review(gh,number):
     pr=gh.pr(number)
     problems=ci_state(gh,pr)
+    if getattr(problems,"pending",False):
+        report(gh,pr,problems,[],False,pending=True)
+        return
     findings=[]; manual=[]
     if not problems:
         try:
@@ -280,12 +314,18 @@ def review(gh,number):
             if any(f["filename"].endswith(".py") and not f["filename"].startswith("tests/") for f in files) and not any(
                     f["filename"].startswith("tests/") for f in files):
                 problems.append("Python implementation changed without accompanying test changes; manual review required.")
-            static_checks(gh,pr,files)
-            findings,uncertain=ai_review(gh,pr,files)
-            if uncertain:
-                problems.append("At least one review category is uncertain or has concerns.")
+            findings.extend(static_checks(gh,pr,files))
             if any(f["severity"] in ("critical","high","medium") for f in findings):
-                problems.append("Blocking AI findings require review and correction.")
+                problems.append("Blocking deterministic findings require review and correction.")
+            if any(f["severity"]=="critical" for f in findings):
+                problems.append("AI review withheld because a credential pattern was detected.")
+            else:
+                ai_findings,uncertain=ai_review(gh,pr,files)
+                findings.extend(ai_findings)
+                if uncertain:
+                    problems.append("At least one review category is uncertain or has concerns.")
+                if any(f["severity"] in ("critical","high","medium") for f in ai_findings):
+                    problems.append("Blocking AI findings require review and correction.")
         except Exception:
             problems.append("Automated review incomplete or unavailable; manual review required.")
     passed=not problems
@@ -362,7 +402,7 @@ def main():
         if sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
             if problems:
-                report(gh,pr,problems,[],False)
+                report(gh,pr,problems,[],False,pending=getattr(problems,"pending",False))
             else:
                 gh.api("/statuses/"+pr["head"]["sha"],"POST",{"state":"pending",
                     "context":STATUS,"description":"base:"+pr["base"]["sha"],
