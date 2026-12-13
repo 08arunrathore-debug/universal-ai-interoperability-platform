@@ -14,6 +14,7 @@ MESSAGES = {
     "REVIEW_EVIDENCE": "A model finding lacked exact changed-patch evidence.",
     "CONTEXT_SECRET": "Review context contains a recognized credential pattern.",
     "PATCH_SCOPE": "PR contains an unsupported, oversized or missing patch.",
+    "PATCH_BUDGET": "Unified diff cannot be completely partitioned within the review budget.",
     "PATCH_INCOMPLETE": "PR patch line counts do not match GitHub's change inventory.",
     "SOURCE_UNAVAILABLE": "Required bounded source snapshot is unavailable.",
     "STATIC_ANALYSIS": "Deterministic source or syntax analysis could not finish.",
