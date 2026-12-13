@@ -346,3 +346,14 @@ class RemoteWitnessTests(unittest.TestCase):
         self.assertEqual(client.latest(minimum_digest=proposal.fingerprint()),proposal)
         restarted.terminate()
         self.assertEqual(restarted.wait(timeout=15),0)
+
+
+    def test_service_refuses_occupied_bind_address(self):
+        config=self.service_config()
+        self.write_config({**config,"port":self.server.server_port})
+        result=subprocess.run([sys.executable,"-m","platform_core.recovery_witness_service",
+                               "serve","--config",str(self.config_path)],
+                              capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,1)
+        self.assertNotIn("witness service ready",result.stdout)
+        self.assertEqual(self.client().latest(minimum_digest=self.minimum),self.baseline)
