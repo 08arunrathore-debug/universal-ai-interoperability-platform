@@ -906,6 +906,56 @@ class RealPostgresTests(unittest.TestCase):
         self.assertTrue(reconcile(restored,clone,isolated=True)["reconciled"])
         print("Native PostgreSQL schema, privilege and sequence reconciliation verified")
 
+        # Arm the release gate only after reconciliation and a fresh authenticated
+        # post-quarantine manifest. Restored scopes must remain immutable.
+        from platform_core.postgres_recovery_release import (
+            ReleaseEvidence, arm_release, _verify_release_gate, _SCOPED)
+        evidence=ReleaseEvidence("operator-ci","reviewer-ci","a"*64,"b"*64,"c"*64)
+        baseline=capture_manifest(restored,expected_version=18,key=_keys(key)[1])
+        with self.assertRaises(ValueError):
+            arm_release(restored,clone,baseline,key,evidence,isolated=True)
+        gate=arm_release(restored,clone,baseline,key,evidence,isolated=True,consent=True)
+        self.assertTrue(gate["gate_armed"])
+        self.assertFalse(gate["production_activated"])
+        self.assertFalse(gate["historical_projects_released"])
+        self.assertEqual(gate["guarded_tables"],len(_SCOPED))
+        # Even the owner cannot accidentally restore old membership, overwrite
+        # historical policy, delete history or insert a new historical task.
+        for sql in (
+            "INSERT INTO uai_persistence.memberships VALUES ('t','p','writer','writer')",
+            "UPDATE uai_persistence.project_access_policies SET permissions='{}' WHERE tenant_id='t' AND project_id='p'",
+            "DELETE FROM uai_persistence.audit_events WHERE tenant_id='t' AND project_id='p'",
+            "UPDATE uai_persistence.task_intents SET requester='other' WHERE tenant_id='t' AND project_id='p'",
+            "DELETE FROM uai_persistence.execution_outbox WHERE tenant_id='t' AND project_id='p'",
+            "TRUNCATE uai_persistence.outbox_receipts",
+        ):
+            with self.assertRaises(psycopg.Error):
+                with restored.transaction() as conn:
+                    conn.execute(sql)
+        # New scope is allowed; old scope remains blocked at authorization.
+        with restored.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('t','fresh-ci')")
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','fresh-ci','fresh-user','writer')")
+        with restored.transaction(read_only=True) as conn:
+            self.assertEqual(_verify_release_gate(conn),len(_SCOPED))
+            self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0],2)
+        self.assertTrue(ContextRuntimeRole(restored,"uai_ci_context").configure(execute=True)["executed"])
+        # A disabled trigger is detected before any further grants.
+        with restored.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.memberships DISABLE TRIGGER recovery_guard_row")
+        with self.assertRaisesRegex(RuntimeRoleError,"quarantined"):
+            ContextRuntimeRole(restored,"uai_ci_context").configure(execute=True)
+        with restored.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.memberships ENABLE ALWAYS TRIGGER recovery_guard_row")
+        with restored.transaction(read_only=True) as conn:
+            self.assertEqual(_verify_release_gate(conn),len(_SCOPED))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RecoveryError,"release-gated"):
+                backup(restored,Path(tmp)/"blocked.enc",key,expected_version=18,
+                       tools=tools,writers_fenced=True)
+        print("Native PostgreSQL controlled release and historical replay fences verified")
+
+
 
 
 

@@ -26,7 +26,7 @@ class BackupTests(unittest.TestCase):
         self.tools.dump.side_effect = lambda target, path, version: path.write_bytes(self.payload)
         self.tools.restore.side_effect = lambda target, path: self.assertEqual(path.read_bytes(), self.payload)
         for name, result in (("capture_manifest", self.manifest), ("verify_manifest", self.manifest),
-                             ("_isolated_target", None)):
+                             ("_isolated_target", None), ("_reject_release_sidecar", None)):
             mock = patch("platform_core.postgres_backup." + name, return_value=result)
             setattr(self, name, mock.start())
             self.addCleanup(mock.stop)
@@ -38,6 +38,13 @@ class BackupTests(unittest.TestCase):
     def restore(self, key=None, **kwargs):
         return restore(self.target, self.sealed, self.key if key is None else key,
                        tools=self.tools, isolated=True, **kwargs)
+
+    def test_release_sidecar_rejected_before_dump(self):
+        self._reject_release_sidecar.side_effect = RecoveryError("release fence")
+        with self.assertRaises(RecoveryError):
+            self.seal()
+        self.tools.dump.assert_not_called()
+        self.assertFalse(self.sealed.exists())
 
     def test_roundtrip_and_no_plaintext_publication(self):
         self.assertEqual(self.seal(), self.manifest)

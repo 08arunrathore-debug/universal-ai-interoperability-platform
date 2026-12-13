@@ -200,6 +200,15 @@ def _isolated_target(database, source_name, major):
         _check_isolated_connection(conn, major, require_empty=True)
 
 
+def _reject_release_sidecar(database):
+    # The v1 archive includes only the platform schema. Never silently omit
+    # the permanent recovery fence or produce an unrestorable archive.
+    with database.transaction(read_only=True) as conn:
+        row=conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()
+        if not row or row[0] is not None:
+            raise RecoveryError("v1 archive cannot capture a release-gated database")
+
+
 def backup(database, destination, key, *, expected_version, tools, writers_fenced=False,
            max_rows=100000):
     """Seal a custom archive and matching logical manifest; never overwrite."""
@@ -208,12 +217,14 @@ def backup(database, destination, key, *, expected_version, tools, writers_fence
     encryption_key, manifest_key = _keys(key)
     try:
         destination = _destination(destination)
+        _reject_release_sidecar(database)
         before = capture_manifest(database, expected_version=expected_version,
                                   key=manifest_key, max_rows=max_rows)
         with tempfile.TemporaryDirectory(prefix="uai-pg-backup-", dir=destination.parent) as tmp:
             archive = _private_file(Path(tmp) / "archive")
             sealed = _private_file(Path(tmp) / "sealed")
             tools.dump(database.target, archive, before.version)
+            _reject_release_sidecar(database)
             verify_manifest(database, before, key=manifest_key, max_rows=max_rows)
             _seal(archive, sealed, {"source": database.target.database,
                                    "version": before.version, "major": before.server_major,
