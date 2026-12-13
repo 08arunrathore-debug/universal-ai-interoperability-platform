@@ -819,7 +819,7 @@ class RealPostgresTests(unittest.TestCase):
                 claims["sub"]="writer-sub"
                 with database.transaction() as conn:
                     conn.execute("DELETE FROM uai_persistence.document_labels WHERE tenant_id='t' AND project_id='p' AND resource_id=%s",(cid,))
-                    conn.execute("INSERT INTO uai_persistence.principal_suspensions (tenant_id,user_id) VALUES ('t',%s)",(writer.user_id,))
+                    conn.execute("INSERT INTO uai_persistence.principal_suspensions (tenant_id,user_id,event_id,created_at) VALUES ('t',%s,'http-fixture-suspension','2026-12-13T00:00:00+00:00')",(writer.user_id,))
                 await get(path,404)
                 with database.transaction() as conn:
                     conn.execute("DELETE FROM uai_persistence.principal_suspensions WHERE tenant_id='t' AND user_id=%s",(writer.user_id,))
