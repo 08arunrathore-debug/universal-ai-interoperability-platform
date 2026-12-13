@@ -71,6 +71,19 @@ jobs:
           GUARDIAN_REVIEWER: ${{ vars.GUARDIAN_REVIEWER }}
           GUARDIAN_RULES_VERIFIED: ${{ vars.GUARDIAN_RULES_VERIFIED }}
         run: python scripts/pr_guardian.py linter-setup-failed
+      - name: Install and verify pinned Bandit and Radon
+        id: security_metrics
+        if: steps.preflight.outputs.ready == 'true'
+        run: bash scripts/guardian-install-security-metrics.sh
+      - name: Publish security metrics setup failure
+        if: failure() && steps.security_metrics.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARDIAN_MERGE_ACTOR: ${{ vars.GUARDIAN_MERGE_ACTOR }}
+          GUARDIAN_AUTOMERGE: ${{ vars.GUARDIAN_AUTOMERGE }}
+          GUARDIAN_REVIEWER: ${{ vars.GUARDIAN_REVIEWER }}
+          GUARDIAN_RULES_VERIFIED: ${{ vars.GUARDIAN_RULES_VERIFIED }}
+        run: python scripts/pr_guardian.py metrics-setup-failed
       - name: Local business logic and code review
         id: review
         if: steps.preflight.outputs.ready == 'true'
