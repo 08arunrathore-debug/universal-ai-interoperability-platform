@@ -17,6 +17,7 @@ if __package__:
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from .pr_guardian_evidence import patch_inventory, render_inventory
+    from .pr_guardian_security_metrics import SecurityMetrics, AnalyzerError
     from .pr_guardian_ruff import Ruff, RuffError
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
@@ -24,6 +25,7 @@ else:
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from pr_guardian_evidence import patch_inventory, render_inventory
+    from pr_guardian_security_metrics import SecurityMetrics, AnalyzerError
     from pr_guardian_ruff import Ruff, RuffError
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
@@ -199,6 +201,7 @@ def static_checks(gh,pr,files):
     if any(f["severity"]=="critical" for f in findings):
         return findings
     linter=None
+    metrics=None
     for f in files:
         path=f["filename"]
         if path.endswith(".py") and f["status"]!="removed":
@@ -210,6 +213,12 @@ def static_checks(gh,pr,files):
                 if linter is None:
                     linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
                 findings.extend(i.report(path) for i in linter.new_findings(before,after))
+                if metrics is None:
+                    metrics=SecurityMetrics(os.environ.get("GUARDIAN_BANDIT_BIN",""),
+                                            os.environ.get("GUARDIAN_RADON_BIN",""))
+                findings.extend(i.report(path) for i in metrics.new_findings(before,after))
+            except AnalyzerError:
+                raise ReviewDiagnostic("METRICS_UNAVAILABLE",path) from None
             except RuffError:
                 raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
             except (SyntaxError,ValueError):
@@ -593,8 +602,9 @@ def main():
         pr=gh.pr(number)
         if os.environ["GITHUB_EVENT_NAME"]!="workflow_dispatch" and pr["head"]["sha"]!=run["head_sha"]:
             return
-        if sys.argv[1] in ("setup-failed","linter-setup-failed"):
-            code="MODEL_SETUP" if sys.argv[1]=="setup-failed" else "LINTER_UNAVAILABLE"
+        if sys.argv[1] in ("setup-failed","linter-setup-failed","metrics-setup-failed"):
+            code={"setup-failed":"MODEL_SETUP","linter-setup-failed":"LINTER_UNAVAILABLE",
+                  "metrics-setup-failed":"METRICS_UNAVAILABLE"}[sys.argv[1]]
             report(gh,pr,[ReviewDiagnostic(code).message()],[],False)
         elif sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
