@@ -781,8 +781,20 @@ class RealPostgresTests(unittest.TestCase):
             registry.provision("e"*64,uri,"t",service.user_id)
             peer=VerifiedPeer("e"*64,(uri,),time.time()-60,time.time()+3600)
             targets=tuple(roles[name] for name in ("context","document","knowledge","promotion"))
+            from platform_core.semantic_memory import EmbeddingUnavailable
+            class Embedder:
+                fingerprint="native-mcp-semantic-fixture-v1"
+                calls=0
+                unavailable=False
+                def embed(self,texts):
+                    self.calls+=1
+                    if self.unavailable:
+                        raise EmbeddingUnavailable("private runtime detail")
+                    return [[1.0,0.0] if "shared" in text else [0.0,1.0] for text in texts]
+            embedder=Embedder()
             options=dict(audit_store=audit,resource_url=resource,issuer_url=issuer,
-                         allowed_hosts=["native-mcp.example"],allowed_origins=[])
+                         allowed_hosts=["native-mcp.example"],allowed_origins=[],
+                         semantic_database=roles["semantic"],embedder=embedder)
             human=create_native_remote_app(*targets,NativeHumanBindings(mappings),verifier,**options)
             workload=create_native_remote_app(*targets,NativeServiceBindings(mappings),verifier,
                                                workloads=registry,**options)
@@ -829,7 +841,25 @@ class RealPostgresTests(unittest.TestCase):
                                 "instructions":"Review pinned input","context_refs":[{"context_id":cid,"version":1}]})
                             item=await call(alice,"knowledge_publish",{"project_id":project,"namespace_id":shared,
                                 "title":"Remote knowledge","content":"shared body","request_key":"remote-native-shared"})
+                            index_args={"project_id":project,"namespace_id":shared,"knowledge_id":item["knowledge_id"]}
+                            query_args={"project_id":project,"namespace_id":shared,"query":"shared"}
+                            self.assertEqual((await call(alice,"knowledge_semantic_index",index_args))["version"],1)
+                            self.assertEqual((await call(alice,"knowledge_semantic_search",query_args))["items"][0]["knowledge_id"],item["knowledge_id"])
+                            before=embedder.calls
+                            self.assertTrue((await bob.call_tool("knowledge_semantic_search",query_args)).isError)
+                            self.assertEqual(embedder.calls,before)
                             http.headers["Authorization"]="Bearer reviewer"
+                            hybrid=await call(alice,"knowledge_semantic_search",{**query_args,"mode":"hybrid"})
+                            self.assertEqual(hybrid["items"][0]["knowledge_id"],item["knowledge_id"])
+                            self.assertNotIn("content",hybrid["items"][0])
+                            before=embedder.calls
+                            self.assertTrue((await alice.call_tool("knowledge_semantic_index",index_args)).isError)
+                            self.assertEqual(embedder.calls,before)
+                            embedder.unavailable=True
+                            failed=await alice.call_tool("knowledge_semantic_search",query_args)
+                            self.assertTrue(failed.isError)
+                            self.assertNotIn("private runtime detail",str(failed.content))
+                            embedder.unavailable=False
                             self.assertEqual((await call(alice,"context_get",{"project_id":project,"context_id":cid}))["content"],"human body")
                             self.assertEqual((await call(alice,"artifact_get",{"project_id":project,"artifact_id":artifact["artifact_id"]}))["content_base64"],"aGVsbG8=")
                             self.assertEqual((await call(alice,"handoff_get",{"project_id":project,"handoff_id":handoff["handoff_id"]}))["context_refs"],
@@ -844,6 +874,9 @@ class RealPostgresTests(unittest.TestCase):
                             with database.transaction() as conn:
                                 conn.execute("DELETE FROM uai_persistence.memberships WHERE tenant_id='t' AND project_id=%s AND user_id=%s",(project,reviewer.user_id))
                             self.assertTrue((await alice.call_tool("context_get",{"project_id":project,"context_id":cid})).isError)
+                            before=embedder.calls
+                            self.assertTrue((await alice.call_tool("knowledge_semantic_search",query_args)).isError)
+                            self.assertEqual(embedder.calls,before)
                 async with client(workload,"service") as missing:
                     self.assertEqual((await missing.get("/mcp",headers={"X-Client-Cert":"e"*64})).status_code,401)
                 async with client(adapter,"writer") as mismatch:
@@ -856,6 +889,10 @@ class RealPostgresTests(unittest.TestCase):
                             self.assertEqual({row["namespace_id"] for row in namespaces["items"]},{private,shared})
                             item=await call(session,"knowledge_publish",{"project_id":project,"namespace_id":private,
                                 "title":"Remote private","content":"private body","request_key":"remote-native-private"})
+                            private_args={"project_id":project,"namespace_id":private,"knowledge_id":item["knowledge_id"]}
+                            self.assertEqual((await call(session,"knowledge_semantic_index",private_args))["version"],1)
+                            private_query={"project_id":project,"namespace_id":private,"query":"private"}
+                            self.assertEqual((await call(session,"knowledge_semantic_search",private_query))["items"][0]["knowledge_id"],item["knowledge_id"])
                             pending=await call(session,"knowledge_promote_request",{"project_id":project,
                                 "source_namespace":private,"knowledge_id":item["knowledge_id"],"source_version":1,
                                 "target_namespace":shared,"request_key":"remote-native-promotion"})
@@ -866,6 +903,7 @@ class RealPostgresTests(unittest.TestCase):
                                 conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id=%s AND application_id='mcp-http-app'",(project,))
                             self.assertTrue((await session.call_tool("knowledge_get",{"project_id":project,
                                 "namespace_id":private,"knowledge_id":item["knowledge_id"]})).isError)
+                            self.assertTrue((await session.call_tool("knowledge_semantic_search",private_query)).isError)
                     registry.set_enabled("e"*64,False)
                     self.assertEqual((await http.get("/mcp")).status_code,401)
             with audit._connect() as conn:
@@ -903,7 +941,7 @@ class RealPostgresTests(unittest.TestCase):
             config={"tenant":actor.tenant_id,"user":actor.user_id,"project":project,
                     "subject_type":subject_type,"roles":{
                         name:{"database":roles[name].target.database,"role":roles[name].target.role,
-                              "dsn":role_dsns[name]} for name in ("context","document","knowledge","promotion")}}
+                              "dsn":role_dsns[name]} for name in ("context","document","knowledge","promotion","semantic")}}
             return StdioServerParameters(command=sys.executable,
                 args=[str(Path(__file__).with_name("native_mcp_stdio_fixture.py"))],
                 cwd=Path(__file__).resolve().parents[1],
@@ -936,6 +974,9 @@ class RealPostgresTests(unittest.TestCase):
                     "content":"shared content","request_key":"mcp-native-shared"})
                 self.assertTrue((await client.call_tool("knowledge_get",{"namespace_id":private,
                     "knowledge_id":item["knowledge_id"]})).isError)
+                indexed=await call(client,"knowledge_semantic_index",{"namespace_id":shared,"knowledge_id":item["knowledge_id"]})
+                self.assertEqual(indexed["version"],1)
+                self.assertEqual((await call(client,"knowledge_semantic_search",{"namespace_id":shared,"query":"shared"}))["items"][0]["knowledge_id"],item["knowledge_id"])
         # Separate actual SDK client and server process, same native persisted data.
         async with stdio_client(params(reviewer,"human")) as (read,write):
             async with ClientSession(read,write) as client:
@@ -947,11 +988,16 @@ class RealPostgresTests(unittest.TestCase):
                     [{"context_id":cid,"version":1}])
                 self.assertEqual((await call(client,"knowledge_get",{"namespace_id":shared,
                     "knowledge_id":item["knowledge_id"]}))["content"],"shared content")
+                hybrid=await call(client,"knowledge_semantic_search",{"namespace_id":shared,"query":"shared","mode":"hybrid"})
+                self.assertEqual(hybrid["items"][0]["knowledge_id"],item["knowledge_id"])
+                self.assertNotIn("content",hybrid["items"][0])
+                self.assertTrue((await client.call_tool("knowledge_semantic_index",{"namespace_id":shared,"knowledge_id":item["knowledge_id"]})).isError)
                 self.assertTrue((await client.call_tool("context_publish",{"summary":"denied","content":"viewer"})).isError)
                 with database.transaction() as conn:
                     conn.execute("DELETE FROM uai_persistence.memberships WHERE tenant_id='t' AND project_id=%s AND user_id=%s",
                                  (project,reviewer.user_id))
                 self.assertTrue((await client.call_tool("context_get",{"context_id":cid})).isError)
+                self.assertTrue((await client.call_tool("knowledge_semantic_search",{"namespace_id":shared,"query":"shared"})).isError)
         async with stdio_client(params(service,"service")) as (read,write):
             async with ClientSession(read,write) as client:
                 await client.initialize()

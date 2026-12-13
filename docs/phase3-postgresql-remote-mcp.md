@@ -43,6 +43,18 @@ fixtures. It exercises distinct tenant identities, token switching,
 scope denial, context/artifact/handoff/knowledge exchange, membership
 revocation, private ownership, promotion request, certificate mismatch
 and disable. Real network TLS, external IdP, deployment and external
-AI-host acceptance are not claimed. Semantic, ingestion and organization
-MCP tools are subsequent work. Do not expose this prototype to untrusted
+AI-host acceptance are not claimed. Ingestion and organization MCP tools are subsequent work. Do not expose this prototype to untrusted
 networks before independent deployment/security acceptance.
+
+## Optional semantic and hybrid knowledge tools
+
+Supply both `semantic_database` and `embedder` to enable
+`knowledge_semantic_index` (knowledge.write) and
+`knowledge_semantic_search` (knowledge.read). Without the pair, neither tool
+is registered. The separate role, stable operator-approved embedding fingerprint,
+current authorization and revision-bound vector logic are shared with the
+[native semantic HTTP API](phase3-postgresql-semantic-api.md). Search returns
+metadata only and supports semantic or hybrid mode with a bounded limit.
+No automatic indexing, caller-selected model or paid provider fallback.
+The native SDK integration exercises real pgvector with deterministic vectors,
+mocked introspection and trusted peer fixtures; it is not real model or TLS acceptance.

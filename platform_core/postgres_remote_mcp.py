@@ -28,6 +28,8 @@ from .postgres_discovery import PostgresDiscovery
 from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 from .postgres_persistence import PostgresDatabase, PersistenceError
+from .postgres_semantic_api import semantic_configuration
+from .semantic_memory import EmbeddingUnavailable
 from .remote_mcp import _Authentication, _allowlist, _https_url, _STATE_KEY
 from .token_verifier import TokenVerifier
 from .workload_identity import WorkloadRegistry, WorkloadMiddleware, require_matching_workload, workload_required
@@ -59,7 +61,7 @@ _TOOL_SCOPES={
 
 def create_native_remote_app(context_database,document_database,knowledge_database,promotion_database,
                              bindings,verifier,*,audit_store,resource_url,issuer_url,
-                             allowed_hosts,allowed_origins,workloads=None):
+                             allowed_hosts,allowed_origins,workloads=None,semantic_database=None,embedder=None):
     targets=(context_database,document_database,knowledge_database,promotion_database)
     subject_type="human" if workloads is None else "service"
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
@@ -70,6 +72,7 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
             or (workloads is not None and (type(bindings) is not NativeServiceBindings
                 or type(workloads) is not WorkloadRegistry or workloads._store is not audit_store))):
         raise ValueError("explicit native role targets and matching identity configuration required")
+    semantic_factory=semantic_configuration(semantic_database,embedder,targets)
     hosts=_allowlist(allowed_hosts,"allowed_hosts",allow_empty=False)
     origins=_allowlist(allowed_origins,"allowed_origins",allow_empty=True)
     for origin in origins:
@@ -87,6 +90,8 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
     metadata_url="https://"+resource.netloc+metadata_path
     guard=_HumanDatabase if workloads is None else _ServiceDatabase
     scopes=dict(_TOOL_SCOPES)
+    if semantic_factory is not None:
+        scopes.update(knowledge_semantic_index="knowledge.write",knowledge_semantic_search="knowledge.read")
     if workloads is None:
         scopes.pop("knowledge_promote_request")
         scopes.pop("knowledge_revoke")
@@ -122,6 +127,8 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
             raise ValueError("Stored data integrity failure") from None
         except PersistenceError:
             raise ValueError("Persistence unavailable or outcome unknown") from None
+        except EmbeddingUnavailable:
+            raise ValueError("Knowledge embedding unavailable") from None
         except (ValueError,TypeError):
             raise ValueError("Invalid request") from None
 
@@ -223,6 +230,17 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
     async def knowledge_history(project_id:str,ctx:Context,namespace_id:str,knowledge_id:str,limit:Int=20,after:Int=0)->dict[str,Any]:
         """List authorized revision metadata."""
         return await call(ctx,"knowledge.read",PostgresKnowledgePromotion,promotion_database,"history",project_id,namespace_id,knowledge_id,limit=limit,after=after)
+
+    if semantic_factory is not None:
+        @server.tool(structured_output=True)
+        async def knowledge_semantic_index(project_id:str,ctx:Context,namespace_id:str,knowledge_id:str)->dict[str,Any]:
+            """Explicitly index the current authorized knowledge revision."""
+            return await call(ctx,"knowledge.write",semantic_factory,semantic_database,"index",project_id,namespace_id,knowledge_id)
+
+        @server.tool(structured_output=True)
+        async def knowledge_semantic_search(project_id:str,ctx:Context,namespace_id:str,query:str,limit:Int=10,mode:str="semantic")->dict[str,Any]:
+            """Search explicitly indexed current authorized knowledge; semantic or hybrid."""
+            return await call(ctx,"knowledge.read",semantic_factory,semantic_database,"search",project_id,namespace_id,query,limit=limit,mode=mode)
 
     if subject_type=="service":
         @server.tool(structured_output=True)
