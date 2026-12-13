@@ -232,7 +232,11 @@ def _transition(prior,current):
 def _separate(witness,ledger):
     if not isinstance(ledger,AcceptanceLedger):
         raise TypeError("trusted acceptance ledger required")
-    if os.path.samefile(witness.path,ledger.path):
+    try:
+        same=os.path.samefile(witness.path,ledger.path)
+    except OSError:
+        raise RecoveryError("witness or acceptance ledger unavailable") from None
+    if same:
         raise RecoveryError("witness must be separate from acceptance ledger")
 
 
