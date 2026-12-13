@@ -64,10 +64,9 @@ disable and context access on suspension. Tests assert that tool schemas
 do not expose identity or project selection. No paid AI services or actual
 external AI application sessions are contacted.
 
-This is the first native MCP transport slice. Authenticated remote
-Streamable HTTP, native semantic/organization/ingestion MCP tools, production
-launcher configuration, independent AI host acceptance and distributed
-delivery remain outstanding. CI success must be verified before merge.
+Authenticated remote Streamable HTTP and optional semantic, ingestion and
+organization tools are implemented in subsequent slices. Production launcher
+configuration, multi-product acceptance and distributed delivery remain open.
 
 ## Optional semantic and hybrid knowledge tools
 
@@ -112,3 +111,19 @@ No administration, re-export, automatic copy or cross-tenant access.
 The tools are absent when the role is not configured.
 
 The local bridge remains bound to its startup project and principal.
+
+## Real native Codex host interoperability
+
+The required disposable PostgreSQL job additionally downloads the existing
+SHA-256-pinned Codex app-server release and runs it with a private temporary
+home, credential-free offline model configuration and the restricted CI
+stdio launcher. It performs actual MCP tool calls without starting a model
+turn. A separate SDK client with a distinct native principal discovers the
+publisher's context by tag, retrieves its pinned revision, and creates a
+handoff and derived artifact. Codex discovers those resources, verifies the
+original and revised context and observes live writer downgrade/revocation.
+The native acceptance job fails if the configured binary is missing or the
+scenario fails. No API keys or paid inference are required. This is real
+Codex host protocol acceptance plus an independent SDK client, not evidence
+of three distinct AI products, actual model reasoning, or a production
+configuration. External host acceptance and real IdP deployment remain open.
