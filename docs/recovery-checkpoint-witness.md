@@ -3,8 +3,9 @@
 The recovery checkpoint witness provides a durable, separate operator-side
 SQLite backend for signed checkpoint publication. It retains the complete
 signed chain and uses transactional compare-and-swap (CAS) to select one
-successor of the current head. It does not provide a remotely deployed
-service or distributed consensus.
+successor of the current head. A separate [mutual TLS transport](recovery-witness-transport.md)
+is available for independently hosted deployment. Actual deployment and
+distributed consensus remain outside this backend.
 
 ## Deployment and trusted inputs
 
