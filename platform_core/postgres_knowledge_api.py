@@ -1,7 +1,7 @@
-"""Human-only native knowledge HTTP routes; private ownership stays service-only.
+"""Native knowledge HTTP routes with separate human and workload modes.
 
-Promotion requests originate from an independently authenticated service,
-not this bearer-only API. Human reviewers can review, decide and revoke.
+Promotion requests originate from an independently authenticated service.
+Human reviewers can review, decide and revoke.
 Unified reads use the promotion-aware role so approved references remain
 visible only while all native source and reviewer checks remain valid.
 """
@@ -9,12 +9,12 @@ from typing import Annotated
 from fastapi import Header, HTTPException, Query
 
 from .context_store import AccessDenied, Conflict, NotFound
-from .knowledge_api import KnowledgeWrite, KnowledgeUpdate, KnowledgeSearch, PromotionDecision, PromotionRevoke
+from .knowledge_api import KnowledgeWrite, KnowledgeUpdate, KnowledgeSearch, PromotionDecision, PromotionRevoke, PromotionRequest
 from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 
 
-def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database):
+def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,*,service=False):
     root="/v1/projects/{project_id}/knowledge"
     ns=root+"/{namespace_id}"
     async def call(authorization,scope,method,project,*args,**kwargs):
@@ -75,6 +75,23 @@ def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database
                                 authorization: list[str] | None = Header(default=None)):
         return await call(authorization, "knowledge.read", "history", project_id, namespace_id,
                           knowledge_id, limit=limit, after=after)
+
+    if service:
+        @app.post(ns + "/promotions",status_code=201)
+        async def request_promotion(project_id: str,namespace_id: str,body: PromotionRequest,
+                                    authorization: list[str] | None=Header(default=None)):
+            return await call(authorization,"knowledge.share","request_promotion",project_id,
+                              body.source_namespace,body.knowledge_id,body.source_version,
+                              namespace_id,body.request_key)
+
+        @app.post(ns + "/promotions/{promotion_id}/revoke")
+        async def revoke_own_promotion(project_id: str,namespace_id: str,promotion_id: str,
+                                       body: PromotionRevoke,authorization: list[str] | None=Header(default=None)):
+            return await call(authorization,"knowledge.share","revoke_promotion",project_id,
+                              namespace_id,promotion_id,expected_revision=body.expected_revision)
+
+        # No human reviewer endpoints on the service listener.
+        return
 
     @app.get(ns + "/promotions")
     async def knowledge_pending_promotions(project_id: str, namespace_id: str,
