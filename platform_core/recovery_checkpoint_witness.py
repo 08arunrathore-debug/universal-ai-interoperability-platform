@@ -154,7 +154,7 @@ class CheckpointWitness:
         with self._transaction() as conn:
             return self._head(conn,minimum_digest)
 
-    def publish(self,successor,*,expected_previous_digest,consent=False):
+    def publish(self,successor,*,expected_previous_digest,consent=False,minimum_digest=None):
         """Atomically advance one signed checkpoint; reject stale or competing proposals.
 
         Repeating the exact current publication is idempotent. No other
@@ -165,7 +165,7 @@ class CheckpointWitness:
         _digest(expected_previous_digest)
         _validate_proposal(self,successor,expected_previous_digest)
         with self._transaction(write=True) as conn:
-            head=self._head(conn)
+            head=self._head(conn,minimum_digest)
             if successor.fingerprint()==head.fingerprint():
                 return head
             if head.fingerprint()!=expected_previous_digest:
@@ -174,7 +174,7 @@ class CheckpointWitness:
             _insert(conn,successor)
         return successor
 
-    def publication_status(self,successor,*,expected_previous_digest):
+    def publication_status(self,successor,*,expected_previous_digest,minimum_digest=None):
         """Inspect the exact proposal after a failed or uncertain publication.
 
         Does not automatically retry, change the ledger, or authorize reliance.
@@ -183,7 +183,7 @@ class CheckpointWitness:
         _digest(expected_previous_digest)
         _validate_proposal(self,successor,expected_previous_digest)
         with self._transaction() as conn:
-            head=self._head(conn)
+            head=self._head(conn,minimum_digest)
             digest=successor.fingerprint()
             if digest==head.fingerprint():
                 state="published_current"
