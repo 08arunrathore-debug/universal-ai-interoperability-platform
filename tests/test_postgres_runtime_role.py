@@ -387,3 +387,18 @@ class RuntimeRoleTests(unittest.TestCase):
         self.fixture.grants.add(("TABLE","uai_persistence.connector_credentials","UPDATE"))
         with self.assertRaises(RuntimeRoleError):
             role.configure()
+
+    def test_v18_derived_source_privileges(self):
+        self.ledger.return_value=18
+        self.fixture.extra=[(name,"r",99) for name in _KNOWLEDGE_TABLES+_PROMOTION_TABLES+_RETENTION_TABLES+("knowledge_sources",)+_ORG_TABLES+_DOCUMENT_TABLES+("knowledge_vectors",)+_TASK_INTENT_TABLES+_REGISTRY_TABLES+_EXECUTION_TABLES+_ATTEMPT_TABLES+_OUTBOX_TABLES+("local_dispatch_consents",)+_EXTERNAL_ACTION_TABLES+_CREDENTIAL_TABLES+("knowledge_derived_sources",)]
+        for profile in (KnowledgeRuntimeRole,PromotionRuntimeRole,IngestionRuntimeRole,SemanticRuntimeRole,OrganizationRuntimeRole):
+            self.fixture.grants.clear()
+            role=profile(self.db,"runtime")
+            self.assertTrue(role.configure(execute=True)["verified"])
+            self.assertIn(("TABLE","uai_persistence.knowledge_derived_sources","SELECT"),self.fixture.grants)
+            self.assertEqual(("TABLE","uai_persistence.knowledge_derived_sources","INSERT") in self.fixture.grants,profile is IngestionRuntimeRole)
+            self.assertEqual(("TABLE","uai_persistence.handoffs","SELECT") in self.fixture.grants,profile is not OrganizationRuntimeRole)
+            self.assertNotIn(("TABLE","uai_persistence.execution_outcomes","INSERT"),self.fixture.grants)
+        self.fixture.grants.clear()
+        self.assertTrue(self.role.configure(execute=True)["verified"])
+        self.assertFalse(any(resource.endswith(".knowledge_derived_sources") for _,resource,_ in self.fixture.grants))

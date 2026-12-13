@@ -94,8 +94,8 @@ class ConnectorCredentialAdmin:
     def _scope(self,conn,tenant,project,*,active=True):
         for value in (tenant,project):
             _identifier(value,"scope")
-        if SchemaMigrator._ledger(conn)!=17:
-            raise PersistenceError("version-17 credential schema required")
+        if SchemaMigrator._ledger(conn) not in (17,18):
+            raise PersistenceError("version-17 or version-18 credential schema required")
         key=(tenant,project)
         if not conn.execute("SELECT 1 FROM uai_persistence.projects WHERE "+_SCOPE,key).fetchone():
             raise NotFound("project unavailable")

@@ -612,4 +612,25 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.connector_credentials(tenant_id,project_id,binding_id)
         )""",
     )),
+    Migration(18, (
+        """CREATE TABLE uai_persistence.knowledge_derived_sources (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            namespace_id TEXT COLLATE "C" NOT NULL, knowledge_id TEXT COLLATE "C" NOT NULL,
+            handoff_id TEXT COLLATE "C", task_id TEXT COLLATE "C",
+            binding_hash TEXT COLLATE "C" NOT NULL,
+            namespace_kind TEXT COLLATE "C" NOT NULL DEFAULT 'private' CHECK(namespace_kind='private'),
+            CHECK((handoff_id IS NOT NULL AND task_id IS NULL) OR (handoff_id IS NULL AND task_id IS NOT NULL)),
+            PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
+            UNIQUE(tenant_id,project_id,namespace_id,handoff_id),
+            UNIQUE(tenant_id,project_id,namespace_id,task_id),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,namespace_kind)
+                REFERENCES uai_persistence.knowledge_namespaces(tenant_id,project_id,namespace_id,kind),
+            FOREIGN KEY(tenant_id,project_id,namespace_id,knowledge_id)
+                REFERENCES uai_persistence.knowledge_items(tenant_id,project_id,namespace_id,knowledge_id),
+            FOREIGN KEY(tenant_id,project_id,handoff_id)
+                REFERENCES uai_persistence.handoffs(tenant_id,project_id,handoff_id),
+            FOREIGN KEY(tenant_id,project_id,task_id)
+                REFERENCES uai_persistence.execution_outcomes(tenant_id,project_id,task_id)
+        )""",
+    )),
 )

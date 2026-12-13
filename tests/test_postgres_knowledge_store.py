@@ -31,6 +31,9 @@ class StorageFixture(Fixture):
             CREATE TABLE uai_persistence.knowledge_sources(tenant_id,project_id,namespace_id,knowledge_id,
                 source_id,source_version,binding_hash,PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
                 UNIQUE(tenant_id,project_id,namespace_id,source_id,source_version));
+            CREATE TABLE uai_persistence.knowledge_derived_sources(tenant_id,project_id,namespace_id,knowledge_id,
+                handoff_id,task_id,binding_hash,PRIMARY KEY(tenant_id,project_id,namespace_id,knowledge_id),
+                UNIQUE(tenant_id,project_id,namespace_id,handoff_id),UNIQUE(tenant_id,project_id,namespace_id,task_id));
             CREATE TABLE uai_persistence.organization_collections(tenant_id,project_id,collection_id,namespace_id,
                 curator,title,classification,enabled,revision,PRIMARY KEY(tenant_id,project_id,collection_id));
             CREATE TABLE uai_persistence.organization_grants(tenant_id,project_id,collection_id,recipient_project,

@@ -73,7 +73,8 @@ class PostgresTaskIntentStore:
     def __init__(self,database):
         self._tx=PostgresContextStore(database)._transaction
 
-    def _load(self,conn,principal,project,ident):
+    @staticmethod
+    def _load(conn,principal,project,ident):
         authorize_project(conn,principal,project,operation="task.read")
         key=(principal.tenant_id,project)
         _label(conn,principal,project,"task",ident)

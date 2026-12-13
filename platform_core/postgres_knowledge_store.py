@@ -18,7 +18,7 @@ from .postgres_authorization import authorize_project
 from .postgres_knowledge_authorization import authorize_namespace, _subject
 from .postgres_persistence import PersistenceError, PostgresDatabase
 from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
-from .postgres_knowledge_sources import lineage, source_payload, ensure_source
+from .postgres_knowledge_sources import lineage, source_payload, derived_payload, ensure_source
 
 _COLUMNS = ("namespace_id", "knowledge_id", "version", "author", "title",
             "content", "content_hash", "created_at")
@@ -306,6 +306,15 @@ class PostgresKnowledgeStore:
 
 
     def ingest_context(self,principal,project,namespace,source_id,source_version,request_key,*,consent):
+        return self._ingest(principal,project,namespace,"context",source_id,source_version,request_key,consent=consent)
+
+    def ingest_handoff(self,principal,project,namespace,handoff_id,request_key,*,consent):
+        return self._ingest(principal,project,namespace,"handoff",handoff_id,1,request_key,consent=consent)
+
+    def ingest_task_result(self,principal,project,namespace,task_id,request_key,*,consent):
+        return self._ingest(principal,project,namespace,"task",task_id,1,request_key,consent=consent)
+
+    def _ingest(self,principal,project,namespace,kind,source_id,source_version,request_key,*,consent):
         """Requires the separately verified IngestionRuntimeRole for writes."""
         if consent is not True:
             raise ValueError("explicit ingestion consent required")
@@ -318,15 +327,23 @@ class PostgresKnowledgeStore:
             authorize_project(conn,principal,project,operation="knowledge.ingest")
             if ns["kind"]!="private":
                 raise AccessDenied("ingestion requires private namespace")
-            title,content,digest,binding=source_payload(conn,principal,project,source_id,
-                                                        source_version,ns["classification"])
+            if kind=="context":
+                title,content,digest,binding=source_payload(conn,principal,project,source_id,
+                                                            source_version,ns["classification"])
+            else:
+                title,content,digest,binding=derived_payload(conn,principal,project,kind,source_id,ns["classification"])
             _dlp(conn,key,request_key)
             check_request_key(conn,key,principal.user_id,request_key,"publish")
             request_hash=_digest(json.dumps(["ingest",binding],separators=(",",":")))
             prior=conn.execute("SELECT "+_SELECT+" FROM uai_persistence.knowledge_revisions WHERE "
                 +_SCOPE+" AND author=%s AND request_key=%s",(*key,principal.user_id,request_key)).fetchone()
-            existing=conn.execute("SELECT knowledge_id FROM uai_persistence.knowledge_sources WHERE "
-                +_SCOPE+" AND source_id=%s AND source_version=%s",(*key,source_id,source_version)).fetchone()
+            if kind=="context":
+                existing=conn.execute("SELECT knowledge_id FROM uai_persistence.knowledge_sources WHERE "
+                    +_SCOPE+" AND source_id=%s AND source_version=%s",(*key,source_id,source_version)).fetchone()
+            else:
+                column="handoff_id" if kind=="handoff" else "task_id"
+                existing=conn.execute("SELECT knowledge_id FROM uai_persistence.knowledge_derived_sources WHERE "+
+                    _SCOPE+" AND "+column+"=%s",(*key,source_id)).fetchone()
             if prior is not None:
                 if prior[-1]!=request_hash or existing is None or prior[1]!=existing[0]:
                     raise Conflict("request key already used")
@@ -345,9 +362,15 @@ class PostgresKnowledgeStore:
                      content,content_hash,created_at,request_key,request_hash)
                     VALUES (%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s)""",
                     (*key,ident,principal.user_id,title,content,digest,created,request_key,request_hash))
-                conn.execute("""INSERT INTO uai_persistence.knowledge_sources
-                    (tenant_id,project_id,namespace_id,knowledge_id,source_id,source_version,binding_hash)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,ident,source_id,source_version,binding))
+                if kind=="context":
+                    conn.execute("""INSERT INTO uai_persistence.knowledge_sources
+                        (tenant_id,project_id,namespace_id,knowledge_id,source_id,source_version,binding_hash)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,ident,source_id,source_version,binding))
+                else:
+                    conn.execute("""INSERT INTO uai_persistence.knowledge_derived_sources
+                        (tenant_id,project_id,namespace_id,knowledge_id,handoff_id,task_id,binding_hash)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,ident,
+                        source_id if kind=="handoff" else None,source_id if kind=="task" else None,binding))
                 conn.execute("""INSERT INTO uai_persistence.knowledge_audit
                     (tenant_id,project_id,namespace_id,event_id,actor_id,operation,resource_id,resource_version,created_at)
                     VALUES (%s,%s,%s,%s,%s,'knowledge.ingest',%s,1,%s)""",
