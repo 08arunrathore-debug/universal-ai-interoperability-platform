@@ -217,12 +217,12 @@ def report(gh,pr,problems,findings,passed):
 def review(gh,number):
     pr=gh.pr(number)
     problems=ci_state(gh,pr)
-    findings=[]
+    findings=[]; manual=[]
     if not problems:
         try:
             files=files_for_review(gh,pr)
             if any(sensitive(f["filename"]) for f in files):
-                problems.append("Sensitive changes require independent human review; no automatic merge.")
+                manual.append("Sensitive changes require independent human review; no automatic merge.")
             if any(f["filename"].endswith(".py") and not f["filename"].startswith("tests/") for f in files) and not any(
                     f["filename"].startswith("tests/") for f in files):
                 problems.append("Python implementation changed without accompanying test changes; manual review required.")
@@ -234,8 +234,8 @@ def review(gh,number):
         except Exception:
             problems.append("Automated review incomplete or unavailable; manual review required.")
     passed=not problems
-    report(gh,pr,problems,findings,passed)
-    if passed:
+    report(gh,pr,problems+manual,findings,passed)
+    if passed and not manual:
         with open(os.environ["GITHUB_OUTPUT"],"a") as out:
             out.write("eligible=true\nnumber="+str(number)+"\nhead="+pr["head"]["sha"]+
                       "\nbase="+pr["base"]["sha"]+"\n")
@@ -296,7 +296,18 @@ def main():
             return
         numbers=[p["number"] for p in run["pull_requests"] if p["head"]["sha"]==run["head_sha"]]
     for number in numbers[:1]:
-        review(gh,number)
+        pr=gh.pr(number)
+        if os.environ["GITHUB_EVENT_NAME"]!="workflow_dispatch" and pr["head"]["sha"]!=run["head_sha"]:
+            return
+        if sys.argv[1]=="preflight":
+            problems=ci_state(gh,pr)
+            if problems:
+                report(gh,pr,problems,[],False)
+            else:
+                with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+                    out.write("ready=true\n")
+        else:
+            review(gh,number)
 
 
 if __name__=="__main__":
