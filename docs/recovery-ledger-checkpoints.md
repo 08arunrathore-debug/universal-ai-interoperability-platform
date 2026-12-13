@@ -13,7 +13,10 @@ Ed25519 public key outside the ledger's storage and recovery domain. The
 independent checkpoint signer must protect its private key and review the
 ledger transition. A trusted external service or operator must serialize
 updates to the latest pin, reject forks and keep earlier checkpoints.
-The module supplies portable canonical checkpoint bytes, not that service.
+The module supplies portable canonical checkpoint bytes. Use the separate
+[checkpoint witness backend](recovery-checkpoint-witness.md) for durable
+CAS publication; independent deployment and external minimum-pin storage
+remain operator responsibilities.
 
 Never derive the expected latest fingerprint from a potentially restored
 ledger or accept the checkpoint supplied by an untrusted recovery package
@@ -105,9 +108,9 @@ mode. Status reads are not themselves checkpoint verification. Only the
 protected write API enforces the supplied pin, and callers must obtain the
 genuine latest external pin. This code cannot establish that a caller
 actually used independent storage, prevent a malicious owner from changing
-both stores, provide external compare-and-swap, or prevent split-brain
-deployments using separate ledger copies. External witness integration and
-operational key management remain deployment requirements.
+both stores, provide external compare-and-swap by itself, or prevent split-brain
+deployments using separate ledger copies. The separate witness backend is available; independent deployment and
+operational key management remain requirements.
 
 Eight new regressions exercise real signatures, canonical serialization,
 older database copies, stale anchors, altered history, concurrent writers,
