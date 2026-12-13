@@ -163,6 +163,8 @@ def inspect_gates(gh,pr,*,required,status_context,sensitive,enabled,review_state
     ]
     result.extend(rules_gates(gh,pr,required))
     result.append(_environment_gate(gh))
+    result.append(gate("No-bypass settings attestation",os.environ.get("GUARDIAN_RULES_VERIFIED")=="true",
+        "Administrator must confirm bot has no ruleset bypass and expected GitHub Actions check sources."))
     result.append(unknown("Protected merge credential",
         "Not exposed to review job. Run protected configuration audit; checked again immediately before merge."))
     return result
