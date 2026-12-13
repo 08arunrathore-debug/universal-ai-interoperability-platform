@@ -148,12 +148,15 @@ def _checks_gate(gh,pr,status_context):
         return unknown("Additional checks","Could not verify all additional check runs and statuses.")
 
 
+def auto_merge_enabled(value):
+    """Automatic merge is the default; false or an invalid value stops it."""
+    return value.lower() in ("", "true")
+
+
 def inspect_gates(gh,pr,*,required,status_context,sensitive,enabled,review_state):
     """Evaluate independent gates without short-circuiting at the first blocker."""
     result=[
-        gate("Repository auto-merge opt-in",enabled,"GUARDIAN_AUTOMERGE must be true."),
-        gate("PR auto-merge opt-in",any(x.get("name")=="guardian-automerge" for x in pr.get("labels",[])),
-             "PR must carry guardian-automerge label."),
+        gate("Repository automatic merge",enabled,"Enabled by default; GUARDIAN_AUTOMERGE=false pauses unattended merging."),
         gate("Guardian review",review_state=="success","Current review state: "+review_state+"."),
         gate("GitHub mergeability",pr.get("mergeable") is True and pr.get("mergeable_state")=="clean",
              "Observed merge state: "+str(pr.get("mergeable_state","unknown"))+". Rechecked before merge."),
