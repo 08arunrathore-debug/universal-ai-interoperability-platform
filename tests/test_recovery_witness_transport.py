@@ -357,3 +357,18 @@ class RemoteWitnessTests(unittest.TestCase):
         self.assertEqual(result.returncode,1)
         self.assertNotIn("witness service ready",result.stdout)
         self.assertEqual(self.client().latest(minimum_digest=self.minimum),self.baseline)
+
+
+    def test_service_refuses_expired_certificate_before_loading_tls(self):
+        config=self.service_config()
+        key=ec.generate_private_key(ec.SECP256R1())
+        cert=_certificate("expired",key,_name("expired"),key,
+                          self.now-timedelta(days=3),server=True)
+        path=self.root/"expired.pem"
+        path.touch(mode=0o600)
+        path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        validated=self.write_config({**config,"certificate":str(path)})
+        with patch("platform_core.recovery_witness_service.server_context") as context:
+            with self.assertRaisesRegex(RecoveryError,"TLS configuration failed"):
+                prepare(validated)
+            context.assert_not_called()
