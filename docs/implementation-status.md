@@ -180,3 +180,5 @@ Native PostgreSQL local text dispatch (partial): [version-15 fresh consent and o
 Native PostgreSQL approved external actions (partial): [version-16 external action lifecycle](phase3-postgresql-approved-actions.md) adds exact human-reviewed payload/destination consent, assigned service worker, durable single-use claims, bounded results and unknown-effect reconciliation. Real third-party acceptance, credential broker integration, cancellation and transport wiring remain pending.
 
 Native credential broker (partial): [version-17 connector credential authorization](phase3-postgresql-credential-broker.md) adds revision-bound credential references, fixed GitHub/n8n destinations, claim-bound expiring use records and current authorization checks. Combined Vault and real remote connector acceptance remain pending.
+
+Native derived knowledge (partial): [version-18 handoff and task-result ingestion](phase3-postgresql-derived-knowledge.md) adds private imports, immutable scoped provenance and source checks reused by retrieval and sharing. Production transport and external cross-tool acceptance remain pending.

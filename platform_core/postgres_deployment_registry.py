@@ -84,8 +84,8 @@ class DeploymentAdmin:
         _identifier(project,"project")
         key=(tenant,project)
         with self._tx(read_only=False) as conn:
-            if SchemaMigrator._ledger(conn) not in (11,12,13,14,15,16,17):
-                raise PersistenceError("version-11 through version-17 registry schema required")
+            if SchemaMigrator._ledger(conn) not in (11,12,13,14,15,16,17,18):
+                raise PersistenceError("version-11 through version-18 registry schema required")
             if not conn.execute("SELECT 1 FROM uai_persistence.projects WHERE "+_SCOPE,key).fetchone():
                 raise NotFound("project unavailable")
             if not allow_archived and conn.execute("SELECT 1 FROM uai_persistence.project_retention WHERE "+

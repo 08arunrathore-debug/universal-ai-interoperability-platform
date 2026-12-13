@@ -50,7 +50,7 @@ def _retire(conn,key,purpose,actor,request_key):
 
 class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
     """Trusted version-5 owner only, with no user-facing destructive endpoint."""
-    _schema_versions=(9, 10, 11, 12, 13, 14, 15, 16, 17)
+    _schema_versions=(9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
 
     def configure(self,tenant,project,namespace,ident,*,days,expected_revision):
         _revision(expected_revision)
@@ -138,6 +138,8 @@ class KnowledgeRetentionAdmin(KnowledgeNamespaceAdmin):
                     _audit(conn,dest,"promotion.source_purged",promotion,None)
                 for actor,request_key in revisions:
                     _retire(conn,key,"publish",actor,request_key)
+                conn.execute("""DELETE FROM uai_persistence.knowledge_derived_sources
+                    WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND knowledge_id=%s""",(*key,ident))
                 conn.execute("""DELETE FROM uai_persistence.knowledge_sources
                     WHERE tenant_id=%s AND project_id=%s AND namespace_id=%s AND knowledge_id=%s""",(*key,ident))
                 conn.execute("""DELETE FROM uai_persistence.knowledge_revisions
