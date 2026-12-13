@@ -123,24 +123,30 @@ def _radon_item(item,lines):
         "Consider extracting coherent helpers and test all branches.")
 
 
+def _validate_empty_radon(lines):
+    # Radon omits sources without complexity blocks. Confirm independently
+    # that neither a missing file entry nor an empty list hides such blocks.
+    try:
+        tree=ast.parse("\n".join(lines))
+    except (SyntaxError,ValueError):
+        raise AnalyzerError("Cannot validate empty Radon inventory.") from None
+    if any(isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))
+           for node in ast.walk(tree)):
+        raise AnalyzerError("Radon omitted expected complexity blocks.")
+    return []
+
+
 def _radon_results(result,lines):
     payload=_payload(result,(0,))
     if not payload:
-        # Radon omits files with no complexity blocks. Independently parse
-        # the exact source to avoid treating a missing scan as clean.
-        try:
-            tree=ast.parse("\n".join(lines))
-        except (SyntaxError,ValueError):
-            raise AnalyzerError("Cannot validate empty Radon inventory.") from None
-        if any(isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))
-               for node in ast.walk(tree)):
-            raise AnalyzerError("Radon omitted expected complexity blocks.")
-        return []
+        return _validate_empty_radon(lines)
     if set(payload)!={"review.py"}:
         raise AnalyzerError("Unexpected Radon file inventory.")
     items=payload["review.py"]
     if not isinstance(items,list) or len(items)>MAX_RESULTS:
         raise AnalyzerError("Radon scan incomplete or oversized.")
+    if not items:
+        return _validate_empty_radon(lines)
     findings=[]
     for item in items:
         finding=_radon_item(item,lines)
