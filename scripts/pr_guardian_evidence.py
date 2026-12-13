@@ -35,3 +35,16 @@ def patch_inventory(patch):
         rows.append(row)
         old+=kind!="+"; new+=kind!="-"
     return rows,anchors
+
+
+def render_inventory(rows):
+    """Compact line-oriented representation keeps small diffs within context."""
+    signs={"added":"+","removed":"-","context":" "}
+    lines=[]
+    for row in rows:
+        kind=row["kind"]
+        if kind in signs:
+            lines.append(row.get("id","")+" "+signs[kind]+row["text"])
+        else:
+            lines.append(row["text"])
+    return "\n".join(lines)
