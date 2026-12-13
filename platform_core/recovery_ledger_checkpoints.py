@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
+import json
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -20,6 +21,7 @@ from .recovery_acceptance_ledger import AcceptanceLedger
 from .recovery import RecoveryError
 
 _MAX_ROWS=100000
+_MAX_BLOB=7*1024*1024
 _TABLES=(
     ("issued","SELECT challenge,policy_digest,operator_key_digest,reviewer_key_digest,issued_at FROM issued"),
     ("consumed","SELECT challenge,record_digest,receipt_digest,consumed_at FROM consumed"),
@@ -57,12 +59,15 @@ class LedgerCheckpoint:
         if tuple(sorted(set(self.entries)))!=self.entries:
             raise ValueError("checkpoint inventory must be sorted and unique")
 
-    def payload(self):
-        return b"uai-recovery-ledger-checkpoint-v1\0"+_canonical({
+    def _body(self):
+        return {
             "version":1,"ledger_id":self.ledger_id,"sequence":self.sequence,
             "previous_digest":self.previous_digest,"observed_at":self.observed_at.isoformat(),
             "entries":self.entries,
-        })
+        }
+
+    def payload(self):
+        return b"uai-recovery-ledger-checkpoint-v1\0"+_canonical(self._body())
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,37 @@ class SignedCheckpoint:
     def fingerprint(self):
         return hashlib.sha256(b"uai-signed-ledger-checkpoint-v1\0"+
             self.checkpoint.payload()+self.signature).hexdigest()
+
+    
+def checkpoint_bytes(anchor):
+    """Canonical portable bytes for independent protected checkpoint storage."""
+    if not isinstance(anchor,SignedCheckpoint):
+        raise ValueError("signed checkpoint required")
+    return _canonical({"checkpoint":anchor.checkpoint._body(),"signature":anchor.signature.hex()})
+
+
+def parse_checkpoint(data):
+    """Parse a bounded canonical envelope; signature and external pin still required."""
+    if type(data) is not bytes or not 1<=len(data)<=_MAX_BLOB:
+        raise RecoveryError("checkpoint envelope exceeds bound or is empty")
+    try:
+        obj=json.loads(data.decode("ascii"))
+        if type(obj) is not dict or set(obj)!={"checkpoint","signature"}:
+            raise ValueError("invalid checkpoint envelope")
+        body=obj["checkpoint"]
+        if type(body) is not dict or set(body)!={"version","ledger_id","sequence",
+                "previous_digest","observed_at","entries"}:
+            raise ValueError("invalid checkpoint fields")
+        if type(body["version"]) is not int or body["version"]!=1 or type(body["entries"]) is not list:
+            raise ValueError("unsupported checkpoint version or inventory")
+        checkpoint=LedgerCheckpoint(body["ledger_id"],body["sequence"],body["previous_digest"],
+            datetime.fromisoformat(body["observed_at"]),tuple(body["entries"]))
+        anchor=SignedCheckpoint(checkpoint,bytes.fromhex(obj["signature"]))
+        if checkpoint_bytes(anchor)!=data:
+            raise ValueError("noncanonical checkpoint envelope")
+        return anchor
+    except (ValueError,TypeError,AttributeError,OverflowError,RecursionError):
+        raise RecoveryError("invalid checkpoint envelope") from None
 
 
 def _snapshot(conn):
