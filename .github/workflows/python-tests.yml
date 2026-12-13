@@ -30,6 +30,9 @@ jobs:
       - name: Verify real pinned Guardian Ruff integration
         if: matrix.python-version == '3.13'
         run: bash scripts/guardian-install-ruff.sh
+      - name: Verify real pinned Bandit and Radon integration
+        if: matrix.python-version == '3.13'
+        run: bash scripts/guardian-install-security-metrics.sh
       - run: python -m compileall -q platform_core tests
 
   orchestration:
