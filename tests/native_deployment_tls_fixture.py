@@ -22,6 +22,13 @@ async def verify_native_deployment_tls(test,owner,dsn,roles,role_dsns,writer):
     test.assertEqual(params["host"],"127.0.0.1")
     endpoint=NativeEndpoint(params["host"],int(params["port"]))
     deployment=NativeDeployment(endpoint,{name:roles[name] for name in ("context","document")})
+    # The driver may populate hostaddr even when the original DSN does not.
+    # Confirm the negotiated peer, configured host and effective TLS mode.
+    with owner.transaction(read_only=True) as conn:
+        test.assertEqual(conn.info.host,params["host"])
+        test.assertEqual(conn.info.hostaddr,params["host"])
+        test.assertEqual(conn.info.get_parameters()["sslmode"],"verify-full")
+        endpoint.check(conn)
     test.assertEqual(deployment.verify_owner(owner)["schema_version"],18)
     test.assertTrue(deployment.verify_runtime()["verified"])
 

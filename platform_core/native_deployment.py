@@ -7,6 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import re
+import ipaddress
 from types import MappingProxyType
 
 from fastapi import FastAPI
@@ -52,8 +53,25 @@ class NativeEndpoint:
         params=conn.info.get_parameters()
         if (conn.info.host!=self.host or str(conn.info.port)!=str(self.port)
                 or params.get("sslmode")!="verify-full"
-                or params.get("hostaddr") or not params.get("sslrootcert")):
+                or not params.get("sslrootcert")):
             raise DeploymentError("pinned verify-full PostgreSQL endpoint required")
+        # Psycopg itself resolves hosts into hostaddr before connecting. The
+        # effective connection parameters cannot distinguish that from an
+        # operator-provided address. Do not confuse resolution with a bypass
+        # of verify-full, which still verifies the configured host identity.
+        address=params.get("hostaddr")
+        if address:
+            try:
+                resolved=ipaddress.ip_address(address)
+                peer=ipaddress.ip_address(conn.info.hostaddr)
+                try:
+                    literal=ipaddress.ip_address(self.host)
+                except ValueError:
+                    literal=None
+                if resolved!=peer or (literal is not None and resolved!=literal):
+                    raise ValueError("address mismatch")
+            except (ValueError,TypeError,AttributeError):
+                raise DeploymentError("PostgreSQL peer address mismatch") from None
         row=conn.execute("SELECT ssl,version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()").fetchone()
         if not row or row[0] is not True or row[1] not in ("TLSv1.2","TLSv1.3"):
             raise DeploymentError("verified PostgreSQL TLS session required")

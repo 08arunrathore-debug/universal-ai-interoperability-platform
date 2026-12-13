@@ -3,8 +3,13 @@
 This is an opt-in deployment gate, not a public production deployment.
 Configure dedicated PostgreSQL 15+ database and verified runtime role
 factories for each native listener. The operator explicitly selects a
-single host/port, TLS verify-full and trusted CA; do not use ambient
-multi-host failover or hostaddr bypass. Verify network restrictions,
+single host/port, TLS verify-full and trusted CA; do not supply ambient
+multi-host failover or hostaddr overrides in the trusted connection factory.
+Psycopg may populate hostaddr during resolution; post-connect inspection
+checks that it matches the connected peer and, for a literal IP endpoint,
+the configured IP. The original source of hostaddr cannot be inferred
+from effective libpq parameters. DNS and the trusted factory remain
+operator responsibilities; verify-full host identity is still mandatory. Verify network restrictions,
 certificate rotation, other schemas, database grants and trusted
 operator configuration separately.
 
