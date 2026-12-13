@@ -119,6 +119,33 @@ def _fingerprint(rows):
     return hashlib.sha256(json.dumps(encoded,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
 
 
+# PostgreSQL's dump/reparse cycle flattens this reviewed CHECK's nested
+# AND tree. Only these two exact deparsed forms of this specific constraint
+# are equivalent; all other definitions and catalog flags stay verbatim.
+_VECTOR_CHECK_NESTED = (
+    "CHECK ((((uai_persistence.vector_dims(embedding) >= 1) AND "
+    "(uai_persistence.vector_dims(embedding) <= 4096)) AND "
+    "(uai_persistence.vector_norm(embedding) > (0)::double precision)))"
+)
+_VECTOR_CHECK_FLAT = (
+    "CHECK (((uai_persistence.vector_dims(embedding) >= 1) AND "
+    "(uai_persistence.vector_dims(embedding) <= 4096) AND "
+    "(uai_persistence.vector_norm(embedding) > (0)::double precision)))"
+)
+
+
+def _schema_fingerprint(category, rows):
+    if category == "constraints":
+        rows = [
+            (*row[:-1], _VECTOR_CHECK_FLAT)
+            if tuple(row[:3]) == ("knowledge_vectors", "knowledge_vectors_embedding_check", "c")
+            and row[-1] == _VECTOR_CHECK_NESTED
+            else row
+            for row in rows
+        ]
+    return _fingerprint(rows)
+
+
 def _bounded(conn,query):
     rows=conn.execute("SELECT * FROM ("+query+") AS inventory LIMIT 20001").fetchall()
     if len(rows)>20000:
@@ -138,7 +165,7 @@ def _snapshot(database, *, reference):
                 raise RecoveryError("reference must be independently migrated and empty")
         else:
             _verify_fence(conn)
-        schema={name:_fingerprint(_bounded(conn,sql)) for name,sql in _SCHEMA.items()}
+        schema={name:_schema_fingerprint(name,_bounded(conn,sql)) for name,sql in _SCHEMA.items()}
         acl=_bounded(conn,_ACL)
         # Never expose raw catalog definitions or role names in the report.
         privileges={kind:_fingerprint([r for r in acl if r[0]==kind])
