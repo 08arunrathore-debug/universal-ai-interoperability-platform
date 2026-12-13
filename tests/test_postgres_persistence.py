@@ -973,12 +973,23 @@ class RealPostgresTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sealed=Path(tmp)/"fenced.enc"
             fenced=backup_fenced(restored,sealed,key,tools=tools,writers_fenced=True)
+            # Measure the actual CI recovery stages, without pretending the
+            # synthetic incident or database release is production service RTO.
+            from datetime import datetime, timezone
+            from hashlib import sha256
+            from platform_core.postgres_recovery_readiness import (
+                RecoveryObservation, RecoveryObjectives, EvidenceCheck, assess_recovery)
+            incident_at=datetime.now(timezone.utc)
+
             with self.assertRaises(RecoveryError):
                 restore_fenced(held,sealed,b"x"*32,tools=tools,isolated=True)
             with self.assertRaises(RecoveryError):
                 restore(held,sealed,key,tools=tools,isolated=True)
             self.assertEqual(SchemaMigrator(held).status()["version"],0)
+            restore_started_at=datetime.now(timezone.utc)
             result=restore_fenced(held,sealed,key,tools=tools,isolated=True)
+            held_verified_at=datetime.now(timezone.utc)
+
             self.assertEqual(result["manifest"],fenced)
             self.assertTrue(result["verified"])
             self.assertTrue(result["held"])
@@ -1019,6 +1030,8 @@ class RealPostgresTests(unittest.TestCase):
                     FROM uai_persistence.audit_events WHERE tenant_id='t' AND project_id='p'
                     ORDER BY seq""").fetchall()
             released=release_held(held,clone,fenced,key,fresh_evidence,**kwargs)
+            release_verified_at=datetime.now(timezone.utc)
+
             self.assertTrue(released["hold_removed"])
             self.assertEqual(released["newly_fenced_projects"],1)
             self.assertEqual(released["memberships_removed"],1)
@@ -1048,6 +1061,24 @@ class RealPostgresTests(unittest.TestCase):
             self.assertTrue(ContextRuntimeRole(held,"uai_ci_context").configure(execute=True)["executed"])
             third=backup_fenced(held,Path(tmp)/"third.enc",key,tools=tools,writers_fenced=True)
             self.assertNotEqual(third.fence_digest,fenced.fence_digest)
+            # No externally verified checkpoint or service health claim exists
+            # in this offline fixture. Those objectives must remain unknown.
+            observation=RecoveryObservation(
+                environment="ci",archive_digest=sha256(sealed.read_bytes()).hexdigest(),
+                manifest_digest=fenced.platform.digest,source_database=restored.target.database,
+                target_database=held.target.database,operator="ci-operator",reviewer="ci-fixture-reviewer",
+                incident_at=incident_at,restore_started_at=restore_started_at,
+                held_verified_at=held_verified_at,release_verified_at=release_verified_at,
+                evidence=(EvidenceCheck("archive_authentication",True,fenced.fence_digest),))
+            readiness=assess_recovery(observation,RecoveryObjectives(300,60))
+            metrics=readiness["metrics"]
+            self.assertGreaterEqual(metrics["restore_to_verified_hold_seconds"],0)
+            self.assertGreaterEqual(metrics["incident_to_verified_release_seconds"],0)
+            self.assertIsNone(metrics["observed_rto_seconds"])
+            self.assertIsNone(metrics["observed_rpo_seconds"])
+            self.assertFalse(readiness["eligible_for_independent_acceptance_review"])
+            self.assertFalse(readiness["activation_allowed"])
+            print("Native PostgreSQL CI recovery stage observations:",metrics)
             print("Native PostgreSQL fresh-evidence held restore release and expanded replay fences verified")
             self._recovery_failure_drill(dsn,tools,sealed,fenced,key,clone,
                                          restored.target.database,fresh_evidence)
