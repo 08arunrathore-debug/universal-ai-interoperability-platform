@@ -700,6 +700,71 @@ class RealPostgresTests(unittest.TestCase):
         self.assertEqual(verify_manifest(database, manifest, key=key), manifest)
 
 
+        # Only the dedicated hosted PostgreSQL fixture has this pinned Docker
+        # container. No database creation against caller-supplied environments.
+        if not live and os.environ.get("GITHUB_ACTIONS") == "true":
+            self._backup_roundtrip(database, dsn)
+
+    def _backup_roundtrip(self, database, dsn):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        import psycopg
+        from psycopg.conninfo import make_conninfo
+        from platform_core.postgres_backup import backup, restore
+        from platform_core.recovery import RecoveryError
+
+        self.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
+        # Both databases are in the same disposable container. No runtime
+        # role gets CONNECT to the restored database.
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE DATABASE uai_ci_recovery TEMPLATE template0")
+            conn.execute("REVOKE CONNECT ON DATABASE uai_ci_recovery FROM PUBLIC")
+        restored = PostgresDatabase(PostgresTarget("uai_ci_recovery", "uai_ci_owner"),
+            lambda: psycopg.connect(make_conninfo(dsn, dbname="uai_ci_recovery"), autocommit=True))
+
+        class ContainerTools:
+            # Use the exact server image's PostgreSQL clients and Unix socket.
+            # The archive is streamed through a private host file, not copied
+            # into the container or emitted to CI logs.
+            def dump(self, target, archive, version):
+                assert version == 18
+                with archive.open("wb") as output:
+                    subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
+                        "--no-password", "--username="+target.role, "--dbname="+target.database,
+                        "--format=custom", "--schema=uai_persistence", "--extension=vector",
+                        "--no-owner", "--no-privileges", "--no-tablespaces"],
+                        stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+            def restore(self, target, archive):
+                with archive.open("rb") as source:
+                    subprocess.run(["docker", "exec", "-i", "uai-postgres-ci", "pg_restore",
+                        "--no-password", "--username="+target.role, "--dbname="+target.database,
+                        "--single-transaction", "--exit-on-error", "--no-owner",
+                        "--no-privileges", "--no-tablespaces"],
+                        stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        check=True, timeout=60)
+
+        tools = ContainerTools()
+        with tempfile.TemporaryDirectory() as tmp:
+            sealed = Path(tmp)/"postgres.enc"
+            key = os.urandom(32)
+            manifest = backup(database, sealed, key, expected_version=18,
+                              tools=tools, writers_fenced=True)
+            with self.assertRaises(RecoveryError):
+                restore(restored, sealed, b"x"*32, tools=tools, isolated=True)
+            self.assertEqual(SchemaMigrator(restored).status()["version"], 0)
+            self.assertEqual(restore(restored, sealed, key, tools=tools, isolated=True), manifest)
+            self.assertEqual(SchemaMigrator(restored).status()["version"], 18)
+            with restored.transaction(read_only=True) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0], 1)
+                self.assertFalse(conn.execute(
+                    "SELECT pg_catalog.has_database_privilege('uai_ci_context',current_database(),'CONNECT')"
+                ).fetchone()[0])
+            with self.assertRaises(RecoveryError):
+                restore(restored, sealed, key, tools=tools, isolated=True)
+            print("Native PostgreSQL encrypted dump/restore and logical manifest verified")
+
+
 class RecoveryFixtureConnection(Connection):
     def execute(self, sql, params=()):
         if " AS row_digest FROM " in sql:
