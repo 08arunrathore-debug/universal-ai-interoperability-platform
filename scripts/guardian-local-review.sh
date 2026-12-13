@@ -4,7 +4,13 @@ set -euo pipefail
 dir="$(mktemp -d "$RUNNER_TEMP/guardian-ollama.XXXXXX")"
 export OLLAMA_MODELS="$dir/models"
 server=''
+setup_complete=0
 cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [[ "$rc" != 0 && "$setup_complete" == 0 ]]; then
+    python scripts/pr_guardian.py setup-failed || true
+  fi
   if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
   rm -rf "$dir"
 }
@@ -25,4 +31,5 @@ done
 test "$ready" = 1
 env -u GH_TOKEN -u GITHUB_TOKEN "$binary" pull llama3.2:latest >/dev/null 2>&1
 # Python independently verifies the pinned model digest before review.
+setup_complete=1
 python scripts/pr_guardian.py review
