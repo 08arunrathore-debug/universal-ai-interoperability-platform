@@ -80,8 +80,11 @@ CONNECT, provision runtime roles, or activate production.
 Single-use protection applies to the authoritative ledger on intact
 transactional storage. A malicious filesystem administrator, copied or
 rolled-back ledger, or split-brain operator deployment can defeat it.
-The API does not implement external anti-rollback anchoring, distributed
-consensus, an append-only remote audit service or OS-level access control.
+Use the optional signed checkpoint guard in
+[recovery-ledger-checkpoints.md](recovery-ledger-checkpoints.md) to detect
+rollback against an independently maintained latest pin. An actual external
+witness, distributed consensus and OS-level access control remain outside
+this API.
 Do not restore this ledger from an older platform backup or create a
 replacement ledger to recover an uncertain outcome. Keep it independently
 backed up and reconcile with an independently protected audit history
