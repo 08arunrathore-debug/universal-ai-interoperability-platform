@@ -2,7 +2,6 @@
 
 Only GitHub API data is read from PR heads; never import or execute PR code.
 """
-import ast
 import base64
 import json
 import os
@@ -11,6 +10,11 @@ import re
 import sys
 import urllib.request
 import urllib.parse
+
+if __package__:
+    from .pr_guardian_quality import new_python_issues, patch_secrets
+else:
+    from pr_guardian_quality import new_python_issues, patch_secrets
 
 REQUIRED = {
     "Python checks": {"test (3.11)", "test (3.12)", "test (3.13)", "test (3.14)",
@@ -159,12 +163,25 @@ def source_text(gh,path,sha):
 
 
 def static_checks(gh,pr,files):
+    findings=[]
     for f in files:
-        if f["filename"].endswith(".py") and f["status"]!="removed":
+        findings.extend(i.report(f["filename"]) for i in patch_secrets(f["patch"]))
+    # Do not send suspected credentials into model context.
+    if any(f["severity"]=="critical" for f in findings):
+        return findings
+    for f in files:
+        path=f["filename"]
+        if path.endswith(".py") and f["status"]!="removed":
             try:
-                ast.parse(source_text(gh,f["filename"],pr["head"]["sha"]))
-            except SyntaxError:
-                raise Blocked("Python syntax validation failed") from None
+                before="" if f["status"]=="added" else source_text(gh,path,pr["base"]["sha"])
+                after=source_text(gh,path,pr["head"]["sha"])
+                findings.extend(i.report(path) for i in new_python_issues(
+                    before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
+            except (SyntaxError,ValueError):
+                raise Blocked("Python syntax or source analysis failed") from None
+    if len(findings)>100:
+        raise Blocked("deterministic finding inventory exceeds bound")
+    return findings
 
 
 def evidence_line(patch,evidence):
@@ -200,7 +217,7 @@ def validate_review(value, path, patch):
                            ("evidence","explanation","suggestion"))
                 or f["evidence"] not in patch):
             raise Blocked("AI review finding is not grounded in the patch")
-        findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),**f})
+        findings.append({"path":path,"line":evidence_line(patch,f["evidence"]),"origin":"AI",**f})
     uncertain=any(v!="pass" for v in value["checks"].values())
     return findings,uncertain
 
@@ -251,7 +268,7 @@ def report(gh,pr,problems,findings,passed):
     lines+=["- "+safe(p) for p in problems]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
-                "Location: "+safe(f["line"]),
+                "Location: "+safe(f["line"])+" · Source: "+safe(f.get("origin","AI")),
                 "Finding: "+safe(f["explanation"]),
                 "Suggestion: "+safe(f["suggestion"])]
     lines+=["","AI review is advisory evidence, not proof of correctness. Existing CI and protected branch rules remain authoritative."]
@@ -280,12 +297,18 @@ def review(gh,number):
             if any(f["filename"].endswith(".py") and not f["filename"].startswith("tests/") for f in files) and not any(
                     f["filename"].startswith("tests/") for f in files):
                 problems.append("Python implementation changed without accompanying test changes; manual review required.")
-            static_checks(gh,pr,files)
-            findings,uncertain=ai_review(gh,pr,files)
-            if uncertain:
-                problems.append("At least one review category is uncertain or has concerns.")
+            findings.extend(static_checks(gh,pr,files))
             if any(f["severity"] in ("critical","high","medium") for f in findings):
-                problems.append("Blocking AI findings require review and correction.")
+                problems.append("Blocking deterministic findings require review and correction.")
+            if any(f["severity"]=="critical" for f in findings):
+                problems.append("AI review withheld because a credential pattern was detected.")
+            else:
+                ai_findings,uncertain=ai_review(gh,pr,files)
+                findings.extend(ai_findings)
+                if uncertain:
+                    problems.append("At least one review category is uncertain or has concerns.")
+                if any(f["severity"] in ("critical","high","medium") for f in ai_findings):
+                    problems.append("Blocking AI findings require review and correction.")
         except Exception:
             problems.append("Automated review incomplete or unavailable; manual review required.")
     passed=not problems
