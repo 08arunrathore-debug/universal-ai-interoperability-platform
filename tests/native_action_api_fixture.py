@@ -127,14 +127,20 @@ async def verify_native_action_api(test,database,roles,writer,reviewer,worker):
             claims["scope"]=scopes
             test.assertEqual(provider.calls,0)
             result=await call(w,"POST",path+"/run",200,run)
-            test.assertEqual(result["result"],{"number":17})
+            expected={"number":17,"operation":"create_issue","repository":"owner/repo",
+                      "url":"https://github.com/owner/repo/issues/17","trust_level":"untrusted"}
+            test.assertEqual(result["result"],expected)
+            test.assertEqual(result["trust_level"],"untrusted")
             test.assertEqual(result["status"],"completed")
             await call(w,"POST",path+"/run",409,run)
             test.assertEqual(provider.calls,1)
             test.assertEqual(len(effects),1)
             claims["sub"]="reviewer"
             await call(w,"GET",path,403)
-            test.assertEqual((await call(h,"GET",path,200))["result"],{"number":17})
+            persisted=await call(h,"GET",path,200)
+            test.assertEqual(persisted["result"],expected)
+            test.assertEqual(persisted["trust_level"],"untrusted")
+            test.assertEqual(persisted["status"],"completed")
             await call(h,"POST",path+"/recover",409,{"consent":True})
             await call(h,"POST",path+"/reconcile",409,{"consent":True,"finding":"reported_applied","evidence":"fixture"})
 
