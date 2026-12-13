@@ -866,6 +866,22 @@ class RealPostgresTests(unittest.TestCase):
         self.assertEqual(clean["schema_drift"], [])
         self.assertEqual(clean["privilege_drift"], [])
         self.assertTrue(clean["reconciled"])
+        # A real semantic constraint change must still be flagged.
+        with restored.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.knowledge_vectors DROP CONSTRAINT knowledge_vectors_embedding_check")
+            conn.execute("""ALTER TABLE uai_persistence.knowledge_vectors
+                ADD CONSTRAINT knowledge_vectors_embedding_check CHECK(
+                uai_persistence.vector_dims(embedding) BETWEEN 1 AND 4097
+                AND uai_persistence.vector_norm(embedding)>0)""")
+        self.assertIn("constraints",reconcile(restored,clone,isolated=True)["schema_drift"])
+        with restored.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.knowledge_vectors DROP CONSTRAINT knowledge_vectors_embedding_check")
+            conn.execute("""ALTER TABLE uai_persistence.knowledge_vectors
+                ADD CONSTRAINT knowledge_vectors_embedding_check CHECK(
+                uai_persistence.vector_dims(embedding) BETWEEN 1 AND 4096
+                AND uai_persistence.vector_norm(embedding)>0)""")
+        self.assertTrue(reconcile(restored,clone,isolated=True)["reconciled"])
+
         # Inject independent schema, sequence and column privilege drift on
         # the disposable restore only. Reconciliation itself must not repair.
         with restored.transaction() as conn:
