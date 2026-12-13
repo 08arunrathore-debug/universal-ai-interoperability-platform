@@ -18,6 +18,7 @@ from .postgres_recovery_verification import capture_manifest, verify_manifest, R
 from .recovery import RecoveryError, _destination, _publish
 
 _MAGIC = b"UAIPPG01"
+_MAGIC_V2 = b"UAIPPG02"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -80,13 +81,19 @@ class PostgresArchiveTools:
                                *extension, "--no-owner", "--no-privileges", "--no-tablespaces",
                                "--file=" + str(archive)], target)
 
+    def dump_fenced(self, target, archive):
+        self._run(self._dump, ["--format=custom", "--schema=uai_persistence",
+                               "--schema=uai_recovery_fence", "--extension=vector",
+                               "--no-owner", "--no-privileges", "--no-tablespaces",
+                               "--file=" + str(archive)], target)
+
     def restore(self, target, archive):
         self._run(self._restore, ["--single-transaction", "--exit-on-error",
                                   "--no-owner", "--no-privileges", "--no-tablespaces",
                                   str(archive)], target)
 
 
-def _seal(archive, output, metadata, key):
+def _seal(archive, output, metadata, key, *, magic=_MAGIC):
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     archive = _existing_private_path(archive)
     size = archive.stat().st_size
@@ -95,8 +102,8 @@ def _seal(archive, output, metadata, key):
     meta = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("ascii")
     if not 1 <= len(meta) <= _META_MAX:
         raise RecoveryError("invalid backup metadata")
-    header = _MAGIC + os.urandom(12)
-    enc = Cipher(algorithms.AES(key), modes.GCM(header[len(_MAGIC):])).encryptor()
+    header = magic + os.urandom(12)
+    enc = Cipher(algorithms.AES(key), modes.GCM(header[len(magic):])).encryptor()
     enc.authenticate_additional_data(header)
     with archive.open("rb") as source, output.open("wb") as sealed:
         if source.read(5) != b"PGDMP":
@@ -117,7 +124,7 @@ def _seal(archive, output, metadata, key):
         sealed.write(enc.tag)
 
 
-def _open_archive(source, plain, archive, key):
+def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     size = source.stat().st_size
@@ -125,12 +132,12 @@ def _open_archive(source, plain, archive, key):
         raise RecoveryError("invalid encrypted archive size")
     with source.open("rb") as encrypted, plain.open("wb") as out:
         header = encrypted.read(_HEADER_SIZE)
-        if len(header) != _HEADER_SIZE or not header.startswith(_MAGIC):
+        if len(header) != _HEADER_SIZE or not header.startswith(magic):
             raise RecoveryError("unsupported PostgreSQL backup format")
         encrypted.seek(-16, os.SEEK_END)
         tag = encrypted.read(16)
         encrypted.seek(_HEADER_SIZE)
-        dec = Cipher(algorithms.AES(key), modes.GCM(header[len(_MAGIC):], tag)).decryptor()
+        dec = Cipher(algorithms.AES(key), modes.GCM(header[len(magic):], tag)).decryptor()
         dec.authenticate_additional_data(header)
         remaining = size - _HEADER_SIZE - 16
         try:
@@ -149,13 +156,20 @@ def _open_archive(source, plain, archive, key):
         if not 1 <= length <= _META_MAX:
             raise RecoveryError("invalid backup metadata")
         meta = json.loads(verified.read(length))
-        if (type(meta) is not dict or set(meta) != {"source", "version", "major", "digest"}
+        fields = {"source", "version", "major", "digest"}
+        if magic == _MAGIC_V2:
+            fields.add("fence_digest")
+        if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
                 or type(meta["version"]) is not int or type(meta["major"]) is not int
                 or not isinstance(meta["digest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", meta["digest"])):
             raise RecoveryError("invalid backup metadata")
+        if magic == _MAGIC_V2 and (meta["version"] != 18
+                or not isinstance(meta["fence_digest"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", meta["fence_digest"])):
+            raise RecoveryError("invalid fence-aware backup metadata")
         first = verified.read(5)
         if first != b"PGDMP":
             raise RecoveryError("invalid custom archive")
@@ -183,8 +197,10 @@ def _check_isolated_connection(conn, major, *, require_empty):
     ).fetchone()
     if not owner_only or owner_only[0] is not True:
         raise RecoveryError("restore target requires owner-only direct CONNECT privileges")
-    if require_empty and conn.execute("SELECT pg_catalog.to_regnamespace('uai_persistence')").fetchone()[0] is not None:
-        raise RecoveryError("restore target already contains platform schema")
+    if require_empty:
+        for schema in ("uai_persistence", "uai_recovery_fence", "uai_recovery_hold"):
+            if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()[0] is not None:
+                raise RecoveryError("restore target already contains platform or recovery schema")
     if conn.execute(
         "SELECT count(*) FROM pg_catalog.pg_stat_activity"
         " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
