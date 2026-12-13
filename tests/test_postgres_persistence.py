@@ -445,6 +445,7 @@ class RealPostgresTests(unittest.TestCase):
         with database.transaction() as conn:
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','p','writer','writer'),('t','p','viewer','viewer')")
         roles={}
+        role_dsns={}
         for name,profile in (
             ("context",ContextRuntimeRole),("registry",RegistryRuntimeRole),
             ("knowledge",KnowledgeRuntimeRole),("promotion",PromotionRuntimeRole),
@@ -462,6 +463,7 @@ class RealPostgresTests(unittest.TestCase):
             self.assertTrue(grants.configure(execute=True)["verified"])
             self.assertTrue(grants.configure()["verified"])
             runtime_dsn=make_conninfo(dsn,user=role,password=password)
+            role_dsns[name]=runtime_dsn
             roles[name]=PostgresDatabase(PostgresTarget(target.database,role),
                 lambda value=runtime_dsn:psycopg.connect(value,autocommit=True))
         writer,viewer=Principal("t","writer"),Principal("t","viewer")
@@ -712,6 +714,107 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
             asyncio.run(self._native_discovery_ingestion_checks(database,roles,writer,reviewer,worker,second["task_id"],task["task_id"]))
             asyncio.run(self._native_organization_http_checks(database,roles,writer,reviewer))
+            asyncio.run(self._native_mcp_stdio_checks(database,roles,role_dsns,writer,reviewer))
+
+    async def _native_mcp_stdio_checks(self,database,roles,role_dsns,writer,reviewer):
+        import json
+        import sys
+        from pathlib import Path
+        from mcp import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+        from platform_core.context_store import Principal
+        from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
+
+        project="mcp-native"
+        service=Principal("t","mcp-service")
+        with database.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
+            for user,role in ((writer.user_id,"writer"),(reviewer.user_id,"viewer"),(service.user_id,"writer")):
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,%s)",(project,user,role))
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('t',%s,2,'service')",(service.user_id,))
+            conn.execute("INSERT INTO uai_persistence.applications VALUES ('t',%s,'mcp-app','MCP fixture','codex','stdio','enabled','writer','now')",(project,))
+        admin=KnowledgeNamespaceAdmin(database)
+        shared=admin.provision("t",project,classification="internal")
+        private=admin.provision("t",project,classification="internal",
+                                application_id="mcp-app",service_principal=service.user_id)
+        for actor,role in ((writer,"writer"),(reviewer,"viewer"),(service,"writer")):
+            admin.set_grant("t",project,shared,actor.user_id,role,expected_revision=0)
+
+        def params(actor,subject_type):
+            # Test-only process configuration. No passwords in argv or logs.
+            config={"tenant":actor.tenant_id,"user":actor.user_id,"project":project,
+                    "subject_type":subject_type,"roles":{
+                        name:{"database":roles[name].target.database,"role":roles[name].target.role,
+                              "dsn":role_dsns[name]} for name in ("context","document","knowledge","promotion")}}
+            return StdioServerParameters(command=sys.executable,
+                args=[str(Path(__file__).with_name("native_mcp_stdio_fixture.py"))],
+                cwd=Path(__file__).resolve().parents[1],
+                env={"UAI_NATIVE_MCP_TEST_CONFIG":json.dumps(config),
+                     "PYTHONPATH":str(Path(__file__).resolve().parents[1])})
+        async def call(client,name,args):
+            result=await client.call_tool(name,args)
+            self.assertFalse(result.isError,result.content)
+            return result.structuredContent
+
+        async with stdio_client(params(writer,"human")) as (read,write):
+            async with ClientSession(read,write) as client:
+                await client.initialize()
+                tools=await client.list_tools()
+                names={tool.name for tool in tools.tools}
+                self.assertNotIn("knowledge_promote_request",names)
+                for tool in tools.tools:
+                    self.assertTrue({"tenant","user","project","principal","project_id"}.isdisjoint(
+                        tool.inputSchema.get("properties",{})))
+                first=await call(client,"context_publish",{"summary":"Native MCP exchange","content":"first revision"})
+                cid=first["context_id"]
+                await call(client,"context_publish",{"summary":"Native MCP exchange","content":"second revision",
+                    "context_id":cid,"expected_version":1})
+                self.assertTrue((await client.call_tool("context_publish",{"summary":"stale","content":"stale",
+                    "context_id":cid,"expected_version":1})).isError)
+                artifact=await call(client,"artifact_publish",{"title":"MCP bytes","content_base64":"aGVsbG8="})
+                handoff=await call(client,"handoff_create",{"summary":"MCP handoff","instructions":"Review pinned input",
+                    "context_refs":[{"context_id":cid,"version":1}]})
+                item=await call(client,"knowledge_publish",{"namespace_id":shared,"title":"MCP knowledge",
+                    "content":"shared content","request_key":"mcp-native-shared"})
+                self.assertTrue((await client.call_tool("knowledge_get",{"namespace_id":private,
+                    "knowledge_id":item["knowledge_id"]})).isError)
+        # Separate actual SDK client and server process, same native persisted data.
+        async with stdio_client(params(reviewer,"human")) as (read,write):
+            async with ClientSession(read,write) as client:
+                await client.initialize()
+                self.assertEqual((await call(client,"context_get",{"context_id":cid,"version":1}))["content"],"first revision")
+                self.assertEqual((await call(client,"context_get",{"context_id":cid}))["content"],"second revision")
+                self.assertEqual((await call(client,"artifact_get",{"artifact_id":artifact["artifact_id"]}))["content_base64"],"aGVsbG8=")
+                self.assertEqual((await call(client,"handoff_get",{"handoff_id":handoff["handoff_id"]}))["context_refs"],
+                    [{"context_id":cid,"version":1}])
+                self.assertEqual((await call(client,"knowledge_get",{"namespace_id":shared,
+                    "knowledge_id":item["knowledge_id"]}))["content"],"shared content")
+                self.assertTrue((await client.call_tool("context_publish",{"summary":"denied","content":"viewer"})).isError)
+                with database.transaction() as conn:
+                    conn.execute("DELETE FROM uai_persistence.memberships WHERE tenant_id='t' AND project_id=%s AND user_id=%s",
+                                 (project,reviewer.user_id))
+                self.assertTrue((await client.call_tool("context_get",{"context_id":cid})).isError)
+        async with stdio_client(params(service,"service")) as (read,write):
+            async with ClientSession(read,write) as client:
+                await client.initialize()
+                self.assertEqual({row["namespace_id"] for row in (await call(client,"knowledge_namespaces",{}))["items"]},
+                                 {shared,private})
+                private_item=await call(client,"knowledge_publish",{"namespace_id":private,"title":"MCP private",
+                    "content":"private body","request_key":"mcp-native-private"})
+                pending=await call(client,"knowledge_promote_request",{"source_namespace":private,
+                    "knowledge_id":private_item["knowledge_id"],"source_version":1,"target_namespace":shared,
+                    "request_key":"mcp-native-promotion"})
+                self.assertEqual(pending["status"],"pending")
+                self.assertTrue((await client.call_tool("knowledge_get",{"namespace_id":shared,
+                    "knowledge_id":pending["promotion_id"]})).isError)
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id=%s AND application_id='mcp-app'",(project,))
+                self.assertTrue((await client.call_tool("knowledge_get",{"namespace_id":private,
+                    "knowledge_id":private_item["knowledge_id"]})).isError)
+                with database.transaction() as conn:
+                    conn.execute("INSERT INTO uai_persistence.principal_suspensions (tenant_id,user_id,event_id,created_at) VALUES ('t',%s,'mcp-fixture-suspension','2026-12-13T00:00:00+00:00')",(service.user_id,))
+                self.assertTrue((await client.call_tool("context_get",{"context_id":cid})).isError)
+        print("Native PostgreSQL independent SDK stdio processes: contexts, artifacts, handoffs, private/shared knowledge and live revocation verified")
 
     async def _native_organization_http_checks(self,database,roles,writer,reviewer):
         import json
