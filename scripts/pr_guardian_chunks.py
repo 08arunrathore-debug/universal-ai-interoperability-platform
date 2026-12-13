@@ -22,14 +22,16 @@ def _finish_hunk(lines,start,limit):
     """Split one hunk only at whole lines; regenerate exact coordinates."""
     old,new=start
     result=[]; group=[]; group_start=(old,new); size=0
-    for line in lines:
+    for index,line in enumerate(lines):
         width=len(line.encode("utf-8"))+1
+        if index+1<len(lines) and lines[index+1].startswith("\\"):
+            width+=len(lines[index+1].encode("utf-8"))+1
         if width>limit-80:
             raise PatchError("single diff line exceeds chunk budget")
-        if group and size+width>limit-80:
+        if group and not line.startswith("\\") and size+width>limit-80:
             result.append(_header(*group_start,group)+"\n"+"\n".join(group))
             group=[]; group_start=(old,new); size=0
-        group.append(line); size+=width
+        group.append(line); size+=len(line.encode("utf-8"))+1
         old+=line[0] in " -"
         new+=line[0] in " +"
     if group:
