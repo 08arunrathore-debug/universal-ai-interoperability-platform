@@ -14,12 +14,28 @@ import re
 import sys
 from uuid import uuid4
 
-from .content_policy import check_content
+from .content_policy import ContentRejected, check_content
 from .context_store import ContextStore, NotFound, _identifier, _text
 
 
 class GatewayUnavailable(Exception):
     """The configured model could not produce a bounded text response."""
+
+
+def _completion_id():
+    """Generate a UUID compatible with strict downstream DLP scanning.
+
+    Only system-generated metadata is resampled; user and model content is
+    never changed or exempted. Keep the UUID format and bounded failure path.
+    """
+    for _ in range(16):
+        candidate = str(uuid4())
+        try:
+            check_content(candidate, personal_data=True)
+        except ContentRejected:
+            continue
+        return candidate
+    raise GatewayUnavailable("Completion identifier generation unavailable")
 
 
 @dataclass(frozen=True)
@@ -204,7 +220,7 @@ class ModelGateway:
         if usage is not None and (not isinstance(usage, dict) or set(usage) != {"prompt_tokens", "completion_tokens"}
                 or any(type(value) is not int or not 0 <= value <= 10**9 for value in usage.values())):
             raise GatewayUnavailable("Invalid model usage")
-        completion_id = str(uuid4())
+        completion_id = _completion_id()
         response = {"completion_id":completion_id, "model_id":model_id, "text":text, "usage":usage,
                     "billing_status":"not_accounted", "trust_level":"untrusted"}
         if len(json.dumps(response, ensure_ascii=False).encode()) > 512 * 1024:

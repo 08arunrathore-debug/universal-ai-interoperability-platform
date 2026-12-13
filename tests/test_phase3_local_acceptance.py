@@ -5,6 +5,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+from uuid import UUID
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -14,7 +16,7 @@ from platform_core.access_policy import AccessPolicy
 from platform_core.agent_registry import AgentRegistry
 from platform_core.approved_actions import ApprovedActions
 from platform_core.connectors import GitHubConnector
-from platform_core.content_policy import ContentRejected
+from platform_core.content_policy import ContentRejected, check_content
 from platform_core.context_store import AccessDenied,ContextStore,Principal
 from platform_core.credential_broker import CredentialBroker,BrokeredConnector
 from platform_core.deprovisioning import Deprovisioner
@@ -59,8 +61,18 @@ class Phase3LocalAcceptance(unittest.IsolatedAsyncioTestCase):
                 async def complete(self,*args): return {'text':'Reviewed issue plan','usage':None}
             task=tasks.submit(worker,'project','planner','Prepare an issue plan','plan',['plan'],[])
             identifier=task['envelope']['task_id']; tasks.decide(worker,'project',identifier,True,expected_revision=1)
-            result=await LocalTaskRunner(tasks,ModelGateway(models,client=Model())).run(worker,'project',identifier,expected_revision=2)
-            self.assertEqual(result['envelope']['status'],'completed')
+            # A valid random UUID can contain a Luhn-valid numeric substring.
+            # Reproduce the intermittent DLP failure deterministically.
+            collision=UUID('abcdefab-0014-4123-8123-1abcdefabcde')
+            clean=UUID('abcdefab-cdef-4abc-8def-abcdefabcdef')
+            with self.assertRaisesRegex(ContentRejected,'payment-card'):
+                check_content(str(collision),personal_data=True)
+            check_content(str(clean),personal_data=True)
+            with patch('platform_core.model_gateway.uuid4',side_effect=[collision,clean]) as identifiers:
+                result=await LocalTaskRunner(tasks,ModelGateway(models,client=Model())).run(worker,'project',identifier,expected_revision=2)
+            self.assertEqual(identifiers.call_count,2)
+            self.assertEqual(result['envelope']['status'],'completed',result['result'])
+            self.assertEqual(result['result']['completion_id'],str(clean))
             def vault(request):
                 if request.url.path.endswith('/login'):
                     return httpx.Response(200,json={'auth':{'client_token':'fixture-private-vault-token','lease_duration':100,'renewable':True}})

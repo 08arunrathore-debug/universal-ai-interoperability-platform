@@ -184,6 +184,10 @@ class ContextRuntimeRole:
             with self.database.transaction(read_only=not execute, migration=execute) as conn:
                 if execute:
                     conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+                if execute:
+                    hold = conn.execute("SELECT pg_catalog.to_regnamespace(%s)", ("uai_recovery_hold",)).fetchone()
+                    if not hold or hold[0] is not None:
+                        raise RuntimeRoleError("offline restore hold prevents runtime grants")
                 if execute and conn.execute(
                         "SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
                         ("recovery.quarantined",)).fetchone():

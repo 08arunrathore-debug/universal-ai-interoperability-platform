@@ -28,6 +28,7 @@ class Fixture:
         self.fail = False
         self.flags = []
         self.quarantined = False
+        self.held = False
 
     @contextmanager
     def transaction(self, **flags):
@@ -41,6 +42,8 @@ class Fixture:
 
     def execute(self, sql, params=()):
         self.calls.append((sql, params))
+        if "to_regnamespace" in sql and params == ("uai_recovery_hold",):
+            return Result([("uai_recovery_hold" if self.held else None,)])
         if "FROM uai_persistence.audit_events WHERE operation=" in sql:
             return Result([(1,)] if self.quarantined else [])
         if "FROM pg_catalog.pg_roles" in sql:
@@ -94,6 +97,12 @@ class RuntimeRoleTests(unittest.TestCase):
         self.fixture.quarantined = True
         self.assertFalse(self.role.configure()["verified"])
         with self.assertRaisesRegex(RuntimeRoleError,"quarantined"):
+            self.role.configure(execute=True)
+        self.assertFalse(self.fixture.grants)
+
+    def test_restore_hold_refuses_grants_even_without_quarantine_marker(self):
+        self.fixture.held = True
+        with self.assertRaisesRegex(RuntimeRoleError,"offline restore hold"):
             self.role.configure(execute=True)
         self.assertFalse(self.fixture.grants)
 
