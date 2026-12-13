@@ -843,6 +843,18 @@ class RealPostgresTests(unittest.TestCase):
         with clone.transaction() as conn:
             conn.execute("DELETE FROM uai_persistence.projects WHERE tenant_id='rehearsal-ci'")
         initial = reconcile(restored, clone, isolated=True)
+        if initial["schema_drift"]:
+            # Safe diagnostic: these are generated disposable fixture catalogs,
+            # not production data or credentials. Keep the comparison strict.
+            from platform_core.postgres_recovery_reconciliation import _SCHEMA
+            from collections import Counter
+            for category in initial["schema_drift"]:
+                with clone.transaction(read_only=True) as conn:
+                    expected = Counter(conn.execute(_SCHEMA[category]).fetchall())
+                with restored.transaction(read_only=True) as conn:
+                    observed = Counter(conn.execute(_SCHEMA[category]).fetchall())
+                print("Reference-only",category,repr(expected-observed),flush=True)
+                print("Restore-only",category,repr(observed-expected),flush=True)
         self.assertEqual(initial["schema_drift"], [])
         self.assertTrue(initial["sequence_safe"])
         self.assertFalse(initial["activation_allowed"])
