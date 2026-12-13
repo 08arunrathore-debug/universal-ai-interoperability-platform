@@ -31,6 +31,16 @@ _SECRET = (
 )
 
 
+def contains_secret(value):
+    return any(pattern.search(value) for pattern in _SECRET)
+
+
+def redact_secrets(value):
+    for pattern in _SECRET:
+        value=pattern.sub("[credential redacted]",value)
+    return value
+
+
 def patch_secrets(patch):
     """Only added lines; no context or removed secret echoed back."""
     line=0
@@ -42,7 +52,7 @@ def patch_secrets(patch):
                 raise ValueError("invalid patch hunk")
             line=int(match.group(1))
         elif text.startswith("+") and line:
-            if any(pattern.search(text[1:]) for pattern in _SECRET):
+            if contains_secret(text[1:]):
                 results.append(Issue("SEC001","critical",line,
                     "Added text resembles a credential or private key.",
                     "Remove the value, use a secret reference and rotate any exposed credential.",
