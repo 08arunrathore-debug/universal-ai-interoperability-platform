@@ -63,7 +63,7 @@ class Phase3LocalAcceptance(unittest.IsolatedAsyncioTestCase):
             identifier=task['envelope']['task_id']; tasks.decide(worker,'project',identifier,True,expected_revision=1)
             # A valid random UUID can contain a Luhn-valid numeric substring.
             # Reproduce the intermittent DLP failure deterministically.
-            collision=UUID('44a7d1d1-7cf5-4017-9436-6984e3b44cfd')
+            collision=UUID('abcdefab-0014-4123-8123-1abcdefabcde')
             clean=UUID('abcdefab-cdef-4abc-8def-abcdefabcdef')
             with self.assertRaisesRegex(ContentRejected,'payment-card'):
                 check_content(str(collision),personal_data=True)
