@@ -1,8 +1,21 @@
 # ArunLabs PR Guardian
 
-## What is installed
+## Temporary suspension
 
-The trusted-main Actions workflow `ArunLabs PR Guardian` reacts to completion of
+The automated Guardian reviewer, PR comments and merge controller are paused.
+The full workflow, including the Bandit and Radon setup changes, is retained
+as an inactive template at `.github/review/arunlabs-pr-guardian.workflow.yml`.
+GitHub Actions does not run this file from that location. Reinstallation must
+be independently reviewed and must re-verify branch rules and credentials.
+Normal Python, dependency and live integration CI remains active, including
+the real Ruff, Bandit and Radon smoke tests. No existing CI gates are removed.
+If an administrator previously required the Guardian status in a ruleset,
+that individual requirement must be removed or replaced before the pause;
+all other required checks and review rules should remain in force.
+
+## What is installed (when reactivated)
+
+When reactivated, the trusted-main Actions workflow `ArunLabs PR Guardian` reacts to completion of
 the three existing PR CI workflows and can also be dispatched manually for
 one PR. It checks the latest exact-head workflow/job inventory (14 jobs), rejects
 skipped or failed required jobs, and reports a single updated PR comment.
