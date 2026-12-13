@@ -75,10 +75,10 @@ jobs:
         run: bash scripts/guardian-local-review.sh
 
   merge:
-    # Explicit repo opt-in plus per-PR guardian-automerge label. A separate
+    # Automatic for eligible PRs; the repository variable is a pause switch. A separate
     # non-bypass GitHub App installation token or fine-grained token is needed
     # to allow the normal post-merge push workflows to run.
-    if: needs.review.outputs.eligible == 'true' && vars.GUARDIAN_AUTOMERGE == 'true'
+    if: needs.review.outputs.eligible == 'true' && (vars.GUARDIAN_AUTOMERGE == '' || vars.GUARDIAN_AUTOMERGE == 'true')
     needs: review
     environment: guardian-merge
     runs-on: ubuntu-latest
