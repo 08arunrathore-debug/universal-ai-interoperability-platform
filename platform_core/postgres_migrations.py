@@ -586,4 +586,30 @@ MIGRATIONS = (
                 REFERENCES uai_persistence.external_action_outcomes(tenant_id,project_id,action_id,status)
         )""",
     )),
+    Migration(17, (
+        """CREATE TABLE uai_persistence.connector_credentials (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            binding_id TEXT COLLATE "C" NOT NULL, action_kind TEXT COLLATE "C" NOT NULL,
+            connector TEXT COLLATE "C" NOT NULL CHECK(connector IN ('github','n8n')),
+            destination TEXT NOT NULL, provider_id TEXT COLLATE "C" NOT NULL, reference TEXT NOT NULL,
+            material_version BIGINT NOT NULL CHECK(material_version>0),
+            revision BIGINT NOT NULL CHECK(revision>0), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            PRIMARY KEY(tenant_id,project_id,binding_id),
+            UNIQUE(tenant_id,project_id,action_kind),
+            FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+        )""",
+        """CREATE TABLE uai_persistence.connector_credential_uses (
+            tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+            action_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL,
+            binding_id TEXT COLLATE "C" NOT NULL, binding_revision BIGINT NOT NULL CHECK(binding_revision>0),
+            material_version BIGINT NOT NULL CHECK(material_version>0),
+            authorized_at DOUBLE PRECISION NOT NULL CHECK(authorized_at>0),
+            expires_at DOUBLE PRECISION NOT NULL CHECK(expires_at>authorized_at AND expires_at<=authorized_at+30),
+            PRIMARY KEY(tenant_id,project_id,action_id),
+            FOREIGN KEY(tenant_id,project_id,action_id,claim_id)
+                REFERENCES uai_persistence.external_action_claims(tenant_id,project_id,action_id,claim_id),
+            FOREIGN KEY(tenant_id,project_id,binding_id)
+                REFERENCES uai_persistence.connector_credentials(tenant_id,project_id,binding_id)
+        )""",
+    )),
 )
