@@ -1,6 +1,5 @@
 """Exercise actual mutually authenticated HTTPS on a disposable loopback socket."""
 from datetime import datetime, timedelta, timezone
-import hashlib
 import http.client
 import ipaddress
 from pathlib import Path
@@ -8,6 +7,7 @@ import ssl
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -37,7 +37,9 @@ def _certificate(label,key,issuer,issuer_key,now,*,server=False,ca=False):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now-timedelta(days=1))
         .not_valid_after(now+timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=ca,path_length=0 if ca else None),critical=True))
+        .add_extension(x509.BasicConstraints(ca=ca,path_length=0 if ca else None),critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()),critical=False))
     if ca:
         builder=builder.add_extension(x509.KeyUsage(
             digital_signature=True,content_commitment=False,key_encipherment=False,
@@ -204,3 +206,21 @@ class RemoteWitnessTests(unittest.TestCase):
             finally:
                 conn.close()
         self.assertEqual(self.witness.latest(),self.baseline)
+
+    def test_lost_publication_acknowledgement_is_inspectable(self):
+        client=self.client()
+        proposal=self.proposal(client)
+        original=self.witness.publish
+
+        def committed_then_failed(*args,**kwargs):
+            original(*args,**kwargs)
+            raise RecoveryError("fixture private acknowledgement error")
+
+        with patch.object(self.witness,"publish",side_effect=committed_then_failed) as call:
+            with self.assertRaises(RecoveryError) as error:
+                client.publish(proposal,minimum_digest=self.minimum,consent=True)
+            self.assertNotIn("fixture private",str(error.exception))
+            call.assert_called_once()
+        self.assertEqual(client.publication_status(proposal,minimum_digest=self.minimum)["state"],
+                         "published_current")
+        self.assertEqual(client.latest(minimum_digest=proposal.fingerprint()),proposal)
