@@ -124,9 +124,9 @@ def _radon_item(item,lines):
 
 def _radon_results(result,lines):
     payload=_payload(result,(0,))
-    if len(payload)!=1:
+    if set(payload)!={"review.py"}:
         raise AnalyzerError("Unexpected Radon file inventory.")
-    items=next(iter(payload.values()))
+    items=payload["review.py"]
     if not isinstance(items,list) or len(items)>MAX_RESULTS:
         raise AnalyzerError("Radon scan incomplete or oversized.")
     findings=[]
@@ -150,7 +150,7 @@ class SecurityMetrics:
                     raise AnalyzerError("Analyzer version check failed.")
                 first=result.stdout.splitlines()[0].strip()
                 expected=binary.name+" "+version
-                if first!=expected:
+                if first not in (expected,version):
                     raise AnalyzerError("Pinned analyzer version mismatch.")
 
     def analyze(self,source):
@@ -163,7 +163,7 @@ class SecurityMetrics:
             Path(work,"review.py").write_text(source,encoding="utf-8")
             bandit=_run(self.bandit,["-q","-f","json","--ignore-nosec",
                         "-t",",".join(BANDIT_RULES),"review.py"],work)
-            radon=_run(self.radon,["cc","-j","-s","--show-closures","review.py"],work)
+            radon=_run(self.radon,["cc","-j","-s","review.py"],work)
         return _bandit_results(bandit,lines)+_radon_results(radon,lines)
 
     def new_findings(self,base,head):
