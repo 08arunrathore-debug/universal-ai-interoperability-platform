@@ -744,6 +744,14 @@ class RealPostgresTests(unittest.TestCase):
                         stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         check=True, timeout=60)
 
+        from platform_core.context_store import Principal, AccessDenied
+        from platform_core.postgres_task_intents import PostgresTaskIntentStore
+        from platform_core.postgres_context_store import PostgresContextStore
+        from platform_core.postgres_recovery_quarantine import quarantine
+        from platform_core.postgres_runtime_role import ContextRuntimeRole, RuntimeRoleError
+        pending = PostgresTaskIntentStore(database).submit(
+            Principal("t","writer"),"p","dispatch-agent","Recovery fixture",
+            "ci-quarantine-pending",["text.generate"],[])
         tools = ContainerTools()
         with tempfile.TemporaryDirectory() as tmp:
             sealed = Path(tmp)/"postgres.enc"
@@ -763,6 +771,43 @@ class RealPostgresTests(unittest.TestCase):
             with self.assertRaises(RecoveryError):
                 restore(restored, sealed, key, tools=tools, isolated=True)
             print("Native PostgreSQL encrypted dump/restore and logical manifest verified")
+            with self.assertRaises(RecoveryError):
+                quarantine(restored, manifest, b"x"*32, source_database=database.target.database,
+                           isolated=True)
+            report = quarantine(restored, manifest, key, source_database=database.target.database,
+                                isolated=True)
+            self.assertTrue(report["quarantined"])
+            self.assertFalse(report["activation_allowed"])
+            self.assertGreaterEqual(report["memberships_removed"], 1)
+            self.assertGreaterEqual(report["task_intents_cancelled"], 1)
+            with restored.transaction(read_only=True) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.memberships").fetchone()[0],0)
+                self.assertEqual(conn.execute(
+                    "SELECT status FROM uai_persistence.task_intent_events WHERE task_id=%s ORDER BY revision DESC LIMIT 1",
+                    (pending["task_id"],)).fetchone()[0],"cancelled")
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM uai_persistence.execution_outcomes WHERE status='completed'").fetchone()[0],
+                    2)
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM uai_persistence.external_action_outcomes WHERE status='completed'").fetchone()[0],
+                    2)
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM uai_persistence.audit_events WHERE operation='recovery.quarantined'").fetchone()[0],1)
+            # Reinstating a membership alone cannot release the project fence.
+            with restored.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t','p','writer','writer')")
+            with self.assertRaises(AccessDenied):
+                PostgresContextStore(restored).publish(Principal("t","writer"),"p","denied","denied")
+            with restored.transaction() as conn:
+                conn.execute("DELETE FROM uai_persistence.memberships WHERE user_id='writer'")
+            with self.assertRaisesRegex(RuntimeRoleError,"quarantined"):
+                ContextRuntimeRole(restored,"uai_ci_context").configure(execute=True)
+            with self.assertRaises(RecoveryError):
+                quarantine(restored,manifest,key,source_database=database.target.database,isolated=True)
+            self.assertEqual(PostgresTaskIntentStore(database).get(
+                Principal("t","writer"),"p",pending["task_id"])["status"],"approval")
+            print("Native PostgreSQL restored-state quarantine and execution fences verified")
+
 
         # Build an authentic older schema in another disposable CI database.
         # Rehearse the pending migration and verify that the old rows and
