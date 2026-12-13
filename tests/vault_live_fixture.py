@@ -29,7 +29,7 @@ async def temporary_vault(case, *, token_ttl="8s", token_max_ttl="24s", secret_i
             ca=certificates/'vault-ca.pem'
             for _ in range(200):
                 if ca.exists(): break
-                if process.returncode is not None: self.fail('temporary Vault failed to start')
+                if process.returncode is not None: case.fail('temporary Vault failed to start')
                 await asyncio.sleep(.05)
             case.assertTrue(ca.exists(),'temporary Vault TLS CA was not created')
             context=ssl.create_default_context(cafile=str(ca)); context.minimum_version=ssl.TLSVersion.TLSv1_2
@@ -41,7 +41,7 @@ async def temporary_vault(case, *, token_ttl="8s", token_max_ttl="24s", secret_i
                         if (await admin.get('/v1/sys/health')).status_code==200: break
                     except httpx.HTTPError: pass
                     await asyncio.sleep(.05)
-                else: self.fail('temporary Vault did not become healthy')
+                else: case.fail('temporary Vault did not become healthy')
                 async def write(path,value):
                     response=await admin.post('/v1/'+path,json=value)
                     case.assertIn(response.status_code,(200,204),'temporary Vault setup failed')
