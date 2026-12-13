@@ -49,7 +49,7 @@ class EvidenceTests(unittest.TestCase):
             result,_=guardian._review_file(pr,f,"Trusted policy","")
         payload=request.call_args.kwargs["data"]
         rows=json.loads(payload["messages"][1]["content"])["patch_lines"]
-        ids=[row["id"] for row in rows if "id" in row]
+        ids=[row.split(" ",1)[0] for row in rows.splitlines() if row.startswith("L")]
         self.assertEqual(ids,payload["format"]["properties"]["findings"]["items"]["properties"]["evidence"]["enum"])
         self.assertEqual(result[0]["line"],"new:20")
 
