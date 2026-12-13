@@ -712,7 +712,7 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_knowledge_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
-            asyncio.run(self._native_discovery_ingestion_checks(database,roles,writer,reviewer,worker,second["task_id"],task["task_id"]))
+            asyncio.run(self._native_discovery_ingestion_checks(database,roles,role_dsns,writer,reviewer,worker,second["task_id"],task["task_id"]))
             asyncio.run(self._native_organization_http_checks(database,roles,writer,reviewer))
             asyncio.run(self._native_mcp_stdio_checks(database,roles,role_dsns,writer,reviewer))
             asyncio.run(self._native_remote_mcp_checks(database,roles,writer,reviewer))
@@ -753,10 +753,12 @@ class RealPostgresTests(unittest.TestCase):
             admin.set_grant("t",project,shared,actor.user_id,role,expected_revision=0)
         issuer="https://issuer.example"
         resource="https://native-mcp.example/mcp"
-        scopes="mcp project.read context.read context.write artifact.read artifact.write handoff.read handoff.write knowledge.read knowledge.write knowledge.share"
+        scopes="mcp project.read context.read context.write artifact.read artifact.write handoff.read handoff.write knowledge.read knowledge.write knowledge.share knowledge.ingest"
         tokens={"writer":("writer-sub",scopes),"reviewer":("reviewer-sub",scopes),
                 "other":("other-sub",scopes),"service":("service-sub",scopes),
-                "read-only":("writer-sub","mcp context.read")}
+                "read-only":("writer-sub","mcp context.read"),
+                "ingest-only":("service-sub","mcp knowledge.ingest"),
+                "write-only":("service-sub","mcp knowledge.write")}
         class Stream(httpx.AsyncByteStream):
             def __init__(self,data):
                 self.data=data
@@ -797,7 +799,7 @@ class RealPostgresTests(unittest.TestCase):
                          semantic_database=roles["semantic"],embedder=embedder)
             human=create_native_remote_app(*targets,NativeHumanBindings(mappings),verifier,**options)
             workload=create_native_remote_app(*targets,NativeServiceBindings(mappings),verifier,
-                                               workloads=registry,**options)
+                                               workloads=registry,ingestion_database=roles["ingest"],**options)
             async def adapter(scope,receive,send):
                 await workload({**scope,"uaip.verified_peer":peer},receive,send)
             def client(app,token):
@@ -828,6 +830,7 @@ class RealPostgresTests(unittest.TestCase):
                             await bob.initialize()
                             tools=await alice.list_tools()
                             self.assertNotIn("knowledge_promote_request",{tool.name for tool in tools.tools})
+                            self.assertNotIn("knowledge_ingest",{tool.name for tool in tools.tools})
                             for tool in tools.tools:
                                 self.assertTrue({"tenant","user","principal"}.isdisjoint(tool.inputSchema.get("properties",{})))
                             first=await call(alice,"context_publish",{"project_id":project,"summary":"Remote exchange","content":"human body"})
@@ -881,7 +884,17 @@ class RealPostgresTests(unittest.TestCase):
                     self.assertEqual((await missing.get("/mcp",headers={"X-Client-Cert":"e"*64})).status_code,401)
                 async with client(adapter,"writer") as mismatch:
                     self.assertEqual((await mismatch.get("/mcp")).status_code,403)
+                for token in ("ingest-only","write-only"):
+                    async with client(adapter,token) as limited:
+                        denied=await limited.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":"knowledge_ingest","arguments":{}}},
+                            headers={"Accept":"application/json, text/event-stream"})
+                        self.assertEqual(denied.status_code,403)
+                        self.assertIn("knowledge.ingest",denied.headers["www-authenticate"])
+                        self.assertIn("knowledge.write",denied.headers["www-authenticate"])
                 async with client(adapter,"service") as http:
+                    meta=await http.get("/.well-known/oauth-protected-resource/mcp")
+                    self.assertIn("knowledge.ingest",meta.json()["scopes_supported"])
                     async with streamable_http_client(resource,http_client=http) as (read,write,_):
                         async with ClientSession(read,write) as session:
                             await session.initialize()
@@ -889,6 +902,21 @@ class RealPostgresTests(unittest.TestCase):
                             self.assertEqual({row["namespace_id"] for row in namespaces["items"]},{private,shared})
                             item=await call(session,"knowledge_publish",{"project_id":project,"namespace_id":private,
                                 "title":"Remote private","content":"private body","request_key":"remote-native-private"})
+                            imported_args={"project_id":project,"namespace_id":private,"kind":"context",
+                                "source_id":cid,"source_version":1,"request_key":"remote-native-ingest","consent":True}
+                            self.assertTrue((await session.call_tool("knowledge_ingest",{**imported_args,"consent":False})).isError)
+                            self.assertTrue((await session.call_tool("knowledge_ingest",{**imported_args,"namespace_id":shared})).isError)
+                            self.assertTrue((await session.call_tool("knowledge_ingest",{**imported_args,"source_id":second["context_id"]})).isError)
+                            imported=await call(session,"knowledge_ingest",imported_args)
+                            self.assertEqual(imported["content"],"human body")
+                            self.assertEqual(imported["source"]["kind"],"context")
+                            self.assertEqual(await call(session,"knowledge_ingest",imported_args),imported)
+                            self.assertTrue((await session.call_tool("knowledge_ingest",{**imported_args,"request_key":"remote-native-duplicate"})).isError)
+                            hargs={**imported_args,"kind":"handoff","source_id":handoff["handoff_id"],"request_key":"remote-native-handoff"}
+                            self.assertTrue((await session.call_tool("knowledge_ingest",{**hargs,"source_version":2})).isError)
+                            h=await call(session,"knowledge_ingest",hargs)
+                            self.assertEqual(h["content"],"Review pinned input")
+                            self.assertEqual(h["source"]["kind"],"handoff")
                             private_args={"project_id":project,"namespace_id":private,"knowledge_id":item["knowledge_id"]}
                             self.assertEqual((await call(session,"knowledge_semantic_index",private_args))["version"],1)
                             private_query={"project_id":project,"namespace_id":private,"query":"private"}
@@ -904,6 +932,7 @@ class RealPostgresTests(unittest.TestCase):
                             self.assertTrue((await session.call_tool("knowledge_get",{"project_id":project,
                                 "namespace_id":private,"knowledge_id":item["knowledge_id"]})).isError)
                             self.assertTrue((await session.call_tool("knowledge_semantic_search",private_query)).isError)
+                            self.assertTrue((await session.call_tool("knowledge_ingest",imported_args)).isError)
                     registry.set_enabled("e"*64,False)
                     self.assertEqual((await http.get("/mcp")).status_code,401)
             with audit._connect() as conn:
@@ -941,7 +970,7 @@ class RealPostgresTests(unittest.TestCase):
             config={"tenant":actor.tenant_id,"user":actor.user_id,"project":project,
                     "subject_type":subject_type,"roles":{
                         name:{"database":roles[name].target.database,"role":roles[name].target.role,
-                              "dsn":role_dsns[name]} for name in ("context","document","knowledge","promotion","semantic")}}
+                              "dsn":role_dsns[name]} for name in ("context","document","knowledge","promotion","semantic","ingest")}}
             return StdioServerParameters(command=sys.executable,
                 args=[str(Path(__file__).with_name("native_mcp_stdio_fixture.py"))],
                 cwd=Path(__file__).resolve().parents[1],
@@ -958,6 +987,7 @@ class RealPostgresTests(unittest.TestCase):
                 tools=await client.list_tools()
                 names={tool.name for tool in tools.tools}
                 self.assertNotIn("knowledge_promote_request",names)
+                self.assertNotIn("knowledge_ingest",names)
                 for tool in tools.tools:
                     self.assertTrue({"tenant","user","project","principal","project_id"}.isdisjoint(
                         tool.inputSchema.get("properties",{})))
@@ -1005,6 +1035,17 @@ class RealPostgresTests(unittest.TestCase):
                                  {shared,private})
                 private_item=await call(client,"knowledge_publish",{"namespace_id":private,"title":"MCP private",
                     "content":"private body","request_key":"mcp-native-private"})
+                args={"namespace_id":private,"kind":"context","source_id":cid,"source_version":1,
+                    "request_key":"stdio-native-ingest","consent":True}
+                self.assertTrue((await client.call_tool("knowledge_ingest",{**args,"consent":False})).isError)
+                imported=await call(client,"knowledge_ingest",args)
+                self.assertEqual(imported["content"],"first revision")
+                self.assertEqual(imported["source"]["kind"],"context")
+                self.assertEqual(await call(client,"knowledge_ingest",args),imported)
+                h=await call(client,"knowledge_ingest",{**args,"kind":"handoff",
+                    "source_id":handoff["handoff_id"],"request_key":"stdio-native-handoff"})
+                self.assertEqual(h["source"]["kind"],"handoff")
+                self.assertEqual(h["content"],"Review pinned input")
                 pending=await call(client,"knowledge_promote_request",{"source_namespace":private,
                     "knowledge_id":private_item["knowledge_id"],"source_version":1,"target_namespace":shared,
                     "request_key":"mcp-native-promotion"})
@@ -1015,6 +1056,7 @@ class RealPostgresTests(unittest.TestCase):
                     conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id=%s AND application_id='mcp-app'",(project,))
                 self.assertTrue((await client.call_tool("knowledge_get",{"namespace_id":private,
                     "knowledge_id":private_item["knowledge_id"]})).isError)
+                self.assertTrue((await client.call_tool("knowledge_ingest",args)).isError)
                 with database.transaction() as conn:
                     conn.execute("INSERT INTO uai_persistence.principal_suspensions (tenant_id,user_id,event_id,created_at) VALUES ('t',%s,'mcp-fixture-suspension','2026-12-13T00:00:00+00:00')",(service.user_id,))
                 self.assertTrue((await client.call_tool("context_get",{"context_id":cid})).isError)
@@ -1144,7 +1186,7 @@ class RealPostgresTests(unittest.TestCase):
                 await call(client,"POST",root+"/"+collection+"/exports",404,{})
         print("Native PostgreSQL organization HTTP: scoped same-tenant pinned exports, live policy and grant revocation verified")
 
-    async def _native_discovery_ingestion_checks(self,database,roles,writer,reviewer,worker,restricted,cancelled):
+    async def _native_discovery_ingestion_checks(self,database,roles,role_dsns,writer,reviewer,worker,restricted,cancelled):
         import json
         import tempfile
         import time
@@ -1262,6 +1304,29 @@ class RealPostgresTests(unittest.TestCase):
                 self.assertEqual(t["content"],"Reviewed task import result")
                 await call("POST",route,404,{**body,"kind":"task","source_id":restricted,"request_key":"http-ingest-restricted"})
                 await call("POST",route,404,{**body,"kind":"task","source_id":cancelled,"request_key":"http-ingest-cancelled"})
+                # Real MCP subprocess reuses the exact native completed task binding.
+                import sys
+                from mcp import ClientSession
+                from mcp.client.stdio import StdioServerParameters, stdio_client
+                config={"tenant":"t","user":"service","project":"p","subject_type":"service",
+                    "roles":{name:{"database":roles[name].target.database,"role":roles[name].target.role,
+                        "dsn":role_dsns[name]} for name in ("context","document","knowledge","promotion","semantic","ingest")}}
+                params=StdioServerParameters(command=sys.executable,
+                    args=[str(Path(__file__).with_name("native_mcp_stdio_fixture.py"))],
+                    cwd=Path(__file__).resolve().parents[1],
+                    env={"UAI_NATIVE_MCP_TEST_CONFIG":json.dumps(config),
+                         "PYTHONPATH":str(Path(__file__).resolve().parents[1])})
+                async with stdio_client(params) as (read,write):
+                    async with ClientSession(read,write) as session:
+                        await session.initialize()
+                        task_args={**body,"namespace_id":"private","kind":"task","source_id":completed,
+                            "request_key":"http-ingest-task"}
+                        replay=await session.call_tool("knowledge_ingest",task_args)
+                        self.assertFalse(replay.isError,replay.content)
+                        self.assertEqual(replay.structuredContent,t)
+                        denied=await session.call_tool("knowledge_ingest",{**task_args,"source_id":cancelled,
+                            "request_key":"mcp-ingest-cancelled"})
+                        self.assertTrue(denied.isError)
                 with database.transaction() as conn:
                     conn.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','context',%s,3,1)",(source["context_id"],))
                 await call("GET",item,404)

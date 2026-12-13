@@ -71,6 +71,10 @@ class ContextReference(BaseModel):
     version: Annotated[int, Strict()]
 
 
+def _required_scopes(value):
+    return (value,) if isinstance(value,str) else value
+
+
 class _Authentication:
     """Authenticate every HTTP request and attach its identity only to its ASGI scope."""
 
@@ -87,7 +91,7 @@ class _Authentication:
         self.origins = origins
 
     def scope_challenge(self, required_scope):
-        scopes = list(dict.fromkeys([self.verifier.config.required_scope, required_scope]))
+        scopes = list(dict.fromkeys([self.verifier.config.required_scope, *_required_scopes(required_scope)]))
         return self.challenge.split(', scope=')[0] + ', error="insufficient_scope", scope="' + ' '.join(scopes) + '"'
 
     async def __call__(self, scope, receive, send):
@@ -223,7 +227,7 @@ class _Authentication:
             params = obj.get("params") if isinstance(obj, dict) else None
             tool = params.get("name") if isinstance(params, dict) else None
             required_scope = self.tool_scopes.get(tool) if isinstance(tool, str) and obj.get("method") == "tools/call" else None
-            if required_scope and required_scope not in claims.scopes:
+            if required_scope and not all(value in claims.scopes for value in _required_scopes(required_scope)):
                 await PlainTextResponse("Insufficient scope", 403, headers={"WWW-Authenticate":
                     self.scope_challenge(required_scope)})(scope, receive, send)
                 return

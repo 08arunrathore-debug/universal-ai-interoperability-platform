@@ -12,6 +12,7 @@ from pydantic import Strict
 from .artifact_store import MAX_ARTIFACT_BYTES
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier
 from .mcp_server import ContextReference
+from .content_policy import ContentRejected
 from .postgres_api import _HumanDatabase
 from .postgres_workload_api import _ServiceDatabase
 from .postgres_authorization import authorize_project
@@ -24,10 +25,30 @@ from .postgres_semantic_api import semantic_configuration
 from .semantic_memory import EmbeddingUnavailable
 
 Int=Annotated[int,Strict()]
+Bool=Annotated[bool,Strict()]
+
+
+def validate_ingestion_target(database,targets,subject_type):
+    if database is not None and (subject_type!="service"
+            or not isinstance(database,PostgresDatabase)
+            or any(database.target.database!=db.target.database
+                   or database.target.role==db.target.role for db in targets)):
+        raise ValueError("distinct native ingestion role and service identity required")
+
+
+def ingestion_arguments(kind,source_id,source_version,request_key,consent):
+    if consent is not True or type(source_version) is not int:
+        raise ValueError("explicit consent and pinned source version required")
+    if kind=="context":
+        return "ingest_context",(source_id,source_version,request_key)
+    methods={"handoff":"ingest_handoff","task":"ingest_task_result"}
+    if kind not in methods or source_version!=1:
+        raise ValueError("invalid immutable source")
+    return methods[kind],(source_id,request_key)
 
 
 def create_native_server(context_database,document_database,knowledge_database,promotion_database,
-                         *,principal,project,subject_type,semantic_database=None,embedder=None):
+                         *,principal,project,subject_type,semantic_database=None,embedder=None,ingestion_database=None):
     """Only trusted operator code may supply fresh restricted connection factories."""
     targets=(context_database,document_database,knowledge_database,promotion_database)
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
@@ -35,7 +56,8 @@ def create_native_server(context_database,document_database,knowledge_database,p
             or len({db.target.role for db in targets})!=len(targets)
             or type(principal) is not Principal or subject_type not in ("human","service")):
         raise ValueError("explicit project identity and distinct native role targets required")
-    semantic_factory=semantic_configuration(semantic_database,embedder,targets)
+    validate_ingestion_target(ingestion_database,targets,subject_type)
+    semantic_factory=semantic_configuration(semantic_database,embedder,targets+((ingestion_database,) if ingestion_database is not None else ()))
     for value in (principal.tenant_id,principal.user_id,project):
         _identifier(value,"startup identity")
     guard=_HumanDatabase if subject_type=="human" else _ServiceDatabase
@@ -53,7 +75,7 @@ def create_native_server(context_database,document_database,knowledge_database,p
     def call(fn,*args,**kwargs):
         try:
             return fn(principal,project,*args,**kwargs)
-        except (AccessDenied,NotFound):
+        except (AccessDenied,NotFound,ContentRejected):
             raise ValueError("Resource unavailable") from None
         except Conflict:
             raise ValueError("Revision or request conflict") from None
@@ -188,6 +210,15 @@ def create_native_server(context_database,document_database,knowledge_database,p
         def knowledge_semantic_search(namespace_id:str,query:str,limit:Int=10,mode:str="semantic")->dict[str,Any]:
             """Search explicitly indexed current authorized knowledge; semantic or hybrid."""
             return semantic_call("search",namespace_id,query,limit=limit,mode=mode)
+
+    if ingestion_database is not None:
+        ingestion=PostgresKnowledgeStore(guard(ingestion_database,principal))
+
+        @server.tool(structured_output=True)
+        def knowledge_ingest(namespace_id:str,kind:str,source_id:str,source_version:Int,request_key:str,consent:Bool)->dict[str,Any]:
+            """Explicitly import a pinned context, handoff or completed task into your private namespace."""
+            method,args=ingestion_arguments(kind,source_id,source_version,request_key,consent)
+            return call(getattr(ingestion,method),namespace_id,*args,consent=True)
 
     if subject_type=="service":
         @server.tool(structured_output=True)

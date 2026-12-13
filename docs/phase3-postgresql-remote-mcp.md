@@ -43,7 +43,7 @@ fixtures. It exercises distinct tenant identities, token switching,
 scope denial, context/artifact/handoff/knowledge exchange, membership
 revocation, private ownership, promotion request, certificate mismatch
 and disable. Real network TLS, external IdP, deployment and external
-AI-host acceptance are not claimed. Ingestion and organization MCP tools are subsequent work. Do not expose this prototype to untrusted
+AI-host acceptance are not claimed. Organization MCP tools are subsequent work. Do not expose this prototype to untrusted
 networks before independent deployment/security acceptance.
 
 ## Optional semantic and hybrid knowledge tools
@@ -58,3 +58,18 @@ metadata only and supports semantic or hybrid mode with a bounded limit.
 No automatic indexing, caller-selected model or paid provider fallback.
 The native SDK integration exercises real pgvector with deterministic vectors,
 mocked introspection and trusted peer fixtures; it is not real model or TLS acceptance.
+
+## Optional private knowledge ingestion
+
+Only the certificate-matched workload listener may configure a separate
+`ingestion_database` (IngestionRuntimeRole). `knowledge_ingest` requires BOTH
+knowledge.write and knowledge.ingest OAuth scopes, independently checked at
+HTTP admission and invocation, plus current native source and namespace
+permissions. Explicit boolean consent, pinned source version, namespace,
+source kind (context, handoff, task), source ID and request key are mandatory.
+Handoff and completed task sources use version 1. The native ingestion store
+retains immutable lineage, deduplication and classification checks; no
+background ingestion or shared namespace import. Human listeners reject
+configuration and unconfigured listeners do not expose the tool. The existing
+native integration suite exercises the transport with disposable PostgreSQL
+and mocked introspection/trusted peer metadata, not production TLS.
