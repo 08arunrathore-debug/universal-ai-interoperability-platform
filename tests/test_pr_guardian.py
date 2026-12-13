@@ -32,17 +32,24 @@ class GuardianTests(unittest.TestCase):
                 return [{"context":guardian.STATUS,"state":"success","description":"base:"+BASE,
                          "creator":{"login":"github-actions[bot]"}}]
             if path=="/rules/branches/main":
-                return [{"type":"pull_request","parameters":{"require_code_owner_review":True}},
+                return [{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":True}},
                         {"type":"non_fast_forward"},{"type":"deletion"},{"type":"required_status_checks",
                          "parameters":{"strict_required_status_checks_policy":True,
                          "required_status_checks":[{"context":name} for name in
                              set().union(*guardian.REQUIRED.values(),{guardian.STATUS})]}}]
+            if path=="/environments/guardian-merge/deployment-branch-policies":
+                return [{"name":"main","type":"branch"}]
             if "/check-runs?" in path:
                 return [{"name":"test (3.11)","status":"completed","conclusion":"success"}]
             raise AssertionError(path)
         gh.pages.side_effect=pages
-        gh.api.side_effect=lambda path,*args: (
-            {"commit":{"sha":BASE}} if path=="/branches/main" else {"merged":True})
+        def api(path,*args):
+            if path=="/branches/main":
+                return {"commit":{"sha":BASE}}
+            if path=="/environments/guardian-merge":
+                return {"deployment_branch_policy":{"custom_branch_policies":True,"protected_branches":False}}
+            return {"merged":True}
+        gh.api.side_effect=api
         return gh,runs
 
     def test_all_expected_ci_jobs_and_latest_failure(self):
@@ -119,7 +126,7 @@ class GuardianTests(unittest.TestCase):
         with self.assertRaises(guardian.Blocked):
             guardian.files_for_review(gh,{**PR,"changed_files":2})
 
-    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true"})
+    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true","GUARDIAN_RULES_VERIFIED":"true"})
     @patch.object(guardian,"_credential_inventory",return_value=[guardian.gate("Credential",True,"Verified fixture")])
     def test_merge_requires_every_gate(self,credential):
         gh,_=self.fixture()
@@ -133,7 +140,7 @@ class GuardianTests(unittest.TestCase):
                 guardian.merge(gh,42,HEAD,BASE)
             self.assertFalse(any(call.args[1:2]==("PUT",) for call in gh.api.call_args_list))
 
-    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true"})
+    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true","GUARDIAN_RULES_VERIFIED":"true"})
     @patch.object(guardian,"_credential_inventory",return_value=[guardian.gate("Credential",True,"Verified fixture")])
     def test_merge_refuses_missing_protection_or_unsuccessful_extra_check(self,credential):
         for bad_path in ("/rules/branches/main","/check-runs?"):
