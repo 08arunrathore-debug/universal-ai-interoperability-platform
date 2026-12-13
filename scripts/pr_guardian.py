@@ -12,9 +12,9 @@ import urllib.request
 import urllib.parse
 
 if __package__:
-    from .pr_guardian_quality import new_python_issues, patch_secrets
+    from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
-    from pr_guardian_quality import new_python_issues, patch_secrets
+    from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
 REQUIRED = {
     "Python checks": {"test (3.11)", "test (3.12)", "test (3.13)", "test (3.14)",
@@ -239,7 +239,9 @@ def ai_review(gh,pr,files):
                     base_context=""
             except Exception:
                 base_context=""
-        prompt=json.dumps({"title":pr["title"][:300],"description":(pr["body"] or "")[:2000],
+        if contains_secret(f["patch"]) or contains_secret(base_context):
+            raise Blocked("review context contains credential pattern")
+        prompt=json.dumps({"title":redact_secrets(pr["title"])[:300],"description":redact_secrets(pr["body"] or "")[:2000],
                            "file":f["filename"],"patch":f["patch"],
                            "base_context":base_context},ensure_ascii=True)
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
@@ -254,7 +256,7 @@ def ai_review(gh,pr,files):
 
 def safe(value):
     # Prevent model or PR content from injecting mentions, HTML or links.
-    return str(value).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
+    return redact_secrets(str(value)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("@","＠").replace("[","(").replace("]",")").replace("!","！").replace("`","'").replace("http","h‌ttp")
 
 
 def report(gh,pr,problems,findings,passed):
