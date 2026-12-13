@@ -134,29 +134,7 @@ class SchemaMigrator:
             return status|{"executed":False}
         try:
             with self.database.transaction(migration=True) as conn:
-                conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(LOCK_KEY,))
-                observed=self._ledger(conn)
-                version=observed or 0
-                if version!=expected_version:
-                    raise MigrationConflict("schema version changed")
-                if observed is None:
-                    conn.execute("CREATE SCHEMA uai_persistence")
-                    conn.execute("REVOKE ALL ON SCHEMA uai_persistence FROM PUBLIC")
-                    conn.execute("""CREATE TABLE uai_persistence.schema_migrations (
-                        version INTEGER PRIMARY KEY CHECK(version>0),
-                        digest TEXT NOT NULL,
-                        applied_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp()
-                    )""")
-                    conn.execute("REVOKE ALL ON TABLE uai_persistence.schema_migrations FROM PUBLIC")
-                for migration in MIGRATIONS[version:]:
-                    for statement in migration.statements:
-                        conn.execute(statement)
-                    conn.execute("INSERT INTO "+_LEDGER+" (version,digest) VALUES (%s,%s)",
-                                 (migration.version,migration.digest))
-                conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_persistence FROM PUBLIC")
-                conn.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA uai_persistence FROM PUBLIC")
-                if self._ledger(conn)!=len(MIGRATIONS):
-                    raise MigrationConflict("migration verification failed")
+                version=self._apply(conn,expected_version)
             # Never return success until the transaction has committed.
             return {"version":len(MIGRATIONS),"target_version":len(MIGRATIONS),
                     "pending":[],"executed":True,"applied":[m.version for m in MIGRATIONS[version:]]}
@@ -166,3 +144,30 @@ class SchemaMigrator:
             # A connection loss during COMMIT can leave an ambiguous outcome.
             # No automatic retry; inspect the ledger before another attempt.
             raise PersistenceError("PostgreSQL migration failed or outcome unknown; inspect status") from None
+
+    def _apply(self,conn,expected_version):
+        """Shared migration body; caller owns transaction and commit policy."""
+        conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(LOCK_KEY,))
+        observed=self._ledger(conn)
+        version=observed or 0
+        if version!=expected_version:
+            raise MigrationConflict("schema version changed")
+        if observed is None:
+            conn.execute("CREATE SCHEMA uai_persistence")
+            conn.execute("REVOKE ALL ON SCHEMA uai_persistence FROM PUBLIC")
+            conn.execute("""CREATE TABLE uai_persistence.schema_migrations (
+                version INTEGER PRIMARY KEY CHECK(version>0),
+                digest TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp()
+            )""")
+            conn.execute("REVOKE ALL ON TABLE uai_persistence.schema_migrations FROM PUBLIC")
+        for migration in MIGRATIONS[version:]:
+            for statement in migration.statements:
+                conn.execute(statement)
+            conn.execute("INSERT INTO "+_LEDGER+" (version,digest) VALUES (%s,%s)",
+                         (migration.version,migration.digest))
+        conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_persistence FROM PUBLIC")
+        conn.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA uai_persistence FROM PUBLIC")
+        if self._ledger(conn)!=len(MIGRATIONS):
+            raise MigrationConflict("migration verification failed")
+        return version
