@@ -64,6 +64,20 @@ class NativeAPIConfigurationTests(unittest.IsolatedAsyncioTestCase):
                             {"knowledge_database":knowledge,"promotion_database":other}):
                 with self.assertRaises(ValueError):
                     create_postgres_app(context,document,bindings,verifier,audit_store=audit,**options)
+            organization=PostgresDatabase(PostgresTarget("native","organization_role"),unavailable)
+            for invalid in (context,document,knowledge,promotion,other):
+                with self.assertRaises(ValueError):
+                    create_postgres_app(context,document,bindings,verifier,audit_store=audit,
+                        knowledge_database=knowledge,promotion_database=promotion,organization_database=invalid)
+            with self.assertRaises(ValueError):
+                create_postgres_app(context,document,bindings,verifier,audit_store=audit,
+                                    organization_database=organization)
+            org_app=create_postgres_app(context,document,bindings,verifier,audit_store=audit,
+                knowledge_database=knowledge,promotion_database=promotion,organization_database=organization)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=org_app),
+                                         base_url="https://native.example") as client:
+                self.assertEqual((await client.get("/v1/projects/project/knowledge/organization")).status_code,401)
+            self.assertEqual(connections,[])
             class Embedder:
                 fingerprint="fixture-model"
                 def embed(self,texts):
