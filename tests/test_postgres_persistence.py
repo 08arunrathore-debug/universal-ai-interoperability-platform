@@ -715,6 +715,164 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_discovery_ingestion_checks(database,roles,writer,reviewer,worker,second["task_id"],task["task_id"]))
             asyncio.run(self._native_organization_http_checks(database,roles,writer,reviewer))
             asyncio.run(self._native_mcp_stdio_checks(database,roles,role_dsns,writer,reviewer))
+            asyncio.run(self._native_remote_mcp_checks(database,roles,writer,reviewer))
+
+    async def _native_remote_mcp_checks(self,database,roles,writer,reviewer):
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        from urllib.parse import parse_qs
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+        from platform_core.context_store import ContextStore, Principal
+        from platform_core.postgres_api import NativeHumanBindings
+        from platform_core.postgres_workload_api import NativeServiceBindings
+        from platform_core.postgres_remote_mcp import create_native_remote_app
+        from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
+        from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+        from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
+
+        project="mcp-http-native"
+        service=Principal("t","mcp-http-service")
+        other=Principal("http-other","other")
+        with database.transaction() as conn:
+            for tenant in ("t","http-other"):
+                conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",(tenant,project))
+            for actor,role in ((writer,"writer"),(reviewer,"viewer"),(service,"writer"),(other,"writer")):
+                conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,%s)",
+                    (actor.tenant_id,project,actor.user_id,role))
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('t',%s,2,'service')",(service.user_id,))
+            conn.execute("INSERT INTO uai_persistence.applications VALUES ('t',%s,'mcp-http-app','Remote fixture','codex','streamable-http','enabled','writer','now')",(project,))
+        admin=KnowledgeNamespaceAdmin(database)
+        shared=admin.provision("t",project,classification="internal")
+        private=admin.provision("t",project,classification="internal",application_id="mcp-http-app",
+                                service_principal=service.user_id)
+        for actor,role in ((writer,"writer"),(reviewer,"viewer"),(service,"writer")):
+            admin.set_grant("t",project,shared,actor.user_id,role,expected_revision=0)
+        issuer="https://issuer.example"
+        resource="https://native-mcp.example/mcp"
+        scopes="mcp project.read context.read context.write artifact.read artifact.write handoff.read handoff.write knowledge.read knowledge.write knowledge.share"
+        tokens={"writer":("writer-sub",scopes),"reviewer":("reviewer-sub",scopes),
+                "other":("other-sub",scopes),"service":("service-sub",scopes),
+                "read-only":("writer-sub","mcp context.read")}
+        class Stream(httpx.AsyncByteStream):
+            def __init__(self,data):
+                self.data=data
+            async def __aiter__(self):
+                yield self.data
+        def introspect(request):
+            token=parse_qs(request.content.decode()).get("token",[""])[0]
+            match=tokens.get(token)
+            claims={"active":False} if match is None else {
+                "active":True,"iss":issuer,"sub":match[0],"aud":resource,
+                "scope":match[1],"token_type":"Bearer","exp":time.time()+3600}
+            return httpx.Response(200,stream=Stream(json.dumps(claims).encode()))
+        verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
+            client_secret="fixture",issuer=issuer,audience=resource,required_scope="mcp"),
+            transport=httpx.MockTransport(introspect))
+        mappings={(issuer,"writer-sub"):writer,(issuer,"reviewer-sub"):reviewer,
+                  (issuer,"other-sub"):other,(issuer,"service-sub"):service}
+        with tempfile.TemporaryDirectory() as tmp:
+            audit=ContextStore(Path(tmp)/"audit.sqlite")
+            registry=WorkloadRegistry(audit)
+            uri="spiffe://fixture.example/native-mcp"
+            registry.provision("e"*64,uri,"t",service.user_id)
+            peer=VerifiedPeer("e"*64,(uri,),time.time()-60,time.time()+3600)
+            targets=tuple(roles[name] for name in ("context","document","knowledge","promotion"))
+            options=dict(audit_store=audit,resource_url=resource,issuer_url=issuer,
+                         allowed_hosts=["native-mcp.example"],allowed_origins=[])
+            human=create_native_remote_app(*targets,NativeHumanBindings(mappings),verifier,**options)
+            workload=create_native_remote_app(*targets,NativeServiceBindings(mappings),verifier,
+                                               workloads=registry,**options)
+            async def adapter(scope,receive,send):
+                await workload({**scope,"uaip.verified_peer":peer},receive,send)
+            def client(app,token):
+                return httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://native-mcp.example",
+                                         headers={"Authorization":"Bearer "+token})
+            async def call(session,name,args):
+                result=await session.call_tool(name,args)
+                self.assertFalse(result.isError,result.content)
+                return result.structuredContent
+            async with human.router.lifespan_context(human),workload.router.lifespan_context(workload):
+                async with client(human,"writer") as http, client(human,"other") as other_http:
+                    metadata=await http.get("/.well-known/oauth-protected-resource/mcp")
+                    self.assertEqual(metadata.json()["resource"],resource)
+                    self.assertEqual((await http.get("/mcp",headers={"Host":"unexpected.example"})).status_code,421)
+                    self.assertEqual((await http.get("/mcp",headers={"Origin":"https://unexpected.example"})).status_code,403)
+                    async with client(human,"read-only") as limited:
+                        denied=await limited.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":"context_publish","arguments":{}}},
+                            headers={"Accept":"application/json, text/event-stream"})
+                        self.assertEqual(denied.status_code,403)
+                        self.assertIn("context.write",denied.headers["www-authenticate"])
+                    async with client(human,"service") as denied:
+                        self.assertEqual((await denied.get("/mcp")).status_code,403)
+                    async with streamable_http_client(resource,http_client=http) as (ar,aw,_), \
+                            streamable_http_client(resource,http_client=other_http) as (br,bw,_):
+                        async with ClientSession(ar,aw) as alice, ClientSession(br,bw) as bob:
+                            await alice.initialize()
+                            await bob.initialize()
+                            tools=await alice.list_tools()
+                            self.assertNotIn("knowledge_promote_request",{tool.name for tool in tools.tools})
+                            for tool in tools.tools:
+                                self.assertTrue({"tenant","user","principal"}.isdisjoint(tool.inputSchema.get("properties",{})))
+                            first=await call(alice,"context_publish",{"project_id":project,"summary":"Remote exchange","content":"human body"})
+                            second=await call(bob,"context_publish",{"project_id":project,"summary":"Other tenant","content":"other body"})
+                            cid=first["context_id"]
+                            self.assertEqual(first["tenant_id"],"t")
+                            self.assertEqual(second["tenant_id"],"http-other")
+                            self.assertTrue((await bob.call_tool("context_get",{"project_id":project,"context_id":cid})).isError)
+                            artifact=await call(alice,"artifact_publish",{"project_id":project,"title":"Remote bytes","content_base64":"aGVsbG8="})
+                            handoff=await call(alice,"handoff_create",{"project_id":project,"summary":"Remote handoff",
+                                "instructions":"Review pinned input","context_refs":[{"context_id":cid,"version":1}]})
+                            item=await call(alice,"knowledge_publish",{"project_id":project,"namespace_id":shared,
+                                "title":"Remote knowledge","content":"shared body","request_key":"remote-native-shared"})
+                            http.headers["Authorization"]="Bearer reviewer"
+                            self.assertEqual((await call(alice,"context_get",{"project_id":project,"context_id":cid}))["content"],"human body")
+                            self.assertEqual((await call(alice,"artifact_get",{"project_id":project,"artifact_id":artifact["artifact_id"]}))["content_base64"],"aGVsbG8=")
+                            self.assertEqual((await call(alice,"handoff_get",{"project_id":project,"handoff_id":handoff["handoff_id"]}))["context_refs"],
+                                [{"context_id":cid,"version":1}])
+                            self.assertEqual((await call(alice,"knowledge_get",{"project_id":project,"namespace_id":shared,
+                                "knowledge_id":item["knowledge_id"]}))["content"],"shared body")
+                            self.assertTrue((await alice.call_tool("context_publish",{"project_id":project,"summary":"denied","content":"viewer"})).isError)
+                            http.headers["Authorization"]="Bearer other"
+                            self.assertTrue((await alice.call_tool("context_get",{"project_id":project,"context_id":cid})).isError)
+                            self.assertEqual((await call(alice,"context_get",{"project_id":project,"context_id":second["context_id"]}))["content"],"other body")
+                            http.headers["Authorization"]="Bearer reviewer"
+                            with database.transaction() as conn:
+                                conn.execute("DELETE FROM uai_persistence.memberships WHERE tenant_id='t' AND project_id=%s AND user_id=%s",(project,reviewer.user_id))
+                            self.assertTrue((await alice.call_tool("context_get",{"project_id":project,"context_id":cid})).isError)
+                async with client(workload,"service") as missing:
+                    self.assertEqual((await missing.get("/mcp",headers={"X-Client-Cert":"e"*64})).status_code,401)
+                async with client(adapter,"writer") as mismatch:
+                    self.assertEqual((await mismatch.get("/mcp")).status_code,403)
+                async with client(adapter,"service") as http:
+                    async with streamable_http_client(resource,http_client=http) as (read,write,_):
+                        async with ClientSession(read,write) as session:
+                            await session.initialize()
+                            namespaces=await call(session,"knowledge_namespaces",{"project_id":project})
+                            self.assertEqual({row["namespace_id"] for row in namespaces["items"]},{private,shared})
+                            item=await call(session,"knowledge_publish",{"project_id":project,"namespace_id":private,
+                                "title":"Remote private","content":"private body","request_key":"remote-native-private"})
+                            pending=await call(session,"knowledge_promote_request",{"project_id":project,
+                                "source_namespace":private,"knowledge_id":item["knowledge_id"],"source_version":1,
+                                "target_namespace":shared,"request_key":"remote-native-promotion"})
+                            self.assertEqual(pending["status"],"pending")
+                            self.assertTrue((await session.call_tool("knowledge_get",{"project_id":project,
+                                "namespace_id":shared,"knowledge_id":pending["promotion_id"]})).isError)
+                            with database.transaction() as conn:
+                                conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id=%s AND application_id='mcp-http-app'",(project,))
+                            self.assertTrue((await session.call_tool("knowledge_get",{"project_id":project,
+                                "namespace_id":private,"knowledge_id":item["knowledge_id"]})).isError)
+                    registry.set_enabled("e"*64,False)
+                    self.assertEqual((await http.get("/mcp")).status_code,401)
+            with audit._connect() as conn:
+                rows=[dict(row) for row in conn.execute("SELECT * FROM security_events")]
+                for forbidden in ("human body","private body","other body",cid):
+                    self.assertNotIn(forbidden,json.dumps(rows))
+        print("Native PostgreSQL remote MCP SDK sessions: OAuth scopes, request identity, shared exchange, workload isolation and revocation verified")
 
     async def _native_mcp_stdio_checks(self,database,roles,role_dsns,writer,reviewer):
         import json
