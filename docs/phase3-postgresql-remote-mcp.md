@@ -1,0 +1,48 @@
+# Native PostgreSQL remote MCP (experimental)
+
+The opt-in create_native_remote_app factory exposes stateless MCP Streamable
+HTTP through the pinned Python MCP SDK. It accepts independently verified
+context, document, knowledge and promotion role connections to the same
+authenticated PostgreSQL endpoint. No database owner credentials, schema
+changes, or SQLite content fallback are introduced.
+
+Use NativeHumanBindings for a human OAuth listener. Supply a separate
+NativeServiceBindings instance and WorkloadRegistry for a workload listener
+deployed with the existing VerifiedH11Protocol TLS 1.3 adapter. The workload
+listener requires a verified certificate on every request and matching
+OAuth principal; client-supplied certificate headers are ignored. The human
+listener rejects registered workload principals, and every native transaction
+requires an explicit human subject. Workload data transactions require an
+explicit service subject. No automatic certificate enrollment or role grants.
+
+Configure resource_url as the exact canonical HTTPS /mcp URL, issuer_url as
+the trusted issuer, and allowed_hosts as its canonical authority. The
+TokenVerifier audience and issuer must match. Configure exact HTTPS origin
+allowlists (empty is valid). Every non-metadata request is introspected and
+each tool has an independent OAuth scope check at both transport and
+invocation boundaries. No MCP session identity cache. The protected resource
+metadata describes the resource and supported scopes; this is not an
+authorization server or a complete OAuth client registration deployment.
+For the workload listener even metadata requires its verified peer.
+
+The tool subset covers project discovery, context publication and pinned
+reads, literal context search, artifact bytes and handoffs, private/shared
+knowledge publication, browse, search, history and retrieval. Only the
+workload listener exposes promotion requests and requester revocation.
+Human approval remains on the separate authorized HTTP API. Native
+transactions check current subject, suspension, project and resource
+permissions and offline recovery hold. Request content is bounded to
+2 MiB; native successful mutations retain transactional audit. HTTP admission
+and response-status audit use a separate explicit protected metadata store,
+not an atomic cross-store transaction or per-tool success attestation.
+No automatic retries after uncertain writes.
+
+Required native PostgreSQL CI uses actual SDK Streamable HTTP clients
+over ASGI transport, mocked introspection, and trusted certificate metadata
+fixtures. It exercises distinct tenant identities, token switching,
+scope denial, context/artifact/handoff/knowledge exchange, membership
+revocation, private ownership, promotion request, certificate mismatch
+and disable. Real network TLS, external IdP, deployment and external
+AI-host acceptance are not claimed. Semantic, ingestion and organization
+MCP tools are subsequent work. Do not expose this prototype to untrusted
+networks before independent deployment/security acceptance.
