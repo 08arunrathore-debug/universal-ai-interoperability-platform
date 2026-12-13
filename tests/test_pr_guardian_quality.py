@@ -59,6 +59,7 @@ except:
         self.assertEqual(issues[0].severity,"critical")
         self.assertNotIn(token,repr(issues[0]))
         self.assertNotIn(token,repr(issues[0].report("example.txt")))
+        self.assertNotIn(token,guardian.safe("unexpected value: "+token))
 
     def test_malformed_or_oversized_source_rejected(self):
         with self.assertRaises(SyntaxError):
