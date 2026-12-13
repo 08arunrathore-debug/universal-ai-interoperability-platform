@@ -264,7 +264,7 @@ def _base_context(gh,pr,f):
         return ""
     try:
         source=source_text(gh,f["filename"],pr["base"]["sha"])
-        return source if len(source)<=6000 else ""
+        return source if len(source.encode("utf-8"))<=2000 else ""
     except Exception:
         return ""
 
@@ -299,10 +299,12 @@ def _review_response(response,path,patch):
 def _review_file(pr,f,policy,base_context):
     path=f["filename"]
     prompt=_review_prompt(pr,f,base_context)
+    if len((policy+prompt).encode("utf-8"))>12000:
+        raise ReviewDiagnostic("PATCH_BUDGET",path)
     try:
         response=request("http://127.0.0.1:11434/api/chat",method="POST",timeout=180,data={
             "model":MODEL,"stream":False,"format":REVIEW_SCHEMA,
-            "options":{"temperature":0,"num_ctx":8192,"num_predict":1600},
+            "options":{"temperature":0,"num_ctx":16384,"num_predict":1600},
             "messages":[{"role":"system","content":policy},{"role":"user","content":prompt}]})
     except Exception as exc:
         raise request_diagnostic(exc,path) from None
@@ -399,6 +401,11 @@ def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
     gates=inspect_gates(gh,pr,required=set().union(*REQUIRED.values(),{STATUS}),
         status_context=STATUS,sensitive=sensitive,
         enabled=os.environ.get("GUARDIAN_AUTOMERGE")=="true",review_state=state)
+    try:
+        ci=ci_state(gh,pr)
+        gates.insert(0,gate("Required CI inventory",not ci,"; ".join(ci) if ci else "All required workflows and jobs passed."))
+    except Exception:
+        gates.insert(0,unknown("Required CI inventory","Could not verify workflow/job results."))
     body=_render_report(sha,base,heading,problems,findings,gates)
     summary=os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
