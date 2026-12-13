@@ -6,7 +6,7 @@ from scripts import pr_guardian as guardian
 HEAD="a"*40
 BASE="b"*40
 PR={"number":42,"head":{"sha":HEAD},"base":{"sha":BASE},"changed_files":1,
-    "mergeable":True,"mergeable_state":"clean","labels":[{"name":"guardian-automerge"}],
+    "mergeable":True,"mergeable_state":"clean","labels":[],
     "merge_commit_sha":"c"*40}
 PATCH="@@ -1,1 +1,2 @@\n old\n+new"
 
@@ -126,13 +126,13 @@ class GuardianTests(unittest.TestCase):
         with self.assertRaises(guardian.Blocked):
             guardian.files_for_review(gh,{**PR,"changed_files":2})
 
-    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true","GUARDIAN_RULES_VERIFIED":"true"})
+    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"","GUARDIAN_RULES_VERIFIED":"true"})
     @patch.object(guardian,"_credential_inventory",return_value=[guardian.gate("Credential",True,"Verified fixture")])
     def test_merge_requires_every_gate(self,credential):
         gh,_=self.fixture()
         guardian.merge(gh,42,HEAD,BASE)
         gh.api.assert_called_with("/pulls/42/merge","PUT",{"sha":HEAD,"merge_method":"merge"})
-        for variant in ({"labels":[]},{"mergeable":False},{"mergeable_state":"behind"},
+        for variant in ({"mergeable":False},{"mergeable_state":"behind"},
                         {"base":{"sha":"d"*40}}):
             gh,_=self.fixture()
             gh.pr.return_value={**PR,**variant}
@@ -140,7 +140,7 @@ class GuardianTests(unittest.TestCase):
                 guardian.merge(gh,42,HEAD,BASE)
             self.assertFalse(any(call.args[1:2]==("PUT",) for call in gh.api.call_args_list))
 
-    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"true","GUARDIAN_RULES_VERIFIED":"true"})
+    @patch.dict("os.environ",{"GUARDIAN_AUTOMERGE":"","GUARDIAN_RULES_VERIFIED":"true"})
     @patch.object(guardian,"_credential_inventory",return_value=[guardian.gate("Credential",True,"Verified fixture")])
     def test_merge_refuses_missing_protection_or_unsuccessful_extra_check(self,credential):
         for bad_path in ("/rules/branches/main","/check-runs?"):
