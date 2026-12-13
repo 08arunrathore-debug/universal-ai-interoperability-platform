@@ -81,9 +81,10 @@ expired policies, changed objectives, changed observations, nonproduction
 records and unfulfilled objectives. Never use a prior release receipt in
 place of the new acceptance record.
 
-The verifier is deliberately stateless. A caller must maintain a durable
-challenge issuance/consumption ledger and check revocation and freshness
-through its trusted operational process. Repeating the same valid package
+The verifier is deliberately stateless. For durable single-use acceptance,
+use the separate operator-side ledger documented in
+[recovery-acceptance-ledger.md](recovery-acceptance-ledger.md). Check current
+signer authorization and trust through the independent operational process. Repeating the same valid package
 within its policy window can verify again; the receipt explicitly reports
 single_use_enforced=false. Signatures authenticate attestations, not facts
 or trusted timestamps. The independently managed policy, protected private
