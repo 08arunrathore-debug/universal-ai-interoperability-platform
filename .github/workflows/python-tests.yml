@@ -72,8 +72,13 @@ jobs:
           -r dependency-locks/postgres-ci.txt
       - run: python -m pip check
       - run: python -m pip_audit --local --strict
-      - name: Exercise real PostgreSQL and pgvector
+      - name: Acquire pinned Vault binary for combined broker integration
         shell: bash
+        run: bash scripts/ci-vault-integration.sh
+      - name: Exercise real PostgreSQL, pgvector and Vault-backed broker
+        shell: bash
+        env:
+          UAI_TEST_POSTGRES_LIVE_VAULT: '1'
         run: |
           set -euo pipefail
           export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
