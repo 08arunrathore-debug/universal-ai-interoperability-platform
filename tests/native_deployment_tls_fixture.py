@@ -53,10 +53,14 @@ async def verify_native_deployment_tls(test,owner,dsn,roles,role_dsns,writer):
     verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
         client_secret="fixture",issuer=issuer,audience="deployment-fixture",required_scope="platform.access"),
         transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
-    project="deployment-tls-fixture"
-    with owner.transaction() as conn:
-        conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
-        conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,writer.user_id))
+    # Reuse the existing CI project for read-only HTTP probes. A new project
+    # would change the downstream backup/quarantine inventory and its exact
+    # historical-scope assertions. Do not remove or loosen those assertions.
+    project="p"
+    with owner.transaction(read_only=True) as conn:
+        test.assertEqual(conn.execute(
+            "SELECT role FROM uai_persistence.memberships WHERE tenant_id='t' AND project_id=%s AND user_id=%s",
+            (project,writer.user_id)).fetchone(),("writer",))
     with tempfile.TemporaryDirectory() as tmp:
         audit=ContextStore(Path(tmp)/"audit.sqlite")
         app=create_postgres_app(deployment.runtime_database("context"),deployment.runtime_database("document"),
