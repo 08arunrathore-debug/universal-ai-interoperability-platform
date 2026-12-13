@@ -575,8 +575,9 @@ def main():
         pr=gh.pr(number)
         if os.environ["GITHUB_EVENT_NAME"]!="workflow_dispatch" and pr["head"]["sha"]!=run["head_sha"]:
             return
-        if sys.argv[1]=="setup-failed":
-            report(gh,pr,[ReviewDiagnostic("MODEL_SETUP").message()],[],False)
+        if sys.argv[1] in ("setup-failed","linter-setup-failed"):
+            code="MODEL_SETUP" if sys.argv[1]=="setup-failed" else "LINTER_UNAVAILABLE"
+            report(gh,pr,[ReviewDiagnostic(code).message()],[],False)
         elif sys.argv[1]=="preflight":
             problems=ci_state(gh,pr)
             if problems:
