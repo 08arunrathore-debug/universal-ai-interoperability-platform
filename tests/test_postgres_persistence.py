@@ -1124,6 +1124,25 @@ class RealPostgresTests(unittest.TestCase):
                     "sequence":conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone(),
                 }
         before=state()
+        # Catalog/ACL changes after the authenticated archive was restored must
+        # fail before quarantine or release writes. Repair the injected drift
+        # only within this disposable fixture to continue the next drill.
+        with failed.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.memberships DISABLE TRIGGER recovery_guard_row")
+        with self.assertRaisesRegex(RecoveryError,"historical replay trigger inventory changed"):
+            release_held(failed,reference,manifest,key,evidence,source_database=source_name,
+                         isolated=True,consent=True)
+        assert_held(failed)
+        with failed.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.memberships ENABLE ALWAYS TRIGGER recovery_guard_row")
+            conn.execute("GRANT USAGE ON SCHEMA uai_persistence TO uai_ci_context")
+        with self.assertRaisesRegex(RecoveryError,"unexpected nonowner grants"):
+            release_held(failed,reference,manifest,key,evidence,source_database=source_name,
+                         isolated=True,consent=True)
+        assert_held(failed)
+        with failed.transaction() as conn:
+            conn.execute("REVOKE USAGE ON SCHEMA uai_persistence FROM uai_ci_context")
+        self.assertEqual(state(),before)
         # Fail after the actual hold DROP and all fence writes, before commit.
         # The transaction must roll back DDL, memberships, policies and receipt.
         calls=0
