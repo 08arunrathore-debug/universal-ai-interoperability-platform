@@ -1065,7 +1065,8 @@ class RealPostgresTests(unittest.TestCase):
             # in this offline fixture. Those objectives must remain unknown.
             observation=RecoveryObservation(
                 environment="ci",archive_digest=sha256(sealed.read_bytes()).hexdigest(),
-                manifest_digest=fenced.platform.digest,operator="ci-operator",reviewer="ci-fixture-reviewer",
+                manifest_digest=fenced.platform.digest,source_database=restored.target.database,
+                target_database=held.target.database,operator="ci-operator",reviewer="ci-fixture-reviewer",
                 incident_at=incident_at,restore_started_at=restore_started_at,
                 held_verified_at=held_verified_at,release_verified_at=release_verified_at,
                 evidence=(EvidenceCheck("archive_authentication",True,fenced.fence_digest),))
