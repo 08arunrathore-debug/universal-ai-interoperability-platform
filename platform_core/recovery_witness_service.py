@@ -6,11 +6,14 @@ activation is performed by this service.
 """
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import ipaddress
 import json
 from pathlib import Path
 import signal
 import sys
+
+from cryptography import x509
 
 from .identity_cli import _existing_private_path
 from .postgres_recovery_readiness import _digest
@@ -108,6 +111,14 @@ def prepare(config):
         public_key=config.public_key,expected_baseline_digest=config.baseline_digest)
     witness.latest(minimum_digest=config.minimum_digest)
     try:
+        with config.certificate.open("rb") as stream:
+            pem=stream.read(1024*1024+1)
+        if len(pem)>1024*1024:
+            raise ValueError("certificate chain exceeds bound")
+        certificate=x509.load_pem_x509_certificate(pem)
+        now=datetime.now(timezone.utc)
+        if not certificate.not_valid_before_utc<=now<=certificate.not_valid_after_utc:
+            raise ValueError("server certificate not currently valid")
         context=server_context(certificate=config.certificate,key=config.key,client_ca=config.client_ca)
     except (OSError,ValueError):
         raise RecoveryError("witness TLS configuration failed") from None
