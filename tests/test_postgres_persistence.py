@@ -724,6 +724,8 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(verify_native_action_api(self,database,roles,writer,reviewer,worker))
             from native_outbox_api_fixture import verify_native_outbox_api
             asyncio.run(verify_native_outbox_api(self,database,roles,writer,worker))
+            from native_end_to_end_fixture import verify_native_end_to_end
+            asyncio.run(verify_native_end_to_end(self,database,roles,role_dsns,writer,reviewer,worker))
             if os.environ.get("UAI_TEST_POSTGRES_NATIVE_CODEX")=="1":
                 from native_codex_host_fixture import verify_native_codex_host
                 verify_native_codex_host(self,database,roles,role_dsns,writer,reviewer)
