@@ -74,7 +74,7 @@ class _HumanDatabase(PostgresDatabase):
             yield conn
 
 
-def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store):
+def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None):
     """Opt-in HTTP subset; explicit SQLite store is security-event metadata only.
 
     The operator must verify both native targets/role profiles and use the
@@ -88,6 +88,13 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
             or not isinstance(bindings,NativeHumanBindings) or not isinstance(verifier,TokenVerifier)
             or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit native role targets, bindings, verifier and security audit store required")
+    # Enable the knowledge slice only with both dedicated roles. No implicit fallback.
+    if knowledge_database is not None or promotion_database is not None:
+        targets=(context_database,document_database,knowledge_database,promotion_database)
+        if (any(not isinstance(db,PostgresDatabase) for db in targets)
+                or len({db.target.database for db in targets})!=1
+                or len({db.target.role for db in targets})!=len(targets)):
+            raise ValueError("distinct native knowledge and promotion role targets required")
     app=FastAPI(title="Native PostgreSQL context API prototype",docs_url=None,redoc_url=None,openapi_url=None)
     app.add_middleware(TelemetryMiddleware)
     app.add_middleware(BodyLimitMiddleware,max_body_bytes=2*1024*1024)
@@ -263,5 +270,9 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
             raise HTTPException(404, "Not found") from None
         except ValueError:
             raise HTTPException(422, "Invalid page") from None
+
+    if knowledge_database is not None:
+        from .postgres_knowledge_api import register_native_knowledge_routes
+        register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database)
 
     return app
