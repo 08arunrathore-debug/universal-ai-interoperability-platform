@@ -8,6 +8,9 @@ is provided.
 
 ## Provisioning
 
+For the supervised service entry point and strict configuration, see
+[recovery-witness-service.md](recovery-witness-service.md).
+
 - Deploy the SQLite witness on independent storage, with the baseline,
   ledger identity and checkpoint signing key authenticated out of band.
 - Use a dedicated private network and dedicated certificate authority.

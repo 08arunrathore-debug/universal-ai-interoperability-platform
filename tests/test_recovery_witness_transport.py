@@ -2,8 +2,13 @@
 from datetime import datetime, timedelta, timezone
 import http.client
 import ipaddress
+import json
 from pathlib import Path
+import select
+import socket
 import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,6 +22,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from platform_core.postgres_recovery_acceptance import AcceptancePolicy
 from platform_core.postgres_recovery_readiness import RecoveryObjectives
 from platform_core.recovery import RecoveryError
+from platform_core.recovery_witness_service import load_config, prepare
 from platform_core.recovery_acceptance_ledger import initialize_ledger
 from platform_core.recovery_checkpoint_witness import initialize_witness
 from platform_core.recovery_ledger_checkpoints import (
@@ -224,3 +230,145 @@ class RemoteWitnessTests(unittest.TestCase):
         self.assertEqual(client.publication_status(proposal,minimum_digest=self.minimum)["state"],
                          "published_current")
         self.assertEqual(client.latest(minimum_digest=proposal.fingerprint()),proposal)
+
+
+    def service_config(self):
+        cert,key,_=self.identities["server"]
+        for path in (cert,key,self.ca):
+            path.chmod(0o600)
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1",0))
+            port=probe.getsockname()[1]
+        self.config_path=self.root/"service.json"
+        self.config_path.touch(mode=0o600)
+        return {
+            "version":1,"bind":"127.0.0.1","port":port,
+            "witness_path":str(self.witness.path),"ledger_id":self.ledger_id,
+            "checkpoint_public_key":self.public.hex(),"baseline_digest":self.minimum,
+            "minimum_digest":self.minimum,"certificate":str(cert),"key":str(key),
+            "client_ca":str(self.ca),"reader_pins":[self.identities["reader"][2]],
+            "publisher_pins":[self.identities["publisher"][2]],
+        }
+
+    def write_config(self,config):
+        self.config_path.write_text(json.dumps(config),encoding="utf-8")
+        return load_config(self.config_path)
+
+    def test_service_startup_check_is_read_only(self):
+        config=self.write_config(self.service_config())
+        before=self.witness.path.read_bytes()
+        witness,context=prepare(config)
+        self.assertEqual(witness.latest(),self.baseline)
+        self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
+        self.assertEqual(self.witness.path.read_bytes(),before)
+        result=subprocess.run([sys.executable,"-m","platform_core.recovery_witness_service",
+                               "check","--config",str(self.config_path)],
+                              capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(result.stdout.strip(),"witness configuration verified")
+        self.assertEqual(self.witness.path.read_bytes(),before)
+
+    def test_service_config_rejects_unsafe_bind_schema_and_permissions(self):
+        config=self.service_config()
+        for changes in (
+            {"bind":"0.0.0.0"},{"bind":"8.8.8.8"},{"bind":"localhost"},
+            {"port":0},{"port":443},{"port":True},{"version":True},
+            {"extra":"unknown"},{"checkpoint_public_key":"bad"},
+            {"key":"relative.key"},{"reader_pins":config["publisher_pins"]},
+            {"reader_pins":[config["reader_pins"][0]]*2},
+            {"reader_pins":[],"publisher_pins":[]},
+        ):
+            with self.subTest(changes=changes),self.assertRaises(RecoveryError):
+                self.write_config({**config,**changes})
+        self.config_path.write_text('{"version":1,"version":1}',encoding="utf-8")
+        with self.assertRaises(RecoveryError):
+            load_config(self.config_path)
+        self.write_config(config)
+        self.config_path.chmod(0o644)
+        with self.assertRaises(RecoveryError):
+            load_config(self.config_path)
+        self.config_path.chmod(0o600)
+        key=Path(config["key"])
+        key.chmod(0o644)
+        with self.assertRaises(RecoveryError):
+            load_config(self.config_path)
+
+    def test_service_startup_rejects_stale_pin_or_mismatched_tls_key(self):
+        config=self.service_config()
+        with self.assertRaisesRegex(RecoveryError,"rolled back or diverged"):
+            prepare(self.write_config({**config,"minimum_digest":"f"*64}))
+        with self.assertRaisesRegex(RecoveryError,"TLS configuration failed"):
+            prepare(self.write_config({**config,"key":str(self.identities["reader"][1])}))
+        self.assertEqual(self.witness.latest(),self.baseline)
+
+    def test_service_cli_refuses_invalid_config_without_secret_details(self):
+        config=self.service_config()
+        self.write_config(config)
+        self.config_path.write_text('{"private fixture":"secret-value"}',encoding="utf-8")
+        result=subprocess.run([sys.executable,"-m","platform_core.recovery_witness_service",
+                               "check","--config",str(self.config_path)],
+                              capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,1)
+        self.assertNotIn("secret-value",result.stderr)
+        self.assertNotIn(str(self.config_path),result.stderr)
+        self.assertEqual(result.stdout,"")
+
+    def test_service_process_start_publish_sigterm_and_restart(self):
+        config=self.service_config()
+        self.write_config(config)
+
+        def start():
+            process=subprocess.Popen([sys.executable,"-m","platform_core.recovery_witness_service",
+                                      "serve","--config",str(self.config_path)],
+                                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.addCleanup(cleanup,process)
+            ready,_,_=select.select([process.stdout],[],[],15)
+            self.assertTrue(ready,"service readiness deadline exceeded")
+            self.assertEqual(process.stdout.readline().strip(),"witness service ready")
+            return process
+
+        def cleanup(process):
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
+        process=start()
+        client=RemoteWitness("127.0.0.1",config["port"],context=self.context("publisher"),
+            server_pin=self.identities["server"][2],ledger_id=self.ledger_id,public_key=self.public)
+        proposal=self.proposal(client)
+        self.assertTrue(client.publish_verified(self.ledger,proposal,
+            minimum_digest=self.minimum,consent=True)["witness_published"])
+        process.terminate()
+        self.assertEqual(process.wait(timeout=15),0)
+        # Restart against the externally retained newer checkpoint.
+        self.write_config({**config,"minimum_digest":proposal.fingerprint()})
+        restarted=start()
+        self.assertEqual(client.latest(minimum_digest=proposal.fingerprint()),proposal)
+        restarted.terminate()
+        self.assertEqual(restarted.wait(timeout=15),0)
+
+
+    def test_service_refuses_occupied_bind_address(self):
+        config=self.service_config()
+        self.write_config({**config,"port":self.server.server_port})
+        result=subprocess.run([sys.executable,"-m","platform_core.recovery_witness_service",
+                               "serve","--config",str(self.config_path)],
+                              capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,1)
+        self.assertNotIn("witness service ready",result.stdout)
+        self.assertEqual(self.client().latest(minimum_digest=self.minimum),self.baseline)
+
+
+    def test_service_refuses_expired_certificate_before_loading_tls(self):
+        config=self.service_config()
+        key=ec.generate_private_key(ec.SECP256R1())
+        cert=_certificate("expired",key,_name("expired"),key,
+                          self.now-timedelta(days=3),server=True)
+        path=self.root/"expired.pem"
+        path.touch(mode=0o600)
+        path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        validated=self.write_config({**config,"certificate":str(path)})
+        with patch("platform_core.recovery_witness_service.server_context") as context:
+            with self.assertRaisesRegex(RecoveryError,"TLS configuration failed"):
+                prepare(validated)
+            context.assert_not_called()
