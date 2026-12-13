@@ -1,0 +1,135 @@
+"""Required disposable native task HTTP lifecycle regression."""
+import json
+from pathlib import Path
+import tempfile
+import time
+import httpx
+
+from platform_core.context_store import ContextStore
+from platform_core.model_gateway import LocalModelTarget
+from platform_core.postgres_api import NativeHumanBindings
+from platform_core.postgres_workload_api import NativeServiceBindings
+from platform_core.postgres_context_store import PostgresContextStore
+from platform_core.postgres_deployment_registry import DeploymentAdmin
+from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
+from platform_core.postgres_task_api import create_postgres_task_app
+from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
+
+
+async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
+    project="native-task-api"
+    with database.transaction() as conn:
+        conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
+        for actor in (writer,reviewer,worker):
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",
+                         (project,actor.user_id))
+    context=PostgresContextStore(roles["context"]).publish(writer,project,"Task input","Synthetic pinned body")
+    admin=DeploymentAdmin(database)
+    admin.provision_model("t",project,"model",LocalModelTarget("fixture:tag","a"*64,64))
+    admin.provision_agent("t",project,"agent","model",["text.generate"])
+    ExecutionBudgetAdmin(database).provision("t",project,128)
+    issuer="https://issuer.example"
+    scopes="platform.access task.read task.submit task.cancel task.approve task.execution.approve task.execution.claim task.execution.recover task.local_dispatch.approve task.local_dispatch.run"
+    claims={"active":True,"iss":issuer,"sub":"writer","aud":"task-api","scope":scopes,
+            "token_type":"Bearer","exp":time.time()+3600}
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield json.dumps(claims).encode()
+
+    verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
+        client_secret="fixture",issuer=issuer,audience="task-api",required_scope="platform.access"),
+        transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
+
+    class Local:
+        calls=0
+        async def complete(self,target,messages,max_tokens):
+            self.calls+=1
+            test.assertEqual(target.digest,"a"*64)
+            test.assertIn("Synthetic pinned body",messages[0]["content"])
+            return {"text":"Synthetic task result","usage":{"prompt_tokens":20,"completion_tokens":4}}
+
+    local=Local()
+    with tempfile.TemporaryDirectory() as tmp:
+        audit=ContextStore(Path(tmp)/"audit.sqlite")
+        registry=WorkloadRegistry(audit)
+        uri="spiffe://fixture.example/task-worker"
+        registry.provision("e"*64,uri,"t",worker.user_id)
+        peer=VerifiedPeer("e"*64,(uri,),time.time()-60,time.time()+3600)
+        mappings={(issuer,"writer"):writer,(issuer,"reviewer"):reviewer,(issuer,"worker"):worker}
+        targets=tuple(roles[n] for n in ("intent","execution","attempt","dispatch"))
+        with test.assertRaises(ValueError):
+            create_postgres_task_app(*targets[:3],targets[2],NativeHumanBindings(mappings),
+                                     verifier,audit_store=audit)
+        human=create_postgres_task_app(*targets,NativeHumanBindings(mappings),verifier,audit_store=audit)
+        service=create_postgres_task_app(*targets,NativeServiceBindings(mappings),verifier,
+                                         audit_store=audit,workloads=registry,local_client=local)
+        async def adapter(scope,receive,send):
+            await service({**scope,"uaip.verified_peer":peer},receive,send)
+        headers={"Authorization":"Bearer fixture"}
+        root="/v1/projects/"+project+"/tasks"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),base_url="https://human.example") as h, \
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=adapter),base_url="https://workload.example") as w, \
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=service),base_url="https://workload.example") as bare:
+            async def call(client,method,path,status,body=None):
+                response=await client.request(method,path,headers=headers,**({} if body is None else {"json":body}))
+                test.assertEqual(response.status_code,status,f"{method} {path}: {response.text}")
+                test.assertEqual(response.headers.get("cache-control"),"no-store")
+                return response.json()
+            body={"target_agent":"agent","objective":"Summarize pinned source","request_key":"native-task-api",
+                  "capabilities":["text.generate"],"context_refs":[{"context_id":context["context_id"],"version":1}],
+                  "max_tokens":32,"max_runtime_seconds":90}
+            claims["scope"]="platform.access task.submit"
+            await call(h,"POST",root,403,body)
+            claims["scope"]=scopes
+            task=await call(h,"POST",root,201,body)
+            test.assertEqual(task["status"],"approval")
+            test.assertFalse(task["executable"])
+            test.assertEqual(await call(h,"POST",root,201,body),task)
+            path=root+"/"+task["task_id"]
+            await call(h,"POST",path+"/decision",404,{"approved":True,"expected_revision":1,"binding":task["binding"]})
+            claims["sub"]="reviewer"
+            await call(h,"POST",path+"/decision",422,{"approved":"true","expected_revision":1,"binding":task["binding"]})
+            approved=await call(h,"POST",path+"/decision",200,{"approved":True,"expected_revision":1,"binding":task["binding"]})
+            test.assertEqual(approved["status"],"approved")
+            preview=await call(h,"POST",path+"/admission/preview",200,{"worker":worker.user_id})
+            admit={"worker":worker.user_id,"binding":preview["binding"],"consent":True}
+            await call(h,"POST",path+"/admission/approve",409,{**admit,"binding":"wrong"})
+            await call(h,"POST",path+"/admission/approve",200,admit)
+            claims["sub"]="worker"
+            await call(h,"GET",path,403)
+            await call(bare,"POST",path+"/admission/claim",401,{"binding":preview["binding"]})
+            await call(w,"POST",path+"/decision",404,{"approved":True,"expected_revision":1,"binding":task["binding"]})
+            claim=await call(w,"POST",path+"/admission/claim",200,{"binding":preview["binding"]})
+            await call(w,"POST",path+"/admission/claim",409,{"binding":preview["binding"]})
+            claims["sub"]="reviewer"
+            await call(w,"GET",path,403)
+            dispatch=await call(h,"POST",path+"/dispatch/preview",200,{"claim_id":claim["claim_id"]})
+            run={"claim_id":claim["claim_id"],"dispatch_binding":dispatch["dispatch_binding"]}
+            await call(h,"POST",path+"/dispatch/run",404,run)
+            claims["sub"]="worker"
+            await call(w,"POST",path+"/dispatch/run",404,run)
+            test.assertEqual(local.calls,0)
+            claims["sub"]="reviewer"
+            await call(h,"POST",path+"/dispatch/approve",422,{**run,"consent":False})
+            await call(h,"POST",path+"/dispatch/approve",200,{**run,"consent":True})
+            claims["sub"]="worker"
+            result=await call(w,"POST",path+"/dispatch/run",200,run)
+            test.assertEqual(result["status"],"completed")
+            test.assertEqual(result["result"],"Synthetic task result")
+            await call(w,"POST",path+"/dispatch/run",409,run)
+            test.assertEqual(local.calls,1)
+            await call(w,"POST",path+"/execution/finish",404,{})
+            claims["sub"]="reviewer"
+            state=await call(h,"GET",path+"/execution",200)
+            test.assertEqual(state["outcome"]["result"],"Synthetic task result")
+            listing=await call(h,"GET",root,200)
+            test.assertEqual([row["task_id"] for row in listing["items"]],[task["task_id"]])
+            test.assertNotIn("objective",listing["items"][0])
+            await call(h,"GET",path+"/events",200)
+            await call(h,"POST",path+"/execution/recover",409,{"claim_id":claim["claim_id"],"consent":True})
+            claims["sub"]="worker"
+            registry.set_enabled("e"*64,False)
+            await call(w,"GET",path,401)
+    print("Native task HTTP: independent approval, workload claim, consent-bound local dispatch and durable result verified")
