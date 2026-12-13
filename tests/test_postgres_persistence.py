@@ -709,6 +709,141 @@ class RealPostgresTests(unittest.TestCase):
         if os.environ.get("UAI_TEST_POSTGRES_NATIVE_HTTP")=="1":
             asyncio.run(self._native_http_checks(database,roles,writer,reviewer,worker))
             asyncio.run(self._native_knowledge_http_checks(database,roles,writer,reviewer,worker))
+            asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
+
+    async def _native_workload_http_checks(self,database,roles,reviewer,worker):
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        import httpx
+        from platform_core.context_store import ContextStore, Principal
+        from platform_core.postgres_workload_api import NativeServiceBindings, create_postgres_workload_app
+        from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
+        from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
+        from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
+
+        service=Principal("t","service")
+        issuer="https://issuer.example"
+        scopes="platform.access knowledge.read knowledge.write knowledge.share knowledge.approve"
+        claims={"active":True,"iss":issuer,"sub":"service-sub","aud":"workload-api",
+                "scope":scopes,"token_type":"Bearer","exp":time.time()+3600}
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield json.dumps(claims).encode()
+        verifier=TokenVerifier(IntrospectionConfig(endpoint=issuer+"/introspect",client_id="fixture",
+            client_secret="fixture",issuer=issuer,audience="workload-api",required_scope="platform.access"),
+            transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
+        mappings={(issuer,"service-sub"):service,(issuer,"worker-sub"):worker,
+                  (issuer,"reviewer-sub"):reviewer}
+        bindings=NativeServiceBindings(mappings)
+        with tempfile.TemporaryDirectory() as tmp:
+            audit=ContextStore(Path(tmp)/"audit.sqlite")
+            registry=WorkloadRegistry(audit)
+            now=time.time()
+            service_uri="spiffe://fixture.example/service"
+            worker_uri="spiffe://fixture.example/worker"
+            reviewer_uri="spiffe://fixture.example/reviewer"
+            for fingerprint,uri,principal in (("a"*64,service_uri,service),
+                    ("b"*64,worker_uri,worker),("c"*64,reviewer_uri,reviewer)):
+                registry.provision(fingerprint,uri,principal.tenant_id,principal.user_id)
+            peers={"service":VerifiedPeer("a"*64,(service_uri,),now-60,now+3600),
+                   "worker":VerifiedPeer("b"*64,(worker_uri,),now-60,now+3600),
+                   "reviewer":VerifiedPeer("c"*64,(reviewer_uri,),now-60,now+3600),
+                   "expired":VerifiedPeer("a"*64,(service_uri,),now-120,now-60),
+                   "wrong-uri":VerifiedPeer("a"*64,(worker_uri,),now-60,now+3600)}
+            selected=[None]
+            app=create_postgres_workload_app(roles["knowledge"],roles["promotion"],bindings,
+                                             verifier,audit_store=audit,workloads=registry)
+            # Only this trusted test adapter sets ASGI peer metadata. Production
+            # uses the existing VerifiedH11Protocol mutual TLS adapter.
+            async def adapter(scope,receive,send):
+                peer=peers.get(selected[0])
+                await app({**scope,"uaip.verified_peer":peer},receive,send)
+            with self.assertRaises(ValueError):
+                create_postgres_app(roles["context"],roles["document"],bindings,verifier,audit_store=audit)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=adapter),
+                                         base_url="https://workload.example") as client:
+                root="/v1/projects/p/knowledge"
+                headers={"Authorization":"Bearer fixture-access","X-Client-Cert":"a"*64,
+                         "X-Workload-URI":service_uri}
+                async def call(method,path,status,body=None):
+                    kwargs={} if body is None else {"json":body}
+                    result=await client.request(method,root+path,headers=headers,**kwargs)
+                    self.assertEqual(result.status_code,status,result.text)
+                    self.assertEqual(result.headers.get("cache-control"),"no-store")
+                    return result.json()
+                await call("GET","",401)
+                for invalid in ("expired","wrong-uri"):
+                    selected[0]=invalid
+                    await call("GET","",401)
+                selected[0]="worker"
+                await call("GET","",403)
+                selected[0]="reviewer"
+                claims["sub"]="reviewer-sub"
+                await call("GET","",404)
+                selected[0]="service"
+                claims["sub"]="service-sub"
+                self.assertEqual({row["namespace_id"] for row in (await call("GET","",200))["items"]},
+                                 {"private","shared"})
+                body={"title":"Workload fixture","content":"private revision one","request_key":"workload-http-first"}
+                first=await call("POST","/private/items",201,body)
+                self.assertEqual(await call("POST","/private/items",201,body),first)
+                ident=first["knowledge_id"]
+                path="/private/items/"+ident
+                await call("PUT",path,200,{"title":body["title"],"content":"private revision two",
+                    "request_key":"workload-http-update","expected_version":1})
+                self.assertEqual((await call("GET",path+"?version=1",200))["content"],"private revision one")
+                self.assertEqual((await call("GET",path,200))["content"],"private revision two")
+                self.assertIn(ident,[row["knowledge_id"] for row in
+                    (await call("POST","/private/search",200,{"query":"Workload fixture"}))["items"]])
+                claims["sub"]="worker-sub"
+                selected[0]="worker"
+                await call("GET",path,404)
+                selected[0]="service"
+                claims["sub"]="service-sub"
+                request={"source_namespace":"private","knowledge_id":ident,"source_version":1,
+                         "request_key":"workload-http-promote"}
+                claims["scope"]="platform.access knowledge.read knowledge.write"
+                await call("POST","/shared/promotions",403,request)
+                claims["scope"]=scopes
+                pending=await call("POST","/shared/promotions",201,request)
+                self.assertEqual(pending["status"],"pending")
+                self.assertEqual(await call("POST","/shared/promotions",201,request),pending)
+                pid=pending["promotion_id"]
+                await call("GET","/shared/items/"+pid,404)
+                await call("GET","/shared/promotions/"+pid,404)
+                await call("POST","/shared/promotions/"+pid+"/decision",404,
+                    {"approved":True,"expected_revision":1,"binding_hash":pending["binding_hash"]})
+                human=create_postgres_app(roles["context"],roles["document"],NativeHumanBindings(mappings),
+                    verifier,audit_store=audit,knowledge_database=roles["knowledge"],
+                    promotion_database=roles["promotion"])
+                claims["sub"]="reviewer-sub"
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),
+                                              base_url="https://human.example") as reviewer_client:
+                    result=await reviewer_client.post(root+"/shared/promotions/"+pid+"/decision",
+                        headers=headers,json={"approved":True,"expected_revision":1,
+                                              "binding_hash":pending["binding_hash"]})
+                    self.assertEqual(result.status_code,200,result.text)
+                claims["sub"]="service-sub"
+                self.assertEqual((await call("GET","/shared/items/"+pid,200))["content"],"private revision one")
+                registry.set_enabled("a"*64,False)
+                await call("GET",path,401)
+                registry.set_enabled("a"*64,True)
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id='p' AND application_id='app'")
+                await call("GET",path,404)
+                await call("GET","/shared/items/"+pid,404)
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.applications SET status='enabled' WHERE tenant_id='t' AND project_id='p' AND application_id='app'")
+                await call("GET",path,200)
+                await call("POST","/shared/promotions/"+pid+"/revoke",200,{"expected_revision":2})
+                await call("GET","/shared/items/"+pid,404)
+            with audit._connect() as conn:
+                rows=[dict(row) for row in conn.execute("SELECT * FROM security_events")]
+                self.assertNotIn("private revision one",json.dumps(rows))
+                self.assertNotIn("fixture-access",json.dumps(rows))
+        print("Native PostgreSQL workload knowledge: certificate/token matching, private isolation, independent promotion and revocation verified")
 
     async def _native_knowledge_http_checks(self,database,roles,writer,reviewer,worker):
         import json
