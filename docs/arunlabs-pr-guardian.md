@@ -303,3 +303,25 @@ No new CI job name is introduced and the 14-job required inventory remains
 unchanged. Ruff includes selected Bandit-derived security checks and a
 McCabe complexity rule; separate Bandit/Radon tools and coverage analysis
 are not implemented by this change.
+
+
+## Structured changed-line evidence
+
+Each review chunk now supplies compact numbered diff rows. Only nonblank
+added and deleted rows receive identifiers such as L1 and L2; context
+lines and hunk headers are not valid finding anchors. The response schema
+restricts evidence to identifiers from that exact chunk, and independent
+validation resolves the chosen identifier to the original old/new line
+coordinate. No copied source snippet is necessary. Fabricated references,
+malformed responses and uncertain review categories remain blocking.
+A valid identifier anchors a finding but does not establish its semantic
+correctness; a diagnostic definition, test fixture or documented example
+must not be treated as evidence of a runtime failure. The policy explicitly
+requires the model to distinguish these cases.
+
+The previous PR review reported REVIEW_EVIDENCE across multiple chunks
+and mistook the LINTER_UNAVAILABLE message definition for an actual error.
+The Python 3.13 CI run instead verified installation and execution of the
+pinned Ruff binary. Regression tests verify the new evidence protocol;
+live model reliability requires confirmation after this trusted policy
+change lands on main. No merge gate is bypassed.
