@@ -1,4 +1,5 @@
 """Deterministic Guardian rules and integration with the review gate."""
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -115,3 +116,12 @@ class GuardianQualityIntegration(unittest.TestCase):
         guardian.review(self.gh,7)
         self.assertFalse(report.call_args.args[-1])
         self.assertEqual(report.call_args.args[3],static.return_value)
+
+
+class StaticOrchestrationRegression(unittest.TestCase):
+    def test_refactored_helpers_stay_below_guardian_complexity_threshold(self):
+        names={"static_checks","_static_analyzers","_python_snapshots","_python_findings"}
+        source=Path(guardian.__file__).read_text(encoding="utf-8")
+        excessive=[item.fingerprint for item in analyze_python(source)
+                   if item.rule=="QUAL001" and item.fingerprint.split(":")[0] in names]
+        self.assertEqual(excessive,[])
