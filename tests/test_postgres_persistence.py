@@ -863,6 +863,18 @@ class RealPostgresTests(unittest.TestCase):
         from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
         from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
 
+        from platform_core.semantic_memory import EmbeddingUnavailable
+        class Embedder:
+            fingerprint="native-http-semantic-fixture-v1"
+            calls=0
+            unavailable=False
+            def embed(self,texts):
+                self.calls+=1
+                if self.unavailable:
+                    raise EmbeddingUnavailable("private runtime detail")
+                return [[1.0,0.0] if "Workload" in text or "private revision" in text else [0.0,1.0]
+                        for text in texts]
+        embedder=Embedder()
         service=Principal("t","service")
         issuer="https://issuer.example"
         scopes="platform.access knowledge.read knowledge.write knowledge.share knowledge.approve"
@@ -894,7 +906,8 @@ class RealPostgresTests(unittest.TestCase):
                    "wrong-uri":VerifiedPeer("a"*64,(worker_uri,),now-60,now+3600)}
             selected=[None]
             app=create_postgres_workload_app(roles["knowledge"],roles["promotion"],bindings,
-                                             verifier,audit_store=audit,workloads=registry)
+                                             verifier,audit_store=audit,workloads=registry,
+                                             semantic_database=roles["semantic"],embedder=embedder)
             # Only this trusted test adapter sets ASGI peer metadata. Production
             # uses the existing VerifiedH11Protocol mutual TLS adapter.
             async def adapter(scope,receive,send):
@@ -914,6 +927,8 @@ class RealPostgresTests(unittest.TestCase):
                     self.assertEqual(result.headers.get("cache-control"),"no-store")
                     return result.json()
                 await call("GET","",401)
+                await call("POST","/private/semantic-search",401,{"query":"Workload"})
+                self.assertEqual(embedder.calls,0)
                 for invalid in ("expired","wrong-uri"):
                     selected[0]=invalid
                     await call("GET","",401)
@@ -931,15 +946,34 @@ class RealPostgresTests(unittest.TestCase):
                 self.assertEqual(await call("POST","/private/items",201,body),first)
                 ident=first["knowledge_id"]
                 path="/private/items/"+ident
+                index="/private/semantic-index/"+ident
+                search="/private/semantic-search"
+                indexed=await call("POST",index,200)
+                self.assertEqual(indexed["version"],1)
+                self.assertEqual(await call("POST",index,200),indexed)
+                hit=await call("POST",search,200,{"query":"Workload","mode":"hybrid"})
+                self.assertEqual(hit["items"][0]["knowledge_id"],ident)
+                self.assertNotIn("content",hit["items"][0])
+                self.assertEqual(hit["mode"],"hybrid")
                 await call("PUT",path,200,{"title":body["title"],"content":"private revision two",
                     "request_key":"workload-http-update","expected_version":1})
                 self.assertEqual((await call("GET",path+"?version=1",200))["content"],"private revision one")
                 self.assertEqual((await call("GET",path,200))["content"],"private revision two")
+                stale=await call("POST",search,200,{"query":"Workload"})
+                self.assertNotIn(ident,[row["knowledge_id"] for row in stale["items"]])
+                self.assertEqual((await call("POST",index,200))["version"],2)
+                self.assertIn(ident,[row["knowledge_id"] for row in (await call("POST",search,200,{"query":"Workload"}))["items"]])
+                embedder.unavailable=True
+                self.assertEqual((await call("POST",search,503,{"query":"Workload"}))["detail"],"Knowledge embedding unavailable")
+                embedder.unavailable=False
                 self.assertIn(ident,[row["knowledge_id"] for row in
                     (await call("POST","/private/search",200,{"query":"Workload fixture"}))["items"]])
                 claims["sub"]="worker-sub"
                 selected[0]="worker"
                 await call("GET",path,404)
+                before=embedder.calls
+                await call("POST",search,404,{"query":"Workload"})
+                self.assertEqual(embedder.calls,before)
                 selected[0]="service"
                 claims["sub"]="service-sub"
                 request={"source_namespace":"private","knowledge_id":ident,"source_version":1,
@@ -957,7 +991,7 @@ class RealPostgresTests(unittest.TestCase):
                     {"approved":True,"expected_revision":1,"binding_hash":pending["binding_hash"]})
                 human=create_postgres_app(roles["context"],roles["document"],NativeHumanBindings(mappings),
                     verifier,audit_store=audit,knowledge_database=roles["knowledge"],
-                    promotion_database=roles["promotion"])
+                    promotion_database=roles["promotion"],semantic_database=roles["semantic"],embedder=embedder)
                 claims["sub"]="reviewer-sub"
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),
                                               base_url="https://human.example") as reviewer_client:
@@ -967,6 +1001,24 @@ class RealPostgresTests(unittest.TestCase):
                     self.assertEqual(result.status_code,200,result.text)
                 claims["sub"]="service-sub"
                 self.assertEqual((await call("GET","/shared/items/"+pid,200))["content"],"private revision one")
+                await call("POST","/shared/semantic-index/"+pid,200)
+                self.assertIn(pid,[row["knowledge_id"] for row in (await call("POST","/shared/semantic-search",200,{"query":"Workload","mode":"hybrid"}))["items"]])
+                claims["sub"]="reviewer-sub"
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human),
+                                              base_url="https://human.example") as reviewer_client:
+                    result=await reviewer_client.post(root+"/shared/semantic-search",
+                        headers=headers,json={"query":"Workload","mode":"hybrid"})
+                    self.assertEqual(result.status_code,200,result.text)
+                    self.assertIn(pid,[row["knowledge_id"] for row in result.json()["items"]])
+                    before=embedder.calls
+                    result=await reviewer_client.post(root+"/private/semantic-search",
+                        headers=headers,json={"query":"Workload"})
+                    self.assertEqual(result.status_code,404)
+                    self.assertEqual(embedder.calls,before)
+                claims["sub"]="service-sub"
+                embedder.fingerprint="unexpected-model"
+                await call("POST",search,503,{"query":"Workload"})
+                embedder.fingerprint="native-http-semantic-fixture-v1"
                 registry.set_enabled("a"*64,False)
                 await call("GET",path,401)
                 registry.set_enabled("a"*64,True)
@@ -974,11 +1026,13 @@ class RealPostgresTests(unittest.TestCase):
                     conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id='p' AND application_id='app'")
                 await call("GET",path,404)
                 await call("GET","/shared/items/"+pid,404)
+                self.assertNotIn(pid,[row["knowledge_id"] for row in (await call("POST","/shared/semantic-search",200,{"query":"Workload"}))["items"]])
                 with database.transaction() as conn:
                     conn.execute("UPDATE uai_persistence.applications SET status='enabled' WHERE tenant_id='t' AND project_id='p' AND application_id='app'")
                 await call("GET",path,200)
                 await call("POST","/shared/promotions/"+pid+"/revoke",200,{"expected_revision":2})
                 await call("GET","/shared/items/"+pid,404)
+                self.assertNotIn(pid,[row["knowledge_id"] for row in (await call("POST","/shared/semantic-search",200,{"query":"Workload"}))["items"]])
             with audit._connect() as conn:
                 rows=[dict(row) for row in conn.execute("SELECT * FROM security_events")]
                 self.assertNotIn("private revision one",json.dumps(rows))

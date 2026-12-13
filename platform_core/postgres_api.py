@@ -146,7 +146,8 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
     return app,principal_for,invoke
 
 
-def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None):
+def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None,
+                        semantic_database=None,embedder=None):
     """Opt-in HTTP subset; explicit SQLite store is security-event metadata only.
 
     The operator must verify both native targets/role profiles and use the
@@ -167,7 +168,12 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
                 or len({db.target.database for db in targets})!=1
                 or len({db.target.role for db in targets})!=len(targets)):
             raise ValueError("distinct native knowledge and promotion role targets required")
+    from .postgres_semantic_api import semantic_configuration, register_semantic_routes
+    semantic_factory=semantic_configuration(semantic_database,embedder,
+        (context_database,document_database,knowledge_database,promotion_database))
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,database_type=_HumanDatabase)
+    if semantic_factory is not None:
+        register_semantic_routes(app,principal_for,invoke,semantic_database,semantic_factory)
 
     from .postgres_discovery_api import register_discovery_routes
     register_discovery_routes(app,principal_for,invoke,context_database,application_database=knowledge_database)
