@@ -180,7 +180,7 @@ class RemoteWitnessTests(unittest.TestCase):
         for action in (
             lambda:client.latest(minimum_digest="f"*64),
             lambda:client.publish(proposal,minimum_digest="f"*64,consent=True),
-            lambda:client.publication_status(proposal,minimum_digest="f"*64"),
+            lambda:client.publication_status(proposal,minimum_digest="f"*64),
         ):
             with self.assertRaises(RecoveryError):
                 action()
