@@ -15,11 +15,13 @@ if __package__:
     from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
+    from .pr_guardian_ruff import Ruff, RuffError
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
     from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates, auto_merge_enabled
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
+    from pr_guardian_ruff import Ruff, RuffError
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 
 REQUIRED = {
@@ -193,6 +195,7 @@ def static_checks(gh,pr,files):
     # Do not send suspected credentials into model context.
     if any(f["severity"]=="critical" for f in findings):
         return findings
+    linter=None
     for f in files:
         path=f["filename"]
         if path.endswith(".py") and f["status"]!="removed":
@@ -201,6 +204,11 @@ def static_checks(gh,pr,files):
                 after=source_text(gh,path,pr["head"]["sha"])
                 findings.extend(i.report(path) for i in new_python_issues(
                     before,after,test_file=path.startswith("tests/") or path.split("/")[-1].startswith("test_")))
+                if linter is None:
+                    linter=Ruff(os.environ.get("GUARDIAN_RUFF_BIN",""))
+                findings.extend(i.report(path) for i in linter.new_findings(before,after))
+            except RuffError:
+                raise ReviewDiagnostic("LINTER_UNAVAILABLE",path) from None
             except (SyntaxError,ValueError):
                 raise ReviewDiagnostic("STATIC_ANALYSIS",path) from None
             except Exception:
