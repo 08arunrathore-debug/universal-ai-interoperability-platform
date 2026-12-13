@@ -147,7 +147,7 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
 
 
 def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None,
-                        semantic_database=None,embedder=None):
+                        semantic_database=None,embedder=None,organization_database=None):
     """Opt-in HTTP subset; explicit SQLite store is security-event metadata only.
 
     The operator must verify both native targets/role profiles and use the
@@ -171,6 +171,11 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
     from .postgres_semantic_api import semantic_configuration, register_semantic_routes
     semantic_factory=semantic_configuration(semantic_database,embedder,
         (context_database,document_database,knowledge_database,promotion_database))
+    from .postgres_organization_api import validate_organization_target, register_organization_routes
+    org_targets=(context_database,document_database,knowledge_database,promotion_database)
+    if semantic_database is not None:
+        org_targets+=(semantic_database,)
+    validate_organization_target(organization_database,org_targets)
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,database_type=_HumanDatabase)
     if semantic_factory is not None:
         register_semantic_routes(app,principal_for,invoke,semantic_database,semantic_factory)
@@ -297,6 +302,8 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
         except ValueError:
             raise HTTPException(422, "Invalid page") from None
 
+    if organization_database is not None:
+        register_organization_routes(app,principal_for,invoke,organization_database)
     if knowledge_database is not None:
         from .postgres_knowledge_api import register_native_knowledge_routes
         register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database)
