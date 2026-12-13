@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
-from platform_core.postgres_recovery_reconciliation import reconcile, _fingerprint, _bounded
+from platform_core.postgres_recovery_reconciliation import (
+    reconcile, _fingerprint, _bounded, _schema_fingerprint,
+)
 from platform_core.recovery import RecoveryError
 
 
@@ -85,3 +87,29 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(RecoveryError):
             _bounded(conn,"SELECT 1")
         conn.execute.assert_called_once_with("SELECT * FROM (SELECT 1) AS inventory LIMIT 20001")
+
+
+    def test_exact_vector_check_dump_restore_equivalence(self):
+        metadata = ("knowledge_vectors", "knowledge_vectors_embedding_check",
+                    "c", True, False, False)
+        nested = ("CHECK ((((uai_persistence.vector_dims(embedding) >= 1) AND "
+                  "(uai_persistence.vector_dims(embedding) <= 4096)) AND "
+                  "(uai_persistence.vector_norm(embedding) > (0)::double precision)))")
+        flat = ("CHECK (((uai_persistence.vector_dims(embedding) >= 1) AND "
+                "(uai_persistence.vector_dims(embedding) <= 4096) AND "
+                "(uai_persistence.vector_norm(embedding) > (0)::double precision)))")
+        expected = _schema_fingerprint("constraints", [(*metadata, nested)])
+        self.assertEqual(expected, _schema_fingerprint("constraints", [(*metadata, flat)]))
+        for changed in (flat.replace("4096", "4095"),
+                        flat.replace(" >= 1", " >= 0"),
+                        flat.replace(" > (0)", " >= (0)"),
+                        flat.replace(" AND ", " OR ", 1)):
+            self.assertNotEqual(expected, _schema_fingerprint("constraints", [(*metadata, changed)]))
+        self.assertNotEqual(expected, _schema_fingerprint("constraints", [
+            (*metadata[:3], False, *metadata[4:], flat)]))
+        renamed = ("knowledge_vectors", "different_check", *metadata[2:])
+        self.assertNotEqual(
+            _schema_fingerprint("constraints", [(*renamed, nested)]),
+            _schema_fingerprint("constraints", [(*renamed, flat)]))
+        self.assertNotEqual(expected, _schema_fingerprint("constraints", []))
+        self.assertNotEqual(expected, _schema_fingerprint("constraints", [(*metadata, flat)]*2))
