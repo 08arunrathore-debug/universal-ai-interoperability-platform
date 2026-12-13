@@ -85,6 +85,8 @@ def _fence_digest(database, *, key, held=False, max_rows=100000):
         # omitted by pg_dump; gate ACL checks and hold are verified separately.
         schema={name:_schema_fingerprint(name,_bounded(conn,sql))
                 for name,sql in _SCHEMA.items()}
+        sidecar_schema={name:_schema_fingerprint(name,_bounded(conn,sql.replace(
+            "'uai_persistence'","'uai_recovery_fence'"))) for name,sql in _SCHEMA.items()}
         seq=conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone()
         highest=conn.execute("SELECT coalesce(max(seq),0) FROM uai_persistence.audit_events").fetchone()
         config=conn.execute("""SELECT seqincrement,seqmax,seqmin,seqcycle,seqcache
@@ -95,7 +97,7 @@ def _fence_digest(database, *, key, held=False, max_rows=100000):
                 or type(seq[1]) is not bool or type(highest[0]) is not int
                 or not highest[0]<seq[0]+int(seq[1])<=config[1]):
             raise RecoveryError("unsafe audit sequence state")
-        digest.update(json.dumps({"schema":schema,"sequence":list(seq)},
+        digest.update(json.dumps({"schema":schema,"sidecar_schema":sidecar_schema,"sequence":list(seq)},
             sort_keys=True,separators=(",",":")).encode("ascii"))
         return digest.hexdigest()
 
