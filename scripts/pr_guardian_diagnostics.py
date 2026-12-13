@@ -18,6 +18,7 @@ MESSAGES = {
     "PATCH_INCOMPLETE": "PR patch line counts do not match GitHub's change inventory.",
     "SOURCE_UNAVAILABLE": "Required bounded source snapshot is unavailable.",
     "LINTER_UNAVAILABLE": "Pinned Ruff analysis failed, was unavailable or returned invalid diagnostics.",
+    "METRICS_UNAVAILABLE": "Bandit or Radon analysis failed or returned incomplete diagnostics.",
     "STATIC_ANALYSIS": "Deterministic source or syntax analysis could not finish.",
     "MODEL_SETUP": "Local model setup failed before inference.",
     "INTERNAL_REVIEW": "Unexpected review-stage error; inspect Guardian configuration.",
