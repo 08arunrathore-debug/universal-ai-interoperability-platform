@@ -63,10 +63,10 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertFalse(uncertain)
                 self.assertIn("["+code+"]",errors[0])
                 self.assertIn("docs/a.md",errors[0])
-                self.assertEqual(request.call_args.kwargs["data"]["format"],guardian.REVIEW_SCHEMA)
+                self.assertEqual(request.call_args.kwargs["data"]["format"],guardian._evidence_schema(self.files[0]["patch"]))
 
     def test_partial_findings_survive_other_file_failure(self):
-        reviewed={**self.clean,"findings":[{"severity":"low","evidence":"new",
+        reviewed={**self.clean,"findings":[{"severity":"low","evidence":"L1",
                     "explanation":"problem","suggestion":"fix"}]}
         with patch.object(guardian,"request",side_effect=[
                 self.tags,complete(reviewed),TimeoutError("private detail")]):
