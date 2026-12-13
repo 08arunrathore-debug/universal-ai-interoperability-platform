@@ -12,10 +12,12 @@ import urllib.request
 import urllib.parse
 
 if __package__:
+    from .pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates
     from .pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from .pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from .pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
 else:
+    from pr_guardian_merge_gates import gate, unknown, inspect_gates, credential_gates
     from pr_guardian_chunks import MAX_PATCH, PatchError, plan_reviews
     from pr_guardian_diagnostics import ReviewDiagnostic as DiagnosticBase, REVIEW_SCHEMA, request_diagnostic
     from pr_guardian_quality import new_python_issues, patch_secrets, contains_secret, redact_secrets
@@ -142,7 +144,7 @@ def ci_state(gh, pr):
 def sensitive(path):
     return (path.startswith((".github/", "scripts/", "dependency-locks/", "contracts/"))
             or any(word in path.lower() for word in
-                   ("auth", "credential", "recovery", "migration", "persistence",
+                   ("guardian", "auth", "credential", "recovery", "migration", "persistence",
                     "approval", "execution", "dispatch", "outbox", "policy", "vault",
                     "identity", "security", "sandbox", "billing", "cost", "registry"))
             or path in ("pyproject.toml","requirements.txt","Dockerfile"))
@@ -358,10 +360,13 @@ def _review_state(passed,pending,phase):
     return state,heading
 
 
-def _render_report(sha,base,heading,problems,findings):
+def _render_report(sha,base,heading,problems,findings,gates=()):
     lines=[MARKER,"## ArunLabs PR Guardian","",
            "Head: "+sha+" · Base: "+base,"**"+heading+"**",""]
     lines+=["- "+safe(p) for p in problems]
+    if gates:
+        lines+=["","### Automatic merge conditions"]
+        lines+=["- "+safe(item.message()) for item in gates]
     for f in findings:
         lines+=["", "**"+f["severity"].upper()+" — "+safe(f["path"])+"**",
                 "Location: "+safe(f["line"])+" · Source: "+safe(f.get("origin","AI")),
@@ -391,7 +396,10 @@ def report(gh,pr,problems,findings,passed,*,pending=False,phase=None):
     if current["head"]["sha"]!=sha or current["base"]["sha"]!=base:
         raise Blocked("head or base changed during review")
     state,heading=_review_state(passed,pending,phase)
-    body=_render_report(sha,base,heading,problems,findings)
+    gates=inspect_gates(gh,pr,required=set().union(*REQUIRED.values(),{STATUS}),
+        status_context=STATUS,sensitive=sensitive,
+        enabled=os.environ.get("GUARDIAN_AUTOMERGE")=="true",review_state=state)
+    body=_render_report(sha,base,heading,problems,findings,gates)
     summary=os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary,"a",encoding="utf-8") as out:
@@ -443,44 +451,86 @@ def review(gh,number):
                       "\nbase="+pr["base"]["sha"]+"\n")
 
 
-def merge(gh,number,head,base):
-    # No implicit or admin bypass. A dedicated repo-limited credential is
-    # required so normal push CI runs on main after merging.
-    pr=gh.pr(number)
-    if (pr["head"]["sha"]!=head or pr["base"]["sha"]!=base or pr["mergeable"] is not True
-            or pr["mergeable_state"]!="clean" or not any(
-                x["name"]=="guardian-automerge" for x in pr["labels"])):
-        raise Blocked("PR not currently authorized and clean")
-    if ci_state(gh,pr):
-        raise Blocked("CI no longer all green")
-    if any(sensitive(f["filename"]) for f in files_for_review(gh,pr)):
-        raise Blocked("sensitive files require manual merge")
-    statuses=gh.pages("/commits/"+head+"/statuses")
-    latest=next((s for s in statuses if s["context"]==STATUS),None)
-    if not latest or latest["state"]!="success" or latest["description"]!="base:"+base or latest["creator"]["login"]!="github-actions[bot]":
-        raise Blocked("fresh trusted review status missing")
-    rules=gh.pages("/rules/branches/main")
+def _fresh_review_state(gh,pr):
+    try:
+        latest=next((s for s in gh.pages("/commits/"+pr["head"]["sha"]+"/statuses")
+                     if s["context"]==STATUS),None)
+        if (latest and latest["description"]=="base:"+pr["base"]["sha"] and
+                latest["creator"]["login"]=="github-actions[bot]"):
+            return latest["state"]
+    except Exception:
+        pass
+    return "unverified"
+
+
+def _credential_inventory(gh,pr):
+    if not gh.token:
+        return [gate("Protected merge credential",False,"GUARDIAN_MERGE_TOKEN is missing.")]
+    result=credential_gates(gh,os.environ.get("GUARDIAN_MERGE_ACTOR",""),
+                           lambda:request("https://api.github.com/user",token=gh.token))
+    try:
+        gh.pr(pr["number"])
+        gh.api("/actions/runs?per_page=1")
+        gh.api("/commits/"+pr["head"]["sha"]+"/check-runs?per_page=1")
+        gh.api("/commits/"+pr["head"]["sha"]+"/statuses?per_page=1")
+        gh.api("/rules/branches/main")
+        gh.api("/branches/main")
+        result.append(gate("Credential read access",True,"Required repository read endpoints responded."))
+    except Exception:
+        result.append(unknown("Credential read access","One or more required endpoints could not be read."))
+    return result
+
+
+def _merge_inventory(gh,pr,head,base,*,credential_client=None):
     required=set().union(*REQUIRED.values(),{STATUS})
-    actual=set()
-    for r in rules:
-        if r["type"]=="required_status_checks" and r["parameters"].get("strict_required_status_checks_policy") is True:
-            actual.update(c["context"] for c in r["parameters"]["required_status_checks"])
-    if not required.issubset(actual) or not any(r["type"]=="pull_request" for r in rules):
-        raise Blocked("strict active branch ruleset does not require every gate")
-    # Check all latest reported check runs, not merely the named required jobs.
-    merge_head=pr.get("merge_commit_sha")
-    if not isinstance(merge_head,str) or not SHA.fullmatch(merge_head):
-        raise Blocked("merge test commit unavailable")
-    checks=gh.pages("/commits/"+head+"/check-runs?filter=latest","check_runs")
-    if merge_head!=head:
-        checks+=gh.pages("/commits/"+merge_head+"/check-runs?filter=latest","check_runs")
-    if any(c["status"]!="completed" or c["conclusion"]!="success" for c in checks):
-        raise Blocked("additional check not successful")
-    latest_contexts={}
-    for s in statuses:
-        latest_contexts.setdefault(s["context"],s["state"])
-    if any(v!="success" for v in latest_contexts.values()):
-        raise Blocked("additional commit status not successful")
+    result=inspect_gates(gh,pr,required=required,status_context=STATUS,sensitive=sensitive,
+        enabled=os.environ.get("GUARDIAN_AUTOMERGE")=="true",
+        review_state=_fresh_review_state(gh,pr))
+    # Replace the review-job placeholder with protected-job evidence.
+    result=[item for item in result if item.name!="Protected merge credential"]
+    result.append(gate("Exact reviewed commit",pr["head"]["sha"]==head and pr["base"]["sha"]==base,
+                       "Head and base must match the reviewed revisions."))
+    try:
+        problems=ci_state(gh,pr)
+        result.append(gate("Required CI inventory",not problems,
+                           "; ".join(problems) if problems else "All required workflows and jobs passed."))
+    except Exception:
+        result.append(unknown("Required CI inventory","Could not verify required workflow/job results."))
+    try:
+        files_for_review(gh,pr)
+        result.append(gate("Complete bounded diff",True,"All changed-file patches validated."))
+    except Exception:
+        result.append(gate("Complete bounded diff",False,"Diff inventory incomplete or outside review budget."))
+    result.extend(_credential_inventory(credential_client or gh,pr))
+    return result
+
+
+def _write_gate_summary(gates):
+    summary=os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary,"a",encoding="utf-8") as out:
+            out.write("## Protected merge configuration and eligibility\n\n")
+            for item in gates:
+                out.write("- "+safe(item.message())+"\n")
+    print("Guardian merge gates:",sum(item.passed for item in gates),"/",len(gates),"passed",flush=True)
+
+
+def audit_configuration(gh,number):
+    # Read-only: even a clean audit must never merge or modify branch settings.
+    reader=GitHub(os.environ["GH_READ_TOKEN"])
+    pr=reader.pr(number)
+    gates=_merge_inventory(reader,pr,pr["head"]["sha"],pr["base"]["sha"],credential_client=gh)
+    _write_gate_summary(gates)
+    return all(item.passed for item in gates)
+
+
+def merge(gh,number,head,base):
+    pr=gh.pr(number)
+    gates=_merge_inventory(gh,pr,head,base)
+    _write_gate_summary(gates)
+    if not all(item.passed for item in gates):
+        raise Blocked("merge gate inventory contains blockers; see Actions summary")
+    # Strict GitHub rules remain authoritative at the final compare-and-merge.
     if gh.api("/branches/main")["commit"]["sha"]!=base:
         raise Blocked("main advanced; fresh review required")
     result=gh.api("/pulls/"+str(number)+"/merge","PUT",{"sha":head,"merge_method":"merge"})
@@ -490,7 +540,11 @@ def merge(gh,number,head,base):
 
 
 def main():
-    gh=GitHub(os.environ["GH_TOKEN"])
+    gh=GitHub(os.environ.get("GH_TOKEN",""))
+    if sys.argv[1]=="audit-configuration":
+        if not audit_configuration(gh,int(sys.argv[2])):
+            raise Blocked("configuration audit reported blocked or unverified gates")
+        return
     if sys.argv[1]=="merge":
         merge(gh,int(sys.argv[2]),sys.argv[3],sys.argv[4])
         return
