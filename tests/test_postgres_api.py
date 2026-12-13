@@ -56,6 +56,20 @@ class NativeAPIConfigurationTests(unittest.IsolatedAsyncioTestCase):
             for invalid in (context,other):
                 with self.assertRaises(ValueError):
                     create_postgres_app(context,invalid,bindings,verifier,audit_store=audit)
+            knowledge=PostgresDatabase(PostgresTarget("native","knowledge_role"),unavailable)
+            promotion=PostgresDatabase(PostgresTarget("native","promotion_role"),unavailable)
+            for options in ({"knowledge_database":knowledge},
+                            {"promotion_database":promotion},
+                            {"knowledge_database":context,"promotion_database":promotion},
+                            {"knowledge_database":knowledge,"promotion_database":other}):
+                with self.assertRaises(ValueError):
+                    create_postgres_app(context,document,bindings,verifier,audit_store=audit,**options)
+            configured=create_postgres_app(context,document,bindings,verifier,audit_store=audit,
+                                           knowledge_database=knowledge,promotion_database=promotion)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=configured),
+                                         base_url="https://native.example") as enabled:
+                self.assertEqual((await enabled.get("/v1/projects/project/knowledge")).status_code,401)
+            self.assertEqual(connections,[])
             app=create_postgres_app(context,document,bindings,verifier,audit_store=audit)
             self.assertEqual(connections,[])
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
