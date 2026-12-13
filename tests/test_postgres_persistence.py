@@ -712,7 +712,7 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_workload_http_checks(database,roles,reviewer,worker))
             asyncio.run(self._native_discovery_ingestion_checks(database,roles,writer,reviewer,worker,second["task_id"],task["task_id"]))
 
-    async def _native_discovery_ingestion_checks(self,database,roles,writer,reviewer,worker,completed,cancelled):
+    async def _native_discovery_ingestion_checks(self,database,roles,writer,reviewer,worker,restricted,cancelled):
         import json
         import tempfile
         import time
@@ -737,6 +737,27 @@ class RealPostgresTests(unittest.TestCase):
         source=PostgresContextStore(roles["context"]).publish(writer,"p","Import fixture","Pinned import body")
         handoff=PostgresHandoffStore(roles["document"]).create(writer,"p","Import handoff","Pinned handoff body",
             [{"context_id":source["context_id"],"version":1}])
+        # The earlier completed task references a context deliberately relabelled
+        # above the private namespace's clearance. Keep that negative fixture.
+        # Complete a new task using the fresh, accessible pinned source instead.
+        from platform_core.postgres_task_intents import PostgresTaskIntentStore
+        from platform_core.postgres_execution_admission import PostgresExecutionAdmission
+        from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
+        intents=PostgresTaskIntentStore(roles["intent"])
+        admission=PostgresExecutionAdmission(roles["execution"])
+        attempts=PostgresExecutionAttempts(roles["attempt"])
+        task=intents.submit(writer,"p","agent","Summarize import fixture","http-ingest-task-source",
+            ["text.generate"],[{"context_id":source["context_id"],"version":1}],
+            max_tokens=32,max_runtime_seconds=60)
+        completed=task["task_id"]
+        intents.decide(reviewer,"p",completed,True,expected_revision=1,binding=task["binding"])
+        preview=admission.preview(reviewer,"p",completed,worker.user_id)
+        admission.approve(reviewer,"p",completed,worker.user_id,binding=preview["binding"],consent=True)
+        claim=admission.claim(worker,"p",completed,binding=preview["binding"])
+        attempt=attempts.start(worker,"p",completed,claim["claim_id"],"text.generate")
+        outcome=attempts.finish(worker,"p",completed,claim["claim_id"],attempt["attempt_id"],
+            action_binding=attempt["action_binding"],result="Reviewed task import result",reported_tokens=4)
+        self.assertEqual(outcome["status"],"completed")
         issuer="https://issuer.example"
         scopes="platform.access project.read application.read knowledge.read knowledge.write knowledge.ingest"
         claims={"active":True,"iss":issuer,"sub":"service-sub","aud":"native-discovery",
@@ -768,7 +789,8 @@ class RealPostgresTests(unittest.TestCase):
                 async def call(method,path,status,body=None):
                     kwargs={} if body is None else {"json":body}
                     response=await client.request(method,path,headers=headers,**kwargs)
-                    self.assertEqual(response.status_code,status,response.text)
+                    self.assertEqual(response.status_code,status,
+                        f"{method} {path}: {body.get('kind', '-') if body else '-'}: {response.text}")
                     return response.json()
                 first=await call("GET","/v1/projects?limit=1",200)
                 self.assertEqual(first["items"],[{"project_id":"discovery-a","role":"viewer"}])
@@ -805,11 +827,14 @@ class RealPostgresTests(unittest.TestCase):
                 self.assertEqual(h["content"],"Pinned handoff body")
                 t=await call("POST",route,201,{**body,"kind":"task","source_id":completed,"request_key":"http-ingest-task"})
                 self.assertEqual(t["source"]["kind"],"task")
+                self.assertEqual(t["content"],"Reviewed task import result")
+                await call("POST",route,404,{**body,"kind":"task","source_id":restricted,"request_key":"http-ingest-restricted"})
                 await call("POST",route,404,{**body,"kind":"task","source_id":cancelled,"request_key":"http-ingest-cancelled"})
                 with database.transaction() as conn:
                     conn.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','context',%s,3,1)",(source["context_id"],))
                 await call("GET",item,404)
                 await call("GET",base+"/private/items/"+h["knowledge_id"],404)
+                await call("GET",base+"/private/items/"+t["knowledge_id"],404)
                 with database.transaction() as conn:
                     conn.execute("UPDATE uai_persistence.applications SET status='disabled' WHERE tenant_id='t' AND project_id='p' AND application_id='app'")
                 self.assertEqual((await call("GET","/v1/projects/p/applications",200))["items"],[])
