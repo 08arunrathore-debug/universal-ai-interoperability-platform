@@ -1,0 +1,89 @@
+name: ArunLabs PR Guardian
+
+# Trusted workflow from main only. Never check out the PR head or consume its
+# artifacts in a job holding a write token.
+on:
+  workflow_run:
+    workflows: ["Python checks", "Dependency audit", "Live integration checks"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open same-repository pull request targeting main'
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: guardian-${{ github.event.workflow_run.head_sha || inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    outputs:
+      eligible: ${{ steps.review.outputs.eligible }}
+      number: ${{ steps.review.outputs.number }}
+      head: ${{ steps.review.outputs.head }}
+      base: ${{ steps.review.outputs.base }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Verify exact PR and CI inventory
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/pr_guardian.py preflight
+      - name: Local business logic and code review
+        id: review
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLLAMA_HOST: 127.0.0.1:11434
+          OLLAMA_NO_CLOUD: '1'
+          OLLAMA_NUM_PARALLEL: '1'
+          OLLAMA_MAX_LOADED_MODELS: '1'
+          OLLAMA_CONTEXT_LENGTH: '8192'
+        run: bash scripts/guardian-local-review.sh
+
+  merge:
+    # Explicit repo opt-in plus per-PR guardian-automerge label. A separate
+    # non-bypass GitHub App installation token or fine-grained token is needed
+    # to allow the normal post-merge push workflows to run.
+    if: needs.review.outputs.eligible == 'true' && vars.GUARDIAN_AUTOMERGE == 'true'
+    needs: review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.13'
+      - name: Revalidate all checks and merge exact reviewed head
+        env:
+          GH_TOKEN: ${{ secrets.GUARDIAN_MERGE_TOKEN }}
+          PR_NUMBER: ${{ needs.review.outputs.number }}
+          HEAD_SHA: ${{ needs.review.outputs.head }}
+          BASE_SHA: ${{ needs.review.outputs.base }}
+        run: |
+          test -n "$GH_TOKEN"
+          python scripts/pr_guardian.py merge "$PR_NUMBER" "$HEAD_SHA" "$BASE_SHA"
