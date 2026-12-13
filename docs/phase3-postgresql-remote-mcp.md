@@ -42,8 +42,8 @@ over ASGI transport, mocked introspection, and trusted certificate metadata
 fixtures. It exercises distinct tenant identities, token switching,
 scope denial, context/artifact/handoff/knowledge exchange, membership
 revocation, private ownership, promotion request, certificate mismatch
-and disable. Real network TLS, external IdP, deployment and external
-AI-host acceptance are not claimed. Do not expose this prototype to untrusted
+and disable. The separate network acceptance below adds real loopback TLS.
+External IdP, deployment and external AI-host acceptance are not claimed. Do not expose this prototype to untrusted
 networks before independent deployment/security acceptance.
 
 ## Optional semantic and hybrid knowledge tools
@@ -94,3 +94,22 @@ The tools are absent when the role is not configured.
 Remote requests require both knowledge.read and knowledge.organization.read
 at HTTP admission and invocation. The disposable SDK test uses mocked
 introspection and trusted certificate metadata; deployed TLS remains open.
+
+## Required real network TLS acceptance
+
+The disposable PostgreSQL integration also starts two separate loopback
+HTTPS listeners on ephemeral ports: a human bearer-only TLS 1.3 listener
+and a workload listener using the existing `tls_config` and
+`VerifiedH11Protocol` adapter. Temporary CA/server/client certificates
+are generated with OpenSSL and client hostname and chain verification
+remain enabled. Independent MCP SDK sessions share pinned context and
+handoffs, enforce private/shared knowledge boundaries, and exercise
+current membership revocation. The network checks reject wrong OAuth
+subjects/audiences, missing scopes, disabled and unregistered certificates,
+missing client certificates despite forwarded headers, TLS 1.2, and an
+untrusted server certificate. The OAuth introspection endpoint is a test
+fixture; the MCP network, TLS handshake and PostgreSQL transactions are real.
+No production key material, public listener or external provider is used.
+Missing OpenSSL or a failed network scenario fails the required native job;
+there is no additional skip or fallback. This is engineering acceptance
+only, not real external identity-provider/client or deployment approval.

@@ -716,6 +716,8 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(self._native_organization_http_checks(database,roles,role_dsns,writer,reviewer))
             asyncio.run(self._native_mcp_stdio_checks(database,roles,role_dsns,writer,reviewer))
             asyncio.run(self._native_remote_mcp_checks(database,roles,writer,reviewer))
+            from native_mcp_tls_fixture import verify_native_network_tls
+            asyncio.run(verify_native_network_tls(self,database,roles,writer))
 
     async def _native_remote_mcp_checks(self,database,roles,writer,reviewer):
         import json
