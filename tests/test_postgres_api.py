@@ -64,6 +64,27 @@ class NativeAPIConfigurationTests(unittest.IsolatedAsyncioTestCase):
                             {"knowledge_database":knowledge,"promotion_database":other}):
                 with self.assertRaises(ValueError):
                     create_postgres_app(context,document,bindings,verifier,audit_store=audit,**options)
+            class Embedder:
+                fingerprint="fixture-model"
+                def embed(self,texts):
+                    raise AssertionError("startup must not embed")
+            semantic=PostgresDatabase(PostgresTarget("native","semantic_role"),unavailable)
+            for options in ({"semantic_database":semantic},{"embedder":Embedder()},
+                    {"semantic_database":knowledge,"embedder":Embedder()},
+                    {"semantic_database":other,"embedder":Embedder()}):
+                with self.assertRaises(ValueError):
+                    create_postgres_app(context,document,bindings,verifier,audit_store=audit,
+                        knowledge_database=knowledge,promotion_database=promotion,**options)
+            model=Embedder()
+            enabled_semantic=create_postgres_app(context,document,bindings,verifier,audit_store=audit,
+                knowledge_database=knowledge,promotion_database=promotion,
+                semantic_database=semantic,embedder=model)
+            self.assertEqual(connections,[])
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=enabled_semantic),
+                                         base_url="https://native.example") as client:
+                route="/v1/projects/project/knowledge/shared/semantic-search"
+                self.assertEqual((await client.post(route,json={"query":"fixture"})).status_code,401)
+            self.assertEqual(connections,[])
             configured=create_postgres_app(context,document,bindings,verifier,audit_store=audit,
                                            knowledge_database=knowledge,promotion_database=promotion)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=configured),
