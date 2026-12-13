@@ -16,7 +16,7 @@ from .postgres_backup import (
 )
 from .postgres_persistence import PostgresDatabase, LOCK_KEY
 from .postgres_recovery_release import _verify_release_gate
-from .postgres_recovery_reconciliation import _SCHEMA, _bounded, _schema_fingerprint
+from .postgres_recovery_reconciliation import _SCHEMA, _ACL, _bounded, _schema_fingerprint
 from .postgres_recovery_verification import capture_manifest, verify_manifest, RecoveryManifest
 from .recovery import RecoveryError, _destination, _publish
 
@@ -162,6 +162,9 @@ def _restore_private_acl(database, major):
         conn.execute("REVOKE ALL ON FUNCTION uai_persistence.capture_execution_event() FROM PUBLIC")
         conn.execute("REVOKE ALL ON FUNCTION uai_recovery_fence.guard_historical() FROM PUBLIC")
         _verify_release_gate(conn)
+        acl=_bounded(conn,_ACL)
+        if any(r[3].startswith("role:") or r[4].startswith("role:") or not r[2] for r in acl):
+            raise RecoveryError("restored platform has unexpected nonowner grants")
 
 
 def restore_fenced(database, source, key, *, tools, isolated=False, max_rows=100000):
