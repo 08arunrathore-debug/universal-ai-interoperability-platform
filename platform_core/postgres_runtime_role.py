@@ -184,11 +184,12 @@ class ContextRuntimeRole:
             with self.database.transaction(read_only=not execute, migration=execute) as conn:
                 if execute:
                     conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+                if execute and conn.execute(
+                        "SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                        ("recovery.quarantined",)).fetchone():
+                    raise RuntimeRoleError("quarantined restore cannot receive runtime grants")
                 missing = self._inspect(conn)
                 if execute:
-                    if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
-                                    ("recovery.quarantined",)).fetchone():
-                        raise RuntimeRoleError("quarantined restore cannot receive runtime grants")
                     # PostgresTarget validates the role against a strict identifier grammar.
                     role = '"' + self.role + '"'
                     for kind, resource, privilege in missing:
