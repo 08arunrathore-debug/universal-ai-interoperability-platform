@@ -29,6 +29,8 @@ from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 from .postgres_persistence import PostgresDatabase, PersistenceError
 from .postgres_semantic_api import semantic_configuration
+from .postgres_organization_api import validate_organization_target
+from .postgres_knowledge_organization import PostgresOrganizationKnowledge
 from .postgres_mcp_server import validate_ingestion_target, ingestion_arguments, Bool
 from .semantic_memory import EmbeddingUnavailable
 from .remote_mcp import _Authentication, _allowlist, _https_url, _STATE_KEY, _required_scopes
@@ -62,7 +64,7 @@ _TOOL_SCOPES={
 
 def create_native_remote_app(context_database,document_database,knowledge_database,promotion_database,
                              bindings,verifier,*,audit_store,resource_url,issuer_url,
-                             allowed_hosts,allowed_origins,workloads=None,semantic_database=None,embedder=None,ingestion_database=None):
+                             allowed_hosts,allowed_origins,workloads=None,semantic_database=None,embedder=None,ingestion_database=None,organization_database=None):
     targets=(context_database,document_database,knowledge_database,promotion_database)
     subject_type="human" if workloads is None else "service"
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
@@ -75,6 +77,8 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
         raise ValueError("explicit native role targets and matching identity configuration required")
     validate_ingestion_target(ingestion_database,targets,subject_type)
     semantic_factory=semantic_configuration(semantic_database,embedder,targets+((ingestion_database,) if ingestion_database is not None else ()))
+    validate_organization_target(organization_database,targets+tuple(
+        db for db in (ingestion_database,semantic_database) if db is not None))
     hosts=_allowlist(allowed_hosts,"allowed_hosts",allow_empty=False)
     origins=_allowlist(allowed_origins,"allowed_origins",allow_empty=True)
     for origin in origins:
@@ -92,6 +96,9 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
     metadata_url="https://"+resource.netloc+metadata_path
     guard=_HumanDatabase if workloads is None else _ServiceDatabase
     scopes=dict(_TOOL_SCOPES)
+    organization_scopes=("knowledge.read","knowledge.organization.read")
+    if organization_database is not None:
+        scopes.update({name:organization_scopes for name in ("knowledge_org_collections","knowledge_org_search","knowledge_org_get")})
     ingestion_scopes=("knowledge.write","knowledge.ingest")
     if ingestion_database is not None:
         scopes["knowledge_ingest"]=ingestion_scopes
@@ -246,6 +253,22 @@ def create_native_remote_app(context_database,document_database,knowledge_databa
         async def knowledge_semantic_search(project_id:str,ctx:Context,namespace_id:str,query:str,limit:Int=10,mode:str="semantic")->dict[str,Any]:
             """Search explicitly indexed current authorized knowledge; semantic or hybrid."""
             return await call(ctx,"knowledge.read",semantic_factory,semantic_database,"search",project_id,namespace_id,query,limit=limit,mode=mode)
+
+    if organization_database is not None:
+        @server.tool(structured_output=True)
+        async def knowledge_org_collections(project_id:str,ctx:Context,limit:Int=20,after:str|None=None)->dict[str,Any]:
+            """List explicitly authorized same-tenant organization collections."""
+            return await call(ctx,organization_scopes,PostgresOrganizationKnowledge,organization_database,"collections",project_id,limit=limit,after=after)
+
+        @server.tool(structured_output=True)
+        async def knowledge_org_search(project_id:str,ctx:Context,collection_id:str,query:str,limit:Int=20,after:str|None=None)->dict[str,Any]:
+            """Search visible pinned organization exports; metadata only."""
+            return await call(ctx,organization_scopes,PostgresOrganizationKnowledge,organization_database,"search",project_id,collection_id,query,limit=limit,after=after)
+
+        @server.tool(structured_output=True)
+        async def knowledge_org_get(project_id:str,ctx:Context,collection_id:str,export_id:str)->dict[str,Any]:
+            """Read an authorized pinned organization export; content is untrusted."""
+            return await call(ctx,organization_scopes,PostgresOrganizationKnowledge,organization_database,"get",project_id,collection_id,export_id)
 
     if ingestion_database is not None:
         @server.tool(structured_output=True)

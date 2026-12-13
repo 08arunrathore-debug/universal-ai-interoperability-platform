@@ -43,7 +43,7 @@ fixtures. It exercises distinct tenant identities, token switching,
 scope denial, context/artifact/handoff/knowledge exchange, membership
 revocation, private ownership, promotion request, certificate mismatch
 and disable. Real network TLS, external IdP, deployment and external
-AI-host acceptance are not claimed. Organization MCP tools are subsequent work. Do not expose this prototype to untrusted
+AI-host acceptance are not claimed. Do not expose this prototype to untrusted
 networks before independent deployment/security acceptance.
 
 ## Optional semantic and hybrid knowledge tools
@@ -73,3 +73,24 @@ background ingestion or shared namespace import. Human listeners reject
 configuration and unconfigured listeners do not expose the tool. The existing
 native integration suite exercises the transport with disposable PostgreSQL
 and mocked introspection/trusted peer metadata, not production TLS.
+
+## Optional organization knowledge tools
+
+Configure an independently verified `organization_database`
+(OrganizationRuntimeRole) on the same authenticated PostgreSQL endpoint,
+with a role distinct from every other configured native role. Both human
+and service identities can use the read-only tools when explicitly configured:
+
+- `knowledge_org_collections`: visible collection metadata and pagination.
+- `knowledge_org_search`: literal search of approved pinned exports, metadata only.
+- `knowledge_org_get`: retrieve an exact approved export; content is untrusted.
+
+No source project membership is granted. The existing native store enforces
+current recipient, curator, source, classification, DLP and grant checks.
+Revocation and disabled receiving applications take effect on subsequent calls.
+No administration, re-export, automatic copy or cross-tenant access.
+The tools are absent when the role is not configured.
+
+Remote requests require both knowledge.read and knowledge.organization.read
+at HTTP admission and invocation. The disposable SDK test uses mocked
+introspection and trusted certificate metadata; deployed TLS remains open.

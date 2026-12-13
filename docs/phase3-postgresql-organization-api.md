@@ -61,6 +61,10 @@ The trusted ASGI peer adapter and OAuth introspection remain test fixtures.
 Fast configuration tests check role separation and no startup database
 connection. CI must pass before acceptance.
 
-Production identity-provider/TLS deployment, external AI client
-interoperability, native MCP transport, and a separate independently
-reviewed operator interface remain outstanding.
+Optional read-only native MCP tools reuse this store and the same role
+separation; see [stdio](phase3-postgresql-mcp-stdio.md) and
+[remote MCP](phase3-postgresql-remote-mcp.md). The existing disposable
+native suite covers SDK calls, pinned export, dual scope checks, and live
+revocation. Production identity-provider/TLS deployment, external AI client
+interoperability, and a separate independently reviewed operator interface
+remain outstanding.

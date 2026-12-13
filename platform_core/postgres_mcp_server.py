@@ -22,6 +22,8 @@ from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 from .postgres_persistence import PostgresDatabase, PersistenceError
 from .postgres_semantic_api import semantic_configuration
+from .postgres_organization_api import validate_organization_target
+from .postgres_knowledge_organization import PostgresOrganizationKnowledge
 from .semantic_memory import EmbeddingUnavailable
 
 Int=Annotated[int,Strict()]
@@ -48,7 +50,7 @@ def ingestion_arguments(kind,source_id,source_version,request_key,consent):
 
 
 def create_native_server(context_database,document_database,knowledge_database,promotion_database,
-                         *,principal,project,subject_type,semantic_database=None,embedder=None,ingestion_database=None):
+                         *,principal,project,subject_type,semantic_database=None,embedder=None,ingestion_database=None,organization_database=None):
     """Only trusted operator code may supply fresh restricted connection factories."""
     targets=(context_database,document_database,knowledge_database,promotion_database)
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
@@ -58,6 +60,8 @@ def create_native_server(context_database,document_database,knowledge_database,p
         raise ValueError("explicit project identity and distinct native role targets required")
     validate_ingestion_target(ingestion_database,targets,subject_type)
     semantic_factory=semantic_configuration(semantic_database,embedder,targets+((ingestion_database,) if ingestion_database is not None else ()))
+    validate_organization_target(organization_database,targets+tuple(
+        db for db in (ingestion_database,semantic_database) if db is not None))
     for value in (principal.tenant_id,principal.user_id,project):
         _identifier(value,"startup identity")
     guard=_HumanDatabase if subject_type=="human" else _ServiceDatabase
@@ -210,6 +214,24 @@ def create_native_server(context_database,document_database,knowledge_database,p
         def knowledge_semantic_search(namespace_id:str,query:str,limit:Int=10,mode:str="semantic")->dict[str,Any]:
             """Search explicitly indexed current authorized knowledge; semantic or hybrid."""
             return semantic_call("search",namespace_id,query,limit=limit,mode=mode)
+
+    if organization_database is not None:
+        organization=PostgresOrganizationKnowledge(guard(organization_database,principal))
+
+        @server.tool(structured_output=True)
+        def knowledge_org_collections(limit:Int=20,after:str|None=None)->dict[str,Any]:
+            """List explicitly authorized same-tenant organization collections."""
+            return call(organization.collections,limit=limit,after=after)
+
+        @server.tool(structured_output=True)
+        def knowledge_org_search(collection_id:str,query:str,limit:Int=20,after:str|None=None)->dict[str,Any]:
+            """Search visible pinned organization exports; metadata only."""
+            return call(organization.search,collection_id,query,limit=limit,after=after)
+
+        @server.tool(structured_output=True)
+        def knowledge_org_get(collection_id:str,export_id:str)->dict[str,Any]:
+            """Read an authorized pinned organization export; content is untrusted."""
+            return call(organization.get,collection_id,export_id)
 
     if ingestion_database is not None:
         ingestion=PostgresKnowledgeStore(guard(ingestion_database,principal))
