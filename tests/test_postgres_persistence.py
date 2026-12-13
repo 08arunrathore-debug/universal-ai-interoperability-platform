@@ -684,3 +684,103 @@ class RealPostgresTests(unittest.TestCase):
             conn.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','context',%s,3,1)",(ident,))
         with self.assertRaises(NotFound):
             reader.get(service,"p","private",h["knowledge_id"])
+
+        # Logical recovery verification runs against the complete disposable schema.
+        from platform_core.postgres_recovery_verification import (
+            capture_manifest, verify_manifest, RecoveryVerificationError)
+        key = b"r" * 32
+        manifest = capture_manifest(database, expected_version=18, key=key)
+        self.assertEqual(verify_manifest(database, manifest, key=key), manifest)
+        with database.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('recovery-ci','changed')")
+        with self.assertRaises(RecoveryVerificationError):
+            verify_manifest(database, manifest, key=key)
+        with database.transaction() as conn:
+            conn.execute("DELETE FROM uai_persistence.projects WHERE tenant_id='recovery-ci' AND project_id='changed'")
+        self.assertEqual(verify_manifest(database, manifest, key=key), manifest)
+
+
+class RecoveryFixtureConnection(Connection):
+    def execute(self, sql, params=()):
+        if " AS row_digest FROM " in sql:
+            self.s.calls.append((sql, params))
+            if self.s.fail and self.s.fail in sql:
+                raise RuntimeError("sensitive row data")
+            table = sql.split(" AS row_digest FROM ")[1].split(" AS t")[0]
+            rows = sorted(self.s.recovery_rows.get(table, []))
+            return Rows([(row,) for row in rows[:params[0]]])
+        return super().execute(sql, params)
+
+
+class RecoveryManifestTests(unittest.TestCase):
+    def setUp(self):
+        from platform_core.postgres_recovery_verification import capture_manifest, verify_manifest
+        self.capture = capture_manifest
+        self.verify = verify_manifest
+        self.f = Fixture()
+        self.f.recovery_rows = {"uai_persistence.projects": [b"a"*32, b"b"*32]}
+        self.db = PostgresDatabase(PostgresTarget("testdb", "uai"),
+                                   lambda: RecoveryFixtureConnection(self.f))
+        SchemaMigrator(self.db).migrate(expected_version=0, execute=True)
+        self.f.calls.clear()
+        self.key = b"k"*32
+
+    def manifest(self, **kwargs):
+        return self.capture(self.db, expected_version=18, key=self.key, **kwargs)
+
+    def test_deterministic_read_only_and_complete_inventory(self):
+        from platform_core.postgres_recovery_verification import _tables
+        first = self.manifest()
+        self.f.recovery_rows["uai_persistence.projects"].reverse()
+        self.assertEqual(first, self.manifest())
+        self.assertEqual(self.verify(self.db, first, key=self.key), first)
+        queries = [sql for sql, _ in self.f.calls]
+        self.assertIn("SET LOCAL row_security = off", queries)
+        self.assertTrue(any("SERIALIZABLE READ ONLY" in sql for sql in queries))
+        self.assertEqual(set(_tables(18)), self.f.tables)
+        self.assertEqual(len([sql for sql in queries if " AS row_digest FROM " in sql]),
+                         3*len(self.f.tables))
+
+    def test_changed_rows_duplicates_wrong_key_and_version(self):
+        from platform_core.postgres_recovery_verification import RecoveryVerificationError
+        first = self.manifest()
+        with self.assertRaises(RecoveryVerificationError):
+            self.verify(self.db, first, key=b"x"*32)
+        for changed in ([b"a"*32], [b"a"*32, b"c"*32], [b"a"*32, b"b"*32, b"b"*32]):
+            self.f.recovery_rows["uai_persistence.projects"] = changed
+            with self.assertRaises(RecoveryVerificationError):
+                self.verify(self.db, first, key=self.key)
+        with self.assertRaises(RecoveryVerificationError):
+            self.capture(self.db, expected_version=17, key=self.key)
+
+    def test_bounded_and_sanitized_failure(self):
+        from platform_core.postgres_recovery_verification import RecoveryVerificationError
+        with self.assertRaises(RecoveryVerificationError):
+            self.manifest(max_rows=1)
+        self.f.fail = " AS row_digest FROM "
+        with self.assertRaises(RecoveryVerificationError) as caught:
+            self.manifest()
+        self.assertNotIn("sensitive", str(caught.exception))
+        self.assertEqual(self.f.closed, self.f.commits+self.f.rollbacks)
+
+    def test_ledger_and_missing_relation_failure(self):
+        from platform_core.postgres_recovery_verification import RecoveryVerificationError
+        self.f.tables.remove("uai_persistence.projects")
+        with self.assertRaises(RecoveryVerificationError):
+            self.manifest()
+        self.f.tables.add("uai_persistence.projects")
+        self.f.ledger[-1] = (18, "changed")
+        with self.assertRaises(RecoveryVerificationError):
+            self.manifest()
+
+    def test_input_validation(self):
+        from platform_core.postgres_recovery_verification import RecoveryManifest
+        for value in (True, 0, 19):
+            with self.assertRaises(ValueError):
+                self.capture(self.db, expected_version=value, key=self.key)
+        with self.assertRaises(ValueError):
+            self.capture(self.db, expected_version=18, key=b"short")
+        with self.assertRaises(ValueError):
+            self.manifest(max_rows=1000001)
+        with self.assertRaises(ValueError):
+            self.verify(self.db, RecoveryManifest(18, 16, "invalid"), key=self.key)

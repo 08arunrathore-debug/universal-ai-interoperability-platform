@@ -108,3 +108,46 @@ migration or full end-to-end task execution. Other live integration
 safeguards remain opt-in. The pinned image and driver must be reviewed and
 updated periodically; dependency auditing is not a container vulnerability
 scan.
+
+## Offline logical recovery verification
+
+The operator-only `platform_core.postgres_recovery_verification` module
+captures a keyed logical row manifest for the exact bundled migration version.
+It checks the existing migration ledger and known relations, uses a single
+serializable read-only transaction, fixed serialization settings, sorted
+SHA-256 row digests and a domain-separated HMAC-SHA-256 over the table
+inventory, row counts and row digests. An explicit total row limit fails
+closed; the existing statement and lock timeouts remain in effect. Row
+security is disabled for the verification transaction so a filtering RLS
+policy cannot silently produce a partial view. Use a separately trusted
+operator connection with full visibility, not a runtime application role.
+
+```python
+from platform_core.postgres_recovery_verification import capture_manifest, verify_manifest
+# Both connections are trusted, endpoint-pinned PostgresDatabase instances.
+# key is an independently protected random 32-byte verification key.
+# Fence writers and migrations before capture and keep them fenced through dump.
+manifest = capture_manifest(source, expected_version=18, key=key)
+# Restore using reviewed operator tooling into an isolated database.
+verify_manifest(restored, manifest, key=key)
+```
+
+Keep the verification key separately protected from the manifest and backup.
+Do not log row data, keys or DSNs. Compare on the same PostgreSQL major
+version and compatible database/extension serialization environment. The
+manifest covers logical rows in bundled tables (including the ledger), not
+sequences, privileges, schema definitions, unknown tables, extensions,
+physical page integrity, WAL continuity or external object/Vault data. It
+is not a substitute for a verified dump, encryption, backup provenance,
+schema/role/sequence reconciliation or independently assessed recovery.
+The bounded helper is intentionally not a large-database backup engine.
+
+Before any recovery activation, fence old workers and hosts; restore to an
+isolated target; verify backup authenticity, logical manifest, constraints,
+sequence state and runtime grants; reconcile identity revocation, credential
+versions, worker leases, pending deliveries and ambiguous external effects
+against authoritative systems. No automatic reactivation or replay.
+The recovery module does not create backups, restore data, change privileges
+or enable application serving. PostgreSQL dump/restore tooling, migration
+rehearsal, offline quarantine, measured RPO/RTO and production disaster
+recovery drills remain separate pending work.
