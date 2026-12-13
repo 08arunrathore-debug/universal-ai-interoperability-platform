@@ -83,6 +83,8 @@ class RecoveryObservation:
     environment: str
     archive_digest: str
     manifest_digest: str
+    source_database: str
+    target_database: str
     operator: str
     reviewer: str
     incident_at: datetime
@@ -98,6 +100,11 @@ class RecoveryObservation:
             raise ValueError("recognized recovery environment required")
         _digest(self.archive_digest)
         _digest(self.manifest_digest)
+        for name in (self.source_database,self.target_database):
+            if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}",name):
+                raise ValueError("explicit database identity required")
+        if self.source_database==self.target_database:
+            raise ValueError("distinct recovery source and target required")
         _actor(self.operator)
         _actor(self.reviewer)
         if self.operator.casefold()==self.reviewer.casefold():
@@ -168,6 +175,7 @@ def assess_recovery(observation,objectives):
     report={
         "version":1,"environment":o.environment,
         "archive_digest":o.archive_digest,"manifest_digest":o.manifest_digest,
+        "source_database":o.source_database,"target_database":o.target_database,
         "operator":o.operator,"reviewer":o.reviewer,
         "timeline":{field:(getattr(o,field).isoformat() if getattr(o,field) is not None else None)
                     for field in ("incident_at","restore_started_at","checkpoint_at",
