@@ -9,6 +9,7 @@ from .postgres_persistence import PostgresDatabase, LOCK_KEY
 from .postgres_recovery_acceptance import Approval
 from .postgres_recovery_readiness import _digest, _utc
 from .postgres_recovery_release import _GUARD
+from .postgres_recovery_reconciliation import _ACL, _bounded
 from .postgres_v19_fence_candidate import _SCOPED_V19, _verify_candidate_gate
 from .postgres_v19_fenced_archive import _v3_keys
 from .postgres_v19_promotion import (
@@ -147,7 +148,30 @@ def _owner_check(conn,policy,approval_digest):
     _inventory(conn,p.profiles)
 
 
+def _check_platform_acl(conn,profiles):
+    approved={"role:"+role for _,role in profiles}
+    if any(not row[2] or row[4]!="owner" or
+           (row[3].startswith("role:") and row[3] not in approved)
+           for row in _bounded(conn,_ACL)):
+        raise RecoveryError("unexpected platform grant or ownership drift")
+
+
 def _inventory(conn,profiles):
+    _check_platform_acl(conn,profiles)
+    inventory=conn.execute("""SELECT 'schema',n.nspname,n.nspowner=d.datdba
+        FROM pg_catalog.pg_namespace n CROSS JOIN pg_catalog.pg_database d
+        WHERE n.nspname='uai_recovery_activation' AND d.datname=pg_catalog.current_database()
+        UNION ALL SELECT 'relation',c.relname,c.relowner=d.datdba
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN pg_catalog.pg_database d WHERE n.nspname='uai_recovery_activation'
+        AND d.datname=pg_catalog.current_database() AND c.relkind IN ('r','p','v','m','f','S')
+        UNION ALL SELECT 'routine',p.proname,p.proowner=d.datdba
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+        CROSS JOIN pg_catalog.pg_database d WHERE n.nspname='uai_recovery_activation'
+        AND d.datname=pg_catalog.current_database()""").fetchall()
+    if set(inventory)!={("schema","uai_recovery_activation",True),
+            ("relation","receipt",True),("routine","authorized",True)} or len(inventory)!=3:
+        raise RecoveryError("activation sidecar inventory mismatch")
     # The receipt is owner-only. The only extra runtime authority is USAGE
     # of this namespace and EXECUTE on the exact boolean function.
     acl=conn.execute("""WITH objects AS (
@@ -233,6 +257,7 @@ def activate_runtime_connections(database,policy,approvals,key,*,now,isolated=Fa
             conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(LOCK_KEY,))
             _verify_target(conn,p,platform_key,fence_key,max_rows)
             _check_receipt(conn,p,policy.prepared_approval)
+            _check_platform_acl(conn,p.profiles)
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(_NS,)).fetchone()!=(None,):
                 raise RecoveryError("activation already exists; inspect offline")
             for name,role in p.profiles:
