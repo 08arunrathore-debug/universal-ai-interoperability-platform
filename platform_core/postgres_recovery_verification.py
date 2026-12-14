@@ -23,8 +23,12 @@ class RecoveryManifest:
 
 
 def _tables(version):
+    return _migration_tables(MIGRATIONS[:version])
+
+
+def _migration_tables(migrations):
     names = ["uai_persistence.schema_migrations"]
-    for migration in MIGRATIONS[:version]:
+    for migration in migrations:
         for sql in migration.statements:
             if sql.startswith("CREATE TABLE "):
                 name = sql.split()[2]
@@ -64,6 +68,16 @@ def _capture_connection(conn, expected_version, key, max_rows):
     """Internal snapshot helper for an already isolated operator transaction."""
     if SchemaMigrator._ledger(conn) != expected_version:
         raise RecoveryVerificationError("schema version mismatch")
+    # Do not authenticate a partially installed token ledger as v18.
+    if expected_version < 19 and conn.execute(
+            "SELECT pg_catalog.to_regclass(%s)", ("uai_persistence.execution_token_usage",)
+    ).fetchone() != (None,):
+        raise RecoveryVerificationError("unexpected token accounting relation")
+    return _capture_rows(conn, expected_version, key, max_rows, _tables(expected_version))
+
+
+def _capture_rows(conn, expected_version, key, max_rows, tables):
+    """Fingerprint an already verified, reviewed migration inventory."""
     # Never silently fingerprint only the rows visible under RLS.
     conn.execute("SET LOCAL row_security = off")
     conn.execute("SET LOCAL TimeZone = 'UTC'")
@@ -75,7 +89,7 @@ def _capture_connection(conn, expected_version, key, max_rows):
     digest = hmac.new(key, b"uai-postgres-logical-manifest-v1\0", hashlib.sha256)
     digest.update(f"{expected_version}:{major}\n".encode("ascii"))
     remaining = max_rows
-    for table in _tables(expected_version):
+    for table in tables:
         # Identifiers are drawn only from reviewed migration constants.
         rows = conn.execute(
             "SELECT pg_catalog.sha256(pg_catalog.convert_to("

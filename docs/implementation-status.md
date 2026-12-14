@@ -258,3 +258,5 @@ Native FinOps dashboard (partial): [read-only browser output-allowance and execu
 Native persistent token accounting (staged, inactive): [v19 candidate append-only ledger and disposable PostgreSQL rollback rehearsal](phase3-native-token-accounting-candidate.md). Active v18 schema and runtime unchanged; migration registration, role/recovery inventory upgrades, atomic dispatch wiring and usage reporting remain required.
 
 Native v19 runtime role inventory (staged): [candidate token ledger permissions and rollback-only privilege rehearsal](phase3-native-v19-role-inventory.md). Existing v18 grants and deployment gates unchanged; recovery inventory, migration activation and transactional dispatch integration remain pending.
+
+Native v19 backup compatibility (staged): [candidate logical manifest and isolated encrypted archive rehearsal](phase3-native-v19-backup-rehearsal.md), including legacy partial-schema refusal and restored usage/candidate catalog verification. Fence-aware backup, historical scope triggers, held recovery release, active migration and accounting integration remain pending.
