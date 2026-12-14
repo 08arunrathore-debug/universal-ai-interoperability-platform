@@ -1,5 +1,5 @@
 """Trusted operator-only v19 invoice comparison; never a settlement or provider API."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import hashlib
 import hmac
 import json
@@ -124,7 +124,7 @@ def _evidence(tariff_raw,invoice_raw,tariff_digest,invoice_digest,tenant,project
             raise ValueError("duplicate invoice line or usage binding")
         ids.add(ident)
         lines[binding] = (ident,_integer(line["prompt_tokens"],10**9),
-            _integer(line["completion_tokens"],4096),_integer(line["amount_micro"],10**15))
+            _integer(line["completion_tokens"],4096),_integer(line["amount_micro"],2*10**15))
     return tariff,invoice,period,rates,lines
 
 
