@@ -190,7 +190,7 @@ def _record(db,config,samples):
     now=int(time.time())
     with db:
         db.execute("BEGIN IMMEDIATE")
-        for name in SERVICES:
+        for name in inventory:
             sample=samples[name]
             if type(sample) is not Sample or sample.status not in _STATUSES or type(sample.latency_ms) is not int or sample.latency_ms<0:
                 raise MonitorError("invalid health sample")
