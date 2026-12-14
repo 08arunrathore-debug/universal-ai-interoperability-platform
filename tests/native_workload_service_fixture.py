@@ -21,7 +21,7 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_workload(test,database,dsn,role_dsns):
+async def verify_supervised_workload(test,database,dsn,role_dsns,*,schema_version=18):
     # Independent fixture: the preceding MCP scenario deliberately revokes
     # its service membership. Never restore or reuse that revoked identity.
     project="native-supervised-workload"
@@ -30,7 +30,7 @@ async def verify_supervised_workload(test,database,dsn,role_dsns):
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('t',%s,2,'service')",(worker,))
         conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,worker))
-    admin=KnowledgeNamespaceAdmin(database)
+    admin=KnowledgeNamespaceAdmin(database,schema_version=19 if schema_version==19 else None)
     namespace=admin.provision("t",project,classification="internal")
     admin.set_grant("t",project,namespace,worker,"writer",expected_revision=0)
     params=conninfo_to_dict(dsn)
@@ -55,7 +55,7 @@ async def verify_supervised_workload(test,database,dsn,role_dsns):
         port=listener.getsockname()[1]
         audience="supervised-workload"
         config=load_config(private("config.json",json.dumps({
-            "version":1,"port":port,"database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
+            "version":1,"schema_version":schema_version,"port":port,"database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":db_ca,"roles":roles,"issuer":issuer,"introspection_endpoint":issuer+"/introspect",
             "client_id":"fixture","client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":"worker","tenant":"t","user":worker},

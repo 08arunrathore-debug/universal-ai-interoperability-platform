@@ -25,7 +25,7 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_events(test,database,dsn,roles,role_dsns,writer):
+async def verify_supervised_events(test,database,dsn,roles,role_dsns,writer,*,schema_version=18):
     project="native-supervised-events"
     worker=Principal("t","supervised-event-worker")
     with database.transaction() as conn:
@@ -53,7 +53,7 @@ async def verify_supervised_events(test,database,dsn,roles,role_dsns,writer):
         origin=f"https://127.0.0.1:{port}"
         issuer="https://issuer.example"
         target=conninfo_to_dict(role_dsns["outbox"])
-        config=load_config(private("service.json",json.dumps({"version":1,"port":port,"database":params["dbname"],
+        config=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":port,"database":params["dbname"],
             "host":params["host"],"db_port":int(params["port"]),"db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"outbox":{"role":target["user"],"password_file":private("outbox.secret",target["password"])}},
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",

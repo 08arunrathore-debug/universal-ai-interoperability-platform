@@ -112,14 +112,27 @@ def _audit_org(conn,row,operation,ident,revision):
 
 class OrganizationKnowledgeAdmin:
     """Owner-only operator interface. Independent consent established outside API."""
-    def __init__(self,database):
+    def __init__(self,database,*,schema_version=None):
+        if schema_version is not None and (type(schema_version) is not int or schema_version!=19):
+            raise ValueError("explicit reviewed v19 admin schema required")
+        self._schema_version=schema_version
         self._tx=PostgresKnowledgeStore(database)._transaction
 
     @contextmanager
     def _transaction(self,tenant,*,read_only=False):
         _identifier(tenant,"tenant")
         with self._tx(read_only=read_only) as conn:
-            if SchemaMigrator._ledger(conn) not in (7,8,9,10,11,12,13,14,15,16,17,18):
+            if self._schema_version==19:
+                from .postgres_v19_recovery_candidate import _verify_candidate_schema
+                _verify_candidate_schema(conn)
+                conn.execute("SET LOCAL row_security = off")
+                for sidecar in ("uai_recovery_hold","uai_recovery_fence"):
+                    if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(sidecar,)).fetchone()!=(None,):
+                        raise PersistenceError("v19 recovery activation not authorized")
+                if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                        ("recovery.quarantined",)).fetchone():
+                    raise PersistenceError("v19 recovery activation not authorized")
+            elif SchemaMigrator._ledger(conn) not in (7,8,9,10,11,12,13,14,15,16,17,18):
                 raise PersistenceError("version-7 through version-18 schema required")
             yield conn
 

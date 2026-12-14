@@ -24,7 +24,7 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_mcp(test,database,dsn,role_dsns,writer):
+async def verify_supervised_mcp(test,database,dsn,role_dsns,writer,*,schema_version=18):
     project="native-supervised-mcp"
     worker=Principal("t","supervised-mcp-worker")
     with database.transaction() as conn:
@@ -33,7 +33,7 @@ async def verify_supervised_mcp(test,database,dsn,role_dsns,writer):
         for actor in (writer,worker):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,actor.user_id))
         conn.execute("INSERT INTO uai_persistence.applications VALUES ('t',%s,'supervised-app','Fixture','codex','streamable-http','enabled',%s,'now')",(project,writer.user_id))
-    namespace=KnowledgeNamespaceAdmin(database).provision("t",project,classification="internal",
+    namespace=KnowledgeNamespaceAdmin(database,schema_version=19 if schema_version==19 else None).provision("t",project,classification="internal",
         application_id="supervised-app",service_principal=worker.user_id)
     params=conninfo_to_dict(dsn)
     issuer="https://issuer.example"
@@ -60,7 +60,7 @@ async def verify_supervised_mcp(test,database,dsn,role_dsns,writer):
             resource=f"https://127.0.0.1:{port}/mcp"
             label="worker" if service else "human"
             actors={"worker":worker,"human":writer} if service else {"human":writer}
-            obj={"version":1,"port":port,"database":params["dbname"],"host":params["host"],
+            obj={"version":1,"schema_version":schema_version,"port":port,"database":params["dbname"],"host":params["host"],
                 "db_port":int(params["port"]),"db_ca":ca,"roles":{k:v for k,v in specs.items() if service or k!="ingest"},
                 "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
                 "client_secret_file":private(label+".secret","fixture"),"audience":resource,

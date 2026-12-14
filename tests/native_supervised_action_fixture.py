@@ -22,14 +22,14 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,worker):
+async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,worker,*,schema_version=18):
     project="native-supervised-action"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         for actor in (writer,reviewer,worker):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,actor.user_id))
     async with temporary_vault(test,token_ttl="60s",token_max_ttl="120s",secret_id_ttl="180s") as (_,role,session,provider):
-        admin=ConnectorCredentialAdmin(database,{"vault":provider})
+        admin=ConnectorCredentialAdmin(database,{"vault":provider},schema_version=19 if schema_version==19 else None)
         descriptor=admin.provision("t",project,"github","github.create","github","owner/repo",
             "vault","uaip/github",material_version=1)
         params=conninfo_to_dict(dsn)
@@ -53,7 +53,7 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
             def config(sock,service):
                 audience="action-worker" if service else "action-human"
                 actors={"worker":worker,"reviewer":reviewer} if service else {"writer":writer,"reviewer":reviewer}
-                obj={"version":1,"port":sock.getsockname()[1],"database":params["dbname"],"host":params["host"],
+                obj={"version":1,"schema_version":schema_version,"port":sock.getsockname()[1],"database":params["dbname"],"host":params["host"],
                     "db_port":int(params["port"]),"db_ca":db_ca,"roles":specs,"issuer":issuer,
                     "introspection_endpoint":issuer+"/introspect","client_id":"fixture",
                     "client_secret_file":private(audience+".secret","fixture"),"audience":audience,
