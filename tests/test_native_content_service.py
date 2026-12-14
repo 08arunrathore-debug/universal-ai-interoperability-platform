@@ -87,3 +87,16 @@ class ContentServiceTests(unittest.TestCase):
             self.obj["schema_version"]=invalid
             with self.subTest(version=invalid), self.assertRaises(DeploymentError):
                 self.load()
+
+    def test_recovery_activation_requires_explicit_v19_and_digest(self):
+        self.obj["recovery_activation"]="a"*64
+        with self.assertRaises(DeploymentError):
+            self.load()
+        self.obj["schema_version"]=19
+        config=self.load()
+        with patch.dict(os.environ,{},clear=True):
+            self.assertEqual(build_deployment(config).recovery_activation,"a"*64)
+        for invalid in ("invalid",True,None,"A"*64):
+            self.obj["recovery_activation"]=invalid
+            with self.assertRaises(DeploymentError):
+                self.load()
