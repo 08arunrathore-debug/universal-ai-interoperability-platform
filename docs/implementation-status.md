@@ -264,3 +264,5 @@ Native v19 backup compatibility (staged): [candidate logical manifest and isolat
 Native v19 historical recovery fence (staged): [version-bound candidate receipt, exact scope guard inventory and isolated rollback rehearsal](phase3-native-v19-historical-fences.md). Active v18 release gate unchanged; held restore/release and migration activation remain pending.
 
 Native v19 held recovery (staged): [version-specific manifest, independent reference reconciliation, fresh receipt and atomic hold-release transaction rehearsal](phase3-native-v19-held-recovery.md). Fence-aware archive integration and coordinated activation remain pending; production v18 unchanged.
+
+Native v19 fence-aware archive (staged): [authenticated v3 archives, durable restore hold and independently verified committed recovery](phase3-native-v19-fenced-archive.md). Active migration registration and deployment/recovery version coordination remain pending.
