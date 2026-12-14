@@ -25,17 +25,17 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker):
+async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker,*,schema_version=18):
     project="native-supervised-task"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         for actor in (writer,reviewer,worker):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,actor.user_id))
     context=PostgresContextStore(roles["context"]).publish(writer,project,"Fixture input","Supervised pinned source")
-    admin=DeploymentAdmin(database)
+    admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None)
     admin.provision_model("t",project,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent("t",project,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database).provision("t",project,128)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision("t",project,128)
     params=conninfo_to_dict(dsn)
     issuer="https://issuer.example"
     scopes="platform.access task.usage.read task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
@@ -67,6 +67,8 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     "user":actor.user_id} for subject,actor in principals.items()],
                 "certificate":str(root/"server.pem"),"key":str(root/"server.key"),
                 "audit_path":audit_path if service else private("human.sqlite",""),"monitor_interval":30}
+            if schema_version==19:
+                obj["schema_version"]=19
             if service:
                 obj["client_ca"]=str(root/"ca.pem")
             cfg=load_config(private(audience+".json",json.dumps(obj)),worker=service)
@@ -122,6 +124,11 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 empty=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(empty["reserved_output_tokens"],0)
                 test.assertEqual(empty["remaining_output_tokens"],128)
+                if schema_version==19:
+                    test.assertEqual(empty["provider_usage"]["models"],[])
+                    test.assertEqual(empty["provider_usage"]["measured_prompt_tokens"],"0")
+                else:
+                    test.assertNotIn("provider_usage",empty)
                 await call(w,"GET",usage_path,"worker",404)
                 task=await call(h,"POST",path,"writer",201,{"target_agent":"agent","objective":"Summarize approved source",
                     "request_key":"supervised-task","capabilities":["text.generate"],
@@ -158,9 +165,20 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 test.assertEqual(usage["remaining_output_tokens"],96)
                 test.assertEqual(usage["billing_status"],"not_accounted")
                 test.assertNotIn("Supervised result",json.dumps(usage))
+                if schema_version==19:
+                    test.assertEqual(usage["provider_usage"],{
+                        "source":"local_provider_report","coverage_basis":"completed_execution_records",
+                        "completed_executions":1,"measured_completed_executions":1,
+                        "unmeasured_completed_executions":0,"measured_prompt_tokens":"20",
+                        "measured_completion_tokens":4,"unmeasured_reported_completion_tokens":0,
+                        "models":[{"model":"fixture:tag","model_digest":"a"*64,
+                            "completed_executions":1,"prompt_tokens":"20","completion_tokens":4,
+                            "reserved_output_tokens":32}]})
+                else:
+                    test.assertNotIn("provider_usage",usage)
                 test.assertEqual(await call(h,"GET",finops_path,"reviewer",200),usage)
                 if browser_enabled():
-                    await verify_finops_browser(root,str(h.base_url).rstrip("/"),project)
+                    await verify_finops_browser(root,str(h.base_url).rstrip("/"),project,schema_version=schema_version)
                 state=await call(h,"GET",item+"/execution","reviewer",200)
                 test.assertEqual(state["outcome"]["result"],"Supervised result")
                 await call(h,"GET",item,"worker",403)
