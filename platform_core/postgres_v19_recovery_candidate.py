@@ -4,6 +4,7 @@ No public restore, deployment, or migration entry point accepts this version.
 The candidate can be rehearsed on isolated disposable databases.
 """
 import hmac
+import re
 
 from .postgres_migrations import MIGRATIONS
 from .postgres_persistence import PostgresDatabase
@@ -53,7 +54,10 @@ def capture_candidate_manifest(database, *, key, max_rows=100000):
 
 def verify_candidate_manifest(database, manifest, *, key, max_rows=100000):
     """Verify every candidate table, including the token ledger, or fail closed."""
-    if type(manifest) is not RecoveryManifest or manifest.version != 19:
+    if (type(manifest) is not RecoveryManifest or type(manifest.version) is not int
+            or manifest.version != 19 or type(manifest.server_major) is not int
+            or not isinstance(manifest.digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", manifest.digest)):
         raise ValueError("candidate v19 recovery manifest required")
     actual = capture_candidate_manifest(database, key=key, max_rows=max_rows)
     if (actual.server_major != manifest.server_major
