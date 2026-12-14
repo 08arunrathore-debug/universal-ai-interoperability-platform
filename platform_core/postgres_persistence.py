@@ -7,7 +7,7 @@ from contextlib import contextmanager, closing
 from dataclasses import dataclass
 import re
 
-from .postgres_migrations import MIGRATIONS
+from .postgres_migrations import MIGRATIONS, SUPPORTED_MIGRATIONS
 
 SCHEMA = "uai_persistence"
 LOCK_KEY = 0x5541495047534348
@@ -87,23 +87,33 @@ class PostgresDatabase:
 
 class SchemaMigrator:
     """Fixed bundled schema only; no arbitrary SQL, downgrade or data migration."""
-    def __init__(self,database):
+    def __init__(self,database,*,target_version=None):
         if not isinstance(database,PostgresDatabase):
             raise TypeError("PostgresDatabase required")
+        if target_version is not None and (type(target_version) is not int or target_version!=19):
+            raise ValueError("only explicit isolated v19 target is supported")
         self.database=database
+        self.target_version=target_version
+
+    @property
+    def _chain(self):
+        return SUPPORTED_MIGRATIONS if self.target_version==19 else MIGRATIONS
 
     @staticmethod
-    def _ledger(conn):
+    def _ledger(conn, *, target_version=None):
+        if target_version is not None and (type(target_version) is not int or target_version!=19):
+            raise ValueError("unsupported ledger target")
+        chain=SUPPORTED_MIGRATIONS if target_version==19 else MIGRATIONS
         if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(SCHEMA,)).fetchone()[0] is None:
             return None
         if conn.execute("SELECT pg_catalog.to_regclass(%s)",(_LEDGER,)).fetchone()[0] is None:
             raise MigrationConflict("target schema exists without migration ledger")
         rows=conn.execute("SELECT version,digest FROM "+_LEDGER+" ORDER BY version").fetchall()
-        expected=[(m.version,m.digest) for m in MIGRATIONS]
+        expected=[(m.version,m.digest) for m in chain]
         if not rows or [tuple(row) for row in rows]!=expected[:len(rows)]:
             raise MigrationConflict("unknown, incomplete or changed migration history")
         # Check named relations too. This is not a full schema drift audit.
-        for migration in MIGRATIONS[:len(rows)]:
+        for migration in chain[:len(rows)]:
             for statement in migration.statements:
                 if statement.startswith("CREATE TABLE "):
                     name=statement.split()[2]
@@ -115,9 +125,9 @@ class SchemaMigrator:
         """Inspect version and pending steps without writing or acquiring locks."""
         try:
             with self.database.transaction(read_only=True) as conn:
-                version=self._ledger(conn) or 0
-                return {"version":version,"target_version":len(MIGRATIONS),
-                        "pending":[m.version for m in MIGRATIONS[version:]]}
+                version=self._ledger(conn,target_version=self.target_version) or 0
+                return {"version":version,"target_version":len(self._chain),
+                        "pending":[m.version for m in self._chain[version:]]}
         except PersistenceError:
             raise
         except Exception:
@@ -125,7 +135,7 @@ class SchemaMigrator:
 
     def migrate(self,*,expected_version,execute=False):
         """Dry-run by default; explicit execution and exact observed version required."""
-        if type(expected_version) is not int or not 0<=expected_version<=len(MIGRATIONS) or type(execute) is not bool:
+        if type(expected_version) is not int or not 0<=expected_version<=len(self._chain) or type(execute) is not bool:
             raise ValueError("explicit bounded migration version and execute flag required")
         if not execute:
             status=self.status()
@@ -136,8 +146,8 @@ class SchemaMigrator:
             with self.database.transaction(migration=True) as conn:
                 version=self._apply(conn,expected_version)
             # Never return success until the transaction has committed.
-            return {"version":len(MIGRATIONS),"target_version":len(MIGRATIONS),
-                    "pending":[],"executed":True,"applied":[m.version for m in MIGRATIONS[version:]]}
+            return {"version":len(self._chain),"target_version":len(self._chain),
+                    "pending":[],"executed":True,"applied":[m.version for m in self._chain[version:]]}
         except PersistenceError:
             raise
         except Exception:
@@ -148,10 +158,12 @@ class SchemaMigrator:
     def _apply(self,conn,expected_version):
         """Shared migration body; caller owns transaction and commit policy."""
         conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(LOCK_KEY,))
-        observed=self._ledger(conn)
+        observed=self._ledger(conn,target_version=self.target_version)
         version=observed or 0
         if version!=expected_version:
             raise MigrationConflict("schema version changed")
+        if self.target_version==19:
+            self._check_isolated_upgrade(conn,version)
         if observed is None:
             conn.execute("CREATE SCHEMA uai_persistence")
             conn.execute("REVOKE ALL ON SCHEMA uai_persistence FROM PUBLIC")
@@ -161,13 +173,36 @@ class SchemaMigrator:
                 applied_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp()
             )""")
             conn.execute("REVOKE ALL ON TABLE uai_persistence.schema_migrations FROM PUBLIC")
-        for migration in MIGRATIONS[version:]:
+        for migration in self._chain[version:]:
             for statement in migration.statements:
                 conn.execute(statement)
             conn.execute("INSERT INTO "+_LEDGER+" (version,digest) VALUES (%s,%s)",
                          (migration.version,migration.digest))
         conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_persistence FROM PUBLIC")
         conn.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA uai_persistence FROM PUBLIC")
-        if self._ledger(conn)!=len(MIGRATIONS):
+        if self._ledger(conn,target_version=self.target_version)!=len(self._chain):
             raise MigrationConflict("migration verification failed")
         return version
+
+    @staticmethod
+    def _check_isolated_upgrade(conn,version):
+        """Explicit v19 migration is owner-only; never upgrade a released/held restore."""
+        from .postgres_backup import _check_isolated_connection
+        from .recovery import RecoveryError
+        try:
+            _check_isolated_connection(conn,conn.info.server_version//10000,require_empty=False)
+        except RecoveryError:
+            raise MigrationConflict("v19 upgrade requires an isolated owner-only database") from None
+        identity=conn.execute("SELECT session_user,current_user").fetchone()
+        if not identity or len(identity)!=2 or identity[0]!=identity[1]:
+            raise MigrationConflict("v19 upgrade requires direct owner identity")
+        for schema in ("uai_recovery_hold","uai_recovery_fence"):
+            if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
+                raise MigrationConflict("v19 upgrade refuses recovery sidecars")
+        if version and conn.execute(
+                "SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                ("recovery.quarantined",)).fetchone():
+            raise MigrationConflict("v19 upgrade refuses quarantined history")
+        if version<19 and conn.execute("SELECT pg_catalog.to_regclass(%s)",
+                ("uai_persistence.execution_token_usage",)).fetchone()!=(None,):
+            raise MigrationConflict("unexpected v19 migration relation")
