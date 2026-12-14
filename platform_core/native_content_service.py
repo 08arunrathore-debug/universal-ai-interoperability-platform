@@ -73,6 +73,7 @@ class ServiceConfig:
     client_ca:Path | None=None
     embedding:tuple | None=None
     schema_version:int=18
+    recovery_activation:str | None=None
 
 
 def load_config(path):
@@ -87,11 +88,18 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
         # All fixed native listener profiles use the same reviewed schema gate.
         if type(obj) is dict and "schema_version" in obj:
             fields=fields|{"schema_version"}
+        if type(obj) is dict and "recovery_activation" in obj:
+            fields=fields|{"recovery_activation"}
         if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
             raise ValueError("unsupported configuration")
         schema_version=obj.get("schema_version",18)
         if type(schema_version) is not int or schema_version not in (18,19):
             raise ValueError("reviewed native schema version required")
+        recovery_activation=obj.get("recovery_activation")
+        if "recovery_activation" in obj:
+            import re
+            if schema_version!=19 or not isinstance(recovery_activation,str) or not re.fullmatch(r"[a-f0-9]{64}",recovery_activation):
+                raise ValueError("explicit v19 recovery activation digest required")
         if type(obj["port"]) is not int or not 1024<=obj["port"]<=65535:
             raise ValueError("unprivileged port required")
         if type(obj["monitor_interval"]) is not int or not 5<=obj["monitor_interval"]<=300:
@@ -172,7 +180,7 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
             binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
             binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
-            paths[5] if workload else None,embedding,schema_version)
+            paths[5] if workload else None,embedding,schema_version,recovery_activation)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 
@@ -194,7 +202,7 @@ def build_deployment(config):
                 sslrootcert=str(config.db_ca),gssencmode="disable",connect_timeout=5,
                 application_name="uaip-native-workload" if config.client_ca else "uaip-native-content",autocommit=True)
         databases[name]=PostgresDatabase(target,connect)
-    return NativeDeployment(config.endpoint,databases,schema_version=config.schema_version)
+    return NativeDeployment(config.endpoint,databases,schema_version=config.schema_version,recovery_activation=config.recovery_activation)
 
 
 def _check_server_certificate(config):
