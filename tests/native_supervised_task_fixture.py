@@ -35,7 +35,8 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
     admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None,recovery_activation=recovery_activation)
     admin.provision_model("t",project,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent("t",project,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision("t",project,128)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
+        recovery_activation=recovery_activation).provision("t",project,128)
     params=conninfo_to_dict(dsn)
     issuer="https://issuer.example"
     scopes="platform.access task.usage.read task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
