@@ -212,3 +212,5 @@ Native supervised human content service (partial): [fixed private TLS launcher, 
 Native supervised workload service (partial): [fixed knowledge/promotion/ingestion runtime roles, TLS 1.3 client certificates, mapped readiness and required real TLS fixture](phase3-native-supervised-workload.md). Production activation and remaining service launchers remain open.
 
 Native supervised task service (partial): [separate human approval and mTLS worker launchers, fixed task runtime roles, readiness and required real TLS lifecycle fixture](phase3-native-supervised-task.md). Live production operations and remaining broker/outbox/MCP launchers remain open.
+
+Native supervised external action service (partial): [separate human reference-only and mTLS Vault-backed worker launchers, pinned connector descriptors, guarded readiness and required real TLS/Vault fixture](phase3-native-supervised-action.md). No live external effects or production activation.

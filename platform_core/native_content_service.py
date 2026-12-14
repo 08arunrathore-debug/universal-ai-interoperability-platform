@@ -77,7 +77,7 @@ def load_config(path):
     return _load_config(path,workload=False)
 
 
-def _load_config(path,*,workload,task=False):
+def _load_config(path,*,workload,task=False,action=False):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
@@ -90,8 +90,10 @@ def _load_config(path,*,workload,task=False):
             raise ValueError("bounded health interval required")
         endpoint=NativeEndpoint(obj["host"],obj["db_port"])
         roles=obj["roles"]
-        profiles=("intent","execution","attempt","dispatch") if task else (
-            ("knowledge","promotion","ingest") if workload else ("context","document"))
+        if task and action:
+            raise ValueError("one fixed service profile required")
+        profiles=("broker",) if action else (("intent","execution","attempt","dispatch") if task else (
+            ("knowledge","promotion","ingest") if workload else ("context","document")))
         if type(roles) is not dict or set(roles)!=set(profiles):
             raise ValueError("fixed service role inventory required")
         specs=[]

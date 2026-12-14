@@ -760,6 +760,9 @@ class RealPostgresTests(unittest.TestCase):
                 asyncio.run(verify_supervised_task(self,database,dsn,roles,role_dsns,writer,reviewer,worker))
             from native_action_api_fixture import verify_native_action_api
             asyncio.run(verify_native_action_api(self,database,roles,writer,reviewer,worker))
+            if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1" and os.environ.get("UAI_TEST_POSTGRES_LIVE_VAULT")=="1":
+                from native_supervised_action_fixture import verify_supervised_action
+                asyncio.run(verify_supervised_action(self,database,dsn,role_dsns,writer,reviewer,worker))
             from native_outbox_api_fixture import verify_native_outbox_api
             asyncio.run(verify_native_outbox_api(self,database,roles,writer,worker))
             from native_end_to_end_fixture import verify_native_end_to_end
