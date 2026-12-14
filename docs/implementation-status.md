@@ -234,3 +234,5 @@ Native identity deprovisioning (partial): [one-way tenant-wide suspension, atomi
 Native project policy administration (partial): [restricted TLS service, monotonic classification/subject/operation restrictions and revision CAS](phase3-native-policy-administration.md). Reviewed policy widening, document labels, DLP and subject administration remain open.
 
 Native reviewed policy expansion (partial): [separate two-person revision-bound expansion service, durable digest and atomic approval audit](phase3-native-reviewed-policy-expansion.md). Full proposal persistence, historical approval invalidation, document/DLP policy and production acceptance remain open.
+
+Native document governance (partial): [revision-bound restrictive context/artifact/handoff labels and personal-data DLP enablement](phase3-native-document-governance.md). Historical DLP remediation, uniform read enforcement, reviewed reductions and production acceptance remain open.

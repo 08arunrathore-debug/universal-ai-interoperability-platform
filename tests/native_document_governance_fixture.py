@@ -1,0 +1,182 @@
+"""Real TLS document governance and live enforcement in existing native stores."""
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import ssl
+import tempfile
+import time
+from unittest.mock import patch
+from urllib.parse import parse_qs
+
+import httpx
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.content_policy import ContentRejected
+from platform_core.context_store import AccessDenied, Principal
+from platform_core.native_document_governance_service import load_config, prepare
+from platform_core.native_deployment import NativeDeployment, NativeEndpoint
+from platform_core.postgres_context_store import PostgresContextStore
+from platform_core.postgres_document_store import PostgresArtifactStore, PostgresHandoffStore
+from platform_core.postgres_document_governance import PostgresDocumentGovernance
+from platform_core.postgres_persistence import PersistenceError
+from platform_core.postgres_task_intents import PostgresTaskIntentStore
+from platform_core.token_verifier import TokenVerifier
+
+
+async def verify_document_governance(test,database,dsn,roles,role_dsns):
+    tenant="governance-fixture"
+    project="governance-project"
+    actor=Principal(tenant,"admin")
+    worker=Principal(tenant,"worker")
+    low=Principal(tenant,"low")
+    foreign=Principal("governance-other","foreign")
+    with database.transaction() as conn:
+        for t in (tenant,foreign.tenant_id):
+            conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",(t,project))
+        conn.execute("INSERT INTO uai_persistence.project_access_policies VALUES (%s,%s,1,%s,%s,1)",
+            (tenant,project,'{"*":["viewer","writer"]}','["human","service"]'))
+        for p,clearance,kind,role in ((actor,2,"human","writer"),(worker,2,"service","writer"),
+                (low,1,"human","writer"),(foreign,2,"human","writer"),
+                (Principal(tenant,"viewer"),2,"human","viewer")):
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,%s,%s)",
+                (p.tenant_id,p.user_id,clearance,kind))
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,%s)",
+                (p.tenant_id,project,p.user_id,role))
+    contexts=PostgresContextStore(roles["context"])
+    artifacts=PostgresArtifactStore(roles["document"])
+    handoffs=PostgresHandoffStore(roles["document"])
+    tasks=PostgresTaskIntentStore(roles["intent"])
+    item=contexts.publish(actor,project,"Governance source","Version one")
+    cid=item["context_id"]
+    contexts.publish(actor,project,"Governance source","Version two",context_id=cid,expected_version=1)
+    artifact=artifacts.publish(actor,project,"Fixture artifact",b"Safe synthetic content")
+    aid=artifact["artifact_id"]
+    refs=[{"context_id":cid,"version":1}]
+    handoff=handoffs.create(actor,project,"Pinned source","Inspect source",refs)
+    hid=handoff["handoff_id"]
+    independent=handoffs.create(actor,project,"Independent handoff","Inspect metadata",[])
+    task=tasks.submit(low,project,"agent","Inspect pinned source","governance-task",["text.generate"],refs)
+    # Clearly synthetic payment-card test vector; no real personal data.
+    sample="Test card 4111 1111 1111 1111"
+    old_artifact=artifacts.publish(actor,project,"DLP fixture",sample.encode())
+    contexts.get(low,project,cid,version=1)
+    artifacts.get(low,project,aid)
+    handoffs.get(low,project,hid)
+    tasks.get(low,project,task["task_id"])
+    params=conninfo_to_dict(dsn)
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"document-governance":roles["document-governance"]})
+    test.assertTrue(deployment.verify_owner(database)["verified"])
+    test.assertTrue(deployment.verify_runtime()["verified"])
+    admin=PostgresDocumentGovernance(deployment.runtime_database("document-governance"),frozenset((actor,)))
+    with database.transaction() as conn:
+        conn.execute('REVOKE INSERT ON uai_persistence.audit_events FROM "uai_ci_document-governance"')
+    try:
+        with test.assertRaises(PersistenceError):
+            admin.restrict_label(actor,project,"context",cid,2,expected_revision=0)
+        with test.assertRaises(PersistenceError):
+            admin.enable_dlp(actor,project,True,expected_revision=0)
+    finally:
+        with database.transaction() as conn:
+            conn.execute('GRANT INSERT ON uai_persistence.audit_events TO "uai_ci_document-governance"')
+    test.assertFalse(admin.get_label(actor,project,"context",cid)["configured"])
+    test.assertFalse(admin.get_dlp(actor,project)["configured"])
+    for sql in ("DELETE FROM uai_persistence.document_labels",
+                "UPDATE uai_persistence.principal_attributes SET clearance=3",
+                "UPDATE uai_persistence.project_access_policies SET classification=0",
+                "DELETE FROM uai_persistence.artifacts"):
+        with test.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with roles["document-governance"].transaction() as conn:
+                conn.execute(sql)
+    issuer="https://issuer.example"
+    with tempfile.TemporaryDirectory() as tmp,_listener() as listener:
+        root=Path(tmp)
+        _certificates(root)
+        def private(name,value):
+            p=root/name
+            p.write_text(value)
+            p.chmod(0o600)
+            return str(p)
+        db=conninfo_to_dict(role_dsns["document-governance"])
+        audience="document-governance-fixture"
+        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+            "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
+            "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
+            "roles":{"document-governance":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
+            "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
+            "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
+            "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
+                for subject,p in (("admin",actor),("limited",actor),("worker",worker),("foreign",foreign),("viewer",Principal(tenant,"viewer")))],
+            "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
+            "monitor_interval":30})))
+        def introspect(request):
+            token=parse_qs(request.content.decode()).get("token",[""])[0]
+            return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
+                "scope":"platform.access project.manage"+(" policy.manage document.policy.manage dlp.manage" if token!="limited" else " policy.manage"),
+                "token_type":"Bearer","exp":time.time()+120}))
+        cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
+            server=prepare(cfg)
+        async with _serve(server,listener):
+            tls=ssl.create_default_context(cafile=str(root/"ca.pem"))
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{listener.getsockname()[1]}",
+                    verify=tls,trust_env=False,timeout=10) as client:
+                path="/v1/admin/projects/"+project
+                async def call(method,url,subject,status,body=None):
+                    response=await client.request(method,url,headers={"Authorization":"Bearer "+subject},
+                        **({} if body is None else {"json":body}))
+                    test.assertEqual(response.status_code,status,response.text)
+                    return response.json()
+                test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
+                label=path+"/document-labels/context/"+cid
+                body={"classification":2,"expected_revision":0}
+                test.assertEqual((await call("GET",label,"admin",200))["revision"],0)
+                for subject,code in (("limited",403),("unmapped",403),("worker",404),("viewer",404),("foreign",404)):
+                    await call("PUT",label,subject,code,body)
+                await call("PUT",label,"admin",422,body|{"classification":True})
+                await call("PUT",label,"admin",404,body|{"classification":3})
+                result=await call("PUT",label,"admin",200,body)
+                test.assertEqual(result["revision"],1)
+                await call("PUT",label,"admin",409,body)
+                await call("PUT",label,"admin",404,{"classification":1,"expected_revision":1})
+                test.assertEqual(await call("PUT",label,"admin",200,body|{"expected_revision":1}),result)
+                for version in (1,2):
+                    with test.assertRaises(AccessDenied):
+                        contexts.get(low,project,cid,version=version)
+                test.assertNotIn(cid,[x["context_id"] for x in contexts.list_latest(low,project)])
+                with test.assertRaises(AccessDenied):
+                    handoffs.get(low,project,hid)
+                with test.assertRaises(AccessDenied):
+                    tasks.get(low,project,task["task_id"])
+                test.assertEqual(contexts.get(actor,project,cid,version=1),item)
+                for kind,ident in (("artifact",aid),("handoff",independent["handoff_id"])):
+                    route=path+"/document-labels/"+kind+"/"+ident
+                    test.assertEqual((await call("PUT",route,"admin",200,body))["revision"],1)
+                with test.assertRaises(AccessDenied):
+                    artifacts.get(low,project,aid)
+                with test.assertRaises(AccessDenied):
+                    handoffs.get(low,project,independent["handoff_id"])
+                dlp=path+"/dlp-policy"
+                test.assertFalse((await call("GET",dlp,"admin",200))["personal_data"])
+                await call("PUT",dlp,"limited",403,{"personal_data":True,"expected_revision":0})
+                await call("PUT",dlp,"admin",422,{"personal_data":False,"expected_revision":0})
+                enabled=await call("PUT",dlp,"admin",200,{"personal_data":True,"expected_revision":0})
+                test.assertEqual(enabled,{"personal_data":True,"revision":1,"configured":True})
+                await call("PUT",dlp,"admin",409,{"personal_data":True,"expected_revision":0})
+                await call("PUT",dlp,"admin",422,{"personal_data":False,"expected_revision":1})
+                test.assertEqual(await call("PUT",dlp,"admin",200,{"personal_data":True,"expected_revision":1}),enabled)
+                with test.assertRaises(ContentRejected):
+                    contexts.publish(actor,project,"DLP fixture",sample)
+                with test.assertRaises(ContentRejected):
+                    artifacts.get(actor,project,old_artifact["artifact_id"])
+                with test.assertRaises(ContentRejected):
+                    handoffs.create(actor,project,"DLP fixture",sample,[])
+    with database.transaction(read_only=True) as conn:
+        test.assertEqual(conn.execute("""SELECT operation,count(*) FROM uai_persistence.audit_events
+            WHERE tenant_id=%s AND project_id=%s AND operation LIKE 'policy.%%'
+            GROUP BY operation ORDER BY operation""",(tenant,project)).fetchall(),
+            [("policy.dlp_enable",1),("policy.document_restrict.artifact",1),
+             ("policy.document_restrict.context",1),("policy.document_restrict.handoff",1)])
+    print("Native document governance: real TLS classification CAS, pinned-source inheritance, DLP activation and atomic rollback verified")

@@ -541,3 +541,20 @@ class PolicyExpansionRuntimeRole(PolicyAdminRuntimeRole):
         # Only existing configured policies may be expanded.
         tables["project_access_policies"]=("SELECT","UPDATE")
         return tables,sequence
+
+
+class DocumentGovernanceRuntimeRole(ContextRuntimeRole):
+    """Reviewed v18 document classification and restrictive DLP administration."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 document governance inventory required")
+        tables,sequence=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("projects","memberships","principal_attributes",
+            "principal_suspensions","project_retention","project_access_policies","contexts",
+            "artifacts","handoffs","handoff_context_refs")})
+        tables["document_labels"]=("SELECT","INSERT","UPDATE")
+        tables["project_dlp_policies"]=("SELECT","INSERT","UPDATE")
+        tables["audit_events"]=("INSERT",)
+        return tables,sequence
