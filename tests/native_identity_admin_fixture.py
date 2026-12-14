@@ -116,13 +116,13 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("admin",actor),("limited",actor),("worker",worker),("foreign",foreign))],
+                for subject,p in (("admin",actor),("limited",actor),("api-only",actor),("worker",worker),("foreign",foreign))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access project.manage"+(" identity.manage" if token!="limited" else ""),
+                "scope":"platform.access project.manage"+(" identity.manage" if token!="limited" else "")+(" identity.console.manage" if token!="api-only" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -148,7 +148,36 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
                 await call("POST",path+"/high/suspend","admin",404,body)
                 await call("POST",endpoint,"admin",422,{"consent":False})
                 await call("POST",endpoint,"admin",422,{"consent":True,"tenant_id":foreign.tenant_id})
-                result=await call("POST",endpoint,"admin",200,body)
+                console="/v1/identity-console/projects/"+project+"/identities/requester"
+                origin=str(client.base_url).rstrip("/")
+                headers={"Authorization":"Bearer admin","Origin":origin}
+                page=await client.get("/identity-console")
+                test.assertEqual(page.status_code,200)
+                test.assertEqual(page.headers["cache-control"],"no-store")
+                test.assertEqual((await client.get(console+"/review",headers={"Authorization":"Bearer api-only"})).status_code,403)
+                test.assertEqual((await client.get(console+"/review",headers=headers|{"Origin":"https://invalid.example"})).status_code,403)
+                preview=(await client.get(console+"/review",headers=headers)).json()
+                test.assertEqual(preview["current"]["membership_count"],2)
+                test.assertFalse(preview["current"]["suspended"])
+                test.assertTrue(preview["can_confirm"])
+                confirmation=preview["confirmation"]|{"consent":True}
+                for invalid,status in ((confirmation|{"consent":False},422),
+                    (confirmation|{"expected_tenant":foreign.tenant_id},404),
+                    (confirmation|{"binding":"0"*64},409)):
+                    test.assertEqual((await client.post(console+"/confirm",headers=headers,json=invalid)).status_code,status)
+                test.assertEqual((await client.post(console+"/confirm",headers={"Authorization":"Bearer admin"},json=confirmation)).status_code,403)
+                test.assertFalse(admin.get(actor,project,requester.user_id)["suspended"])
+                # Membership-role change invalidates the reviewed digest even at the same count.
+                with database.transaction() as conn:
+                    conn.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE tenant_id=%s AND project_id=%s AND user_id=%s",
+                        (tenant,other_project,requester.user_id))
+                test.assertEqual((await client.post(console+"/confirm",headers=headers,json=confirmation)).status_code,409)
+                fresh=(await client.get(console+"/review",headers=headers)).json()
+                response=await client.post(console+"/confirm",headers=headers,json=fresh["confirmation"]|{"consent":True})
+                test.assertEqual(response.status_code,200,response.text)
+                result=response.json()
+                test.assertFalse((await client.get(console+"/review",headers=headers)).json()["can_confirm"])
+                test.assertEqual((await client.post(console+"/confirm",headers=headers,json=fresh["confirmation"]|{"consent":True})).status_code,409)
                 test.assertTrue(result["suspended"])
                 test.assertEqual(await call("GET",path+"/requester","admin",200),result)
                 test.assertEqual(await call("POST",endpoint,"admin",200,body),result)
