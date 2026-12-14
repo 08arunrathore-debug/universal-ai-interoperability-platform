@@ -76,12 +76,9 @@ def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys
             store.list_latest(actor,"v19-after-release")
         with test.assertRaises(psycopg.errors.RaiseException):
             with deployment.runtime_database("context").transaction() as conn:
-                conn.execute("""INSERT INTO uai_persistence.context_revisions
-                    SELECT * FROM uai_persistence.context_revisions WHERE tenant_id='t'
-                    AND project_id='v19-after-release'""")
-                # Guaranteed historical row mutation attempt; the row guard
-                # executes even if the requested value would be unchanged.
-                conn.execute("INSERT INTO uai_persistence.audit_events (tenant_id,project_id,actor,operation,resource_id,resource_version,created_at) VALUES ('t','v19-after-release','fixture','fixture','fixture',1,'now')")
+                conn.execute("""INSERT INTO uai_persistence.contexts
+                    (tenant_id,project_id,context_id) VALUES
+                    ('t','v19-after-release','forbidden-context')""")
         with database.transaction(read_only=True) as conn:
             test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_attempt',current_database(),'CONNECT')").fetchone()[0])
 
