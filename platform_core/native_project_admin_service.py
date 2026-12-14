@@ -26,7 +26,7 @@ def prepare(config):
     _check_server_certificate(config)
     audit=ContextStore(config.audit_path)
     app=create_postgres_project_admin_app(deployment.runtime_database("project-admin"),
-        config.bindings,config.verifier,audit_store=audit,administrators=frozenset(config.bindings._bindings.values()))
+        config.bindings,config.verifier,audit_store=audit,administrators=frozenset(config.bindings._bindings.values()),browser_port=config.port)
     guard_native_listener(app,deployment,monitor_interval=config.monitor_interval)
     server=uvicorn.Config(app,host="127.0.0.1",port=config.port,http="h11",lifespan="on",
         proxy_headers=False,access_log=False,log_level="warning",workers=1,

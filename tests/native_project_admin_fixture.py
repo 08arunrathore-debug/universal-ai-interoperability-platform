@@ -71,13 +71,13 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("operator",actor),("limited",actor),("other",other),("service",service))],
+                for subject,p in (("operator",actor),("console",actor),("limited",actor),("other",other),("service",service))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access"+(" project.manage" if token!="limited" else ""),
+                "scope":"platform.access"+(" project.manage" if token!="limited" else "")+(" project.console.manage" if token=="console" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -100,7 +100,29 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns):
                 await call("POST",path,"operator",422,{**body,"tenant_id":"admin-other"})
                 await call("POST",path,"operator",422,{**body,"classification":True})
                 await call("POST",path,"operator",403,{**body,"classification":3})
-                result=await call("POST",path,"operator",201,body)
+                origin=f"https://127.0.0.1:{listener.getsockname()[1]}"
+                headers={"Authorization":"Bearer console","Origin":origin}
+                console="/v1/project-console"
+                for asset in ("/project-console","/project-console-assets/console.js","/project-console-assets/console.css"):
+                    response=await client.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertEqual(response.headers["cache-control"],"no-store")
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                await call("GET",console+"/capabilities","operator",403)
+                reviewed=await call("GET",console+"/capabilities","console",200)
+                test.assertEqual(reviewed["tenant_id"],actor.tenant_id)
+                confirm=body|{"expected_tenant":reviewed["tenant_id"],"consent":True}
+                route=console+"/projects"
+                test.assertEqual((await client.post(route,headers={"Authorization":"Bearer console"},json=confirm)).status_code,403)
+                test.assertEqual((await client.post(route,headers=headers|{"Origin":"https://untrusted.example"},json=confirm)).status_code,403)
+                test.assertEqual((await client.post(route,headers=headers|{"Authorization":"Bearer operator"},json=confirm)).status_code,403)
+                test.assertEqual((await client.post(route,headers=headers,json=confirm|{"consent":False})).status_code,422)
+                test.assertEqual((await client.post(route,headers=headers,json=confirm|{"expected_tenant":other.tenant_id})).status_code,403)
+                test.assertEqual((await call("GET",path,"operator",200))["items"],[])
+                response=await client.post(route,headers=headers,json=confirm)
+                test.assertEqual(response.status_code,201,response.text)
+                result=response.json()
+                test.assertEqual((await client.post(route,headers=headers,json=confirm)).status_code,409)
                 test.assertEqual(result,{"project_id":"new-project","role":"writer","classification":1,"policy_revision":1})
                 await call("POST",path,"operator",409,body)
                 test.assertEqual((await call("GET",path,"other",200))["items"],[])

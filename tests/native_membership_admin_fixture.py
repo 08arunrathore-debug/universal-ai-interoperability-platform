@@ -79,14 +79,14 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("admin",actor),("limited",actor),("foreign",outsider),
+                for subject,p in (("admin",actor),("console",actor),("limited",actor),("foreign",outsider),
                                   ("nonmember",Principal(tenant,"nonmember-admin")))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access project.manage"+(" membership.manage" if token!="limited" else ""),
+                "scope":"platform.access project.manage"+(" membership.manage" if token!="limited" else "")+(" membership.console.manage" if token=="console" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -116,7 +116,31 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
                 await call("PUT",path+"/member","admin",422,{**body,"role":"admin"})
                 with test.assertRaises(AccessDenied):
                     context.get(target,project,item["context_id"])
-                first=await call("PUT",path+"/member","admin",200,body)
+                origin=f"https://127.0.0.1:{listener.getsockname()[1]}"
+                headers={"Authorization":"Bearer console","Origin":origin}
+                route="/v1/membership-console/projects/"+project+"/memberships/member"
+                for asset in ("/membership-console","/membership-console-assets/console.js","/membership-console-assets/console.css"):
+                    response=await client.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                await call("GET",route,"admin",403)
+                reviewed=await call("GET",route,"console",200)
+                test.assertEqual(reviewed,{"tenant_id":tenant,"user_id":"member","role":None,"revision":"0"})
+                confirm={"role":"viewer","expected_role":None,"expected_revision":reviewed["revision"],
+                    "expected_tenant":tenant,"consent":True}
+                test.assertEqual((await client.put(route,headers={"Authorization":"Bearer console"},json=confirm)).status_code,403)
+                test.assertEqual((await client.put(route,headers=headers|{"Origin":"https://untrusted.example"},json=confirm)).status_code,403)
+                test.assertEqual((await client.put(route,headers=headers,json=confirm|{"consent":False})).status_code,422)
+                test.assertEqual((await client.put(route,headers=headers,json=confirm|{"expected_revision":0})).status_code,422)
+                test.assertEqual((await client.put(route,headers=headers,json=confirm|{"expected_tenant":outsider.tenant_id})).status_code,403)
+                test.assertEqual((await client.put(route.rsplit("/",1)[0]+"/admin",
+                    headers=headers,json=confirm)).status_code,403)
+                test.assertIsNone((await call("GET",path+"/member","admin",200))["role"])
+                response=await client.put(route,headers=headers,json=confirm)
+                test.assertEqual(response.status_code,200,response.text)
+                first=await call("GET",path+"/member","admin",200)
+                test.assertEqual(response.json()["revision"],str(first["revision"]))
+                test.assertEqual((await client.put(route,headers=headers,json=confirm)).status_code,409)
                 test.assertEqual(first["role"],"viewer")
                 test.assertGreater(first["revision"],0)
                 test.assertEqual(context.get(target,project,item["context_id"]),item)
@@ -133,8 +157,10 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await call("GET",path+"?after=admin","admin",200))["items"],[writer])
                 with database.transaction() as conn:
                     conn.execute("INSERT INTO uai_persistence.principal_suspensions VALUES (%s,%s,'fixture','now')",(tenant,target.user_id))
-                revoked=await call("PUT",path+"/member","admin",200,{"role":None,
-                    "expected_role":"writer","expected_revision":writer["revision"]})
+                response=await client.put(route,headers=headers,json={"role":None,"expected_role":"writer",
+                    "expected_revision":str(writer["revision"]),"expected_tenant":tenant,"consent":True})
+                test.assertEqual(response.status_code,200,response.text)
+                revoked=await call("GET",path+"/member","admin",200)
                 test.assertIsNone(revoked["role"])
                 test.assertGreater(revoked["revision"],writer["revision"])
                 test.assertEqual(await call("GET",path+"/member","admin",200),revoked)
