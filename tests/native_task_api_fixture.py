@@ -30,7 +30,7 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
     admin.provision_agent("t",project,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database).provision("t",project,128)
     issuer="https://issuer.example"
-    scopes="platform.access task.read task.submit task.cancel task.approve task.execution.approve task.execution.claim task.execution.recover task.local_dispatch.approve task.local_dispatch.run"
+    scopes="platform.access task.usage.read task.read task.submit task.cancel task.approve task.execution.approve task.execution.claim task.execution.recover task.local_dispatch.approve task.local_dispatch.run"
     claims={"active":True,"iss":issuer,"sub":"writer","aud":"task-api","scope":scopes,
             "token_type":"Bearer","exp":time.time()+3600}
 
@@ -80,6 +80,11 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
             body={"target_agent":"agent","objective":"Summarize pinned source","request_key":"native-task-api",
                   "capabilities":["text.generate"],"context_refs":[{"context_id":context["context_id"],"version":1}],
                   "max_tokens":32,"max_runtime_seconds":90}
+            usage_path="/v1/projects/"+project+"/execution-usage"
+            claims["scope"]="platform.access task.read"
+            await call(h,"GET",usage_path,403)
+            claims["scope"]=scopes
+            await call(h,"GET","/v1/projects/not-present/execution-usage",404)
             claims["scope"]="platform.access task.submit"
             await call(h,"POST",root,403,body)
             claims["scope"]=scopes
@@ -122,6 +127,12 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
             test.assertEqual(local.calls,1)
             await call(w,"POST",path+"/execution/finish",404,{})
             claims["sub"]="reviewer"
+            usage=await call(h,"GET",usage_path,200)
+            test.assertEqual(usage["reserved_output_tokens"],32)
+            test.assertEqual(usage["reported_completed_output_tokens"],4)
+            test.assertEqual(usage["unknown_reserved_output_tokens"],0)
+            test.assertEqual(usage["billing_status"],"not_accounted")
+            await call(h,"POST",usage_path,405,{})
             state=await call(h,"GET",path+"/execution",200)
             test.assertEqual(state["outcome"]["result"],"Synthetic task result")
             listing=await call(h,"GET",root,200)

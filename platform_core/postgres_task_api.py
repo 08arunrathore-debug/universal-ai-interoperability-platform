@@ -15,6 +15,7 @@ from .postgres_persistence import PostgresDatabase
 from .postgres_task_intents import PostgresTaskIntentStore
 from .postgres_execution_admission import PostgresExecutionAdmission
 from .postgres_execution_attempts import PostgresExecutionAttempts
+from .postgres_execution_usage import PostgresExecutionUsage
 from .postgres_local_dispatch import PostgresLocalDispatch
 from .token_verifier import TokenVerifier
 from .workload_identity import WorkloadRegistry, workload_required
@@ -153,6 +154,11 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
                           "get",project_id,task_id)
 
     if not service:
+        @app.get("/v1/projects/{project_id}/execution-usage")
+        async def usage(project_id:str,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.read","task.usage.read"),PostgresExecutionUsage,
+                              attempt_database,"summary",project_id)
+
         @app.post(task+"/decision")
         async def decision(project_id:str,task_id:str,body:Decision,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.approve","task.read"),PostgresTaskIntentStore,
