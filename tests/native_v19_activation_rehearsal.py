@@ -9,7 +9,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from platform_core.context_store import Principal
 from platform_core.native_deployment import (
-    NativeDeployment, NativeEndpoint, guard_native_listener,
+    NativeDeployment, NativeEndpoint, guard_native_listener, _PROFILES,
 )
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, PersistenceError
 from platform_core.postgres_runtime_role import (
@@ -24,9 +24,7 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
     params=conninfo_to_dict(owner_dsn)
     test.assertEqual(params["sslmode"],"verify-full")
     endpoint=NativeEndpoint(params["host"],int(params["port"]))
-    profiles={"context":ContextRuntimeRole,"intent":TaskIntentRuntimeRole,
-        "execution":ExecutionAdmissionRuntimeRole,"attempt":ExecutionAttemptRuntimeRole,
-        "dispatch":LocalDispatchRuntimeRole}
+    profiles=dict(_PROFILES)
     roles={}
     for name,profile in profiles.items():
         role="uai_ci_"+name
@@ -41,6 +39,9 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
     task_roles={name:roles[name] for name in ("intent","execution","attempt","dispatch")}
     deployment=NativeDeployment(endpoint,task_roles,schema_version=19)
     try:
+        all_roles=NativeDeployment(endpoint,roles,schema_version=19)
+        test.assertEqual(all_roles.verify_owner(database)["profiles"],sorted(profiles))
+        test.assertTrue(all_roles.verify_runtime()["verified"])
         test.assertEqual(deployment.verify_owner(database)["schema_version"],19)
         test.assertTrue(deployment.verify_runtime()["verified"])
         legacy=NativeDeployment(endpoint,task_roles)
@@ -75,6 +76,10 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             await verify_supervised_task(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),
                 roles,role_dsns,writer,reviewer,worker,schema_version=19)
+            from native_v19_service_rehearsal import verify_remaining_services
+            await verify_remaining_services(test,database,
+                make_conninfo(owner_dsn,dbname=database.target.database),
+                roles,role_dsns,writer,reviewer,worker)
             app=FastAPI()
             @app.get("/resource")
             async def resource():
