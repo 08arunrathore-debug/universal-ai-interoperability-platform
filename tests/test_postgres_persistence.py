@@ -752,7 +752,7 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(verify_native_network_tls(self,database,roles,writer))
             if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
                 from native_workload_service_fixture import verify_supervised_workload
-                asyncio.run(verify_supervised_workload(self,dsn,role_dsns))
+                asyncio.run(verify_supervised_workload(self,database,dsn,role_dsns))
             from native_task_api_fixture import verify_native_task_api
             asyncio.run(verify_native_task_api(self,database,roles,writer,reviewer,worker))
             from native_action_api_fixture import verify_native_action_api

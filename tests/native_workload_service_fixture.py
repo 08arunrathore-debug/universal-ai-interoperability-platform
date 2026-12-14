@@ -16,11 +16,23 @@ from psycopg.conninfo import conninfo_to_dict
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.context_store import ContextStore
 from platform_core.native_workload_service import load_config, prepare
+from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
 from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_workload(test,dsn,role_dsns):
+async def verify_supervised_workload(test,database,dsn,role_dsns):
+    # Independent fixture: the preceding MCP scenario deliberately revokes
+    # its service membership. Never restore or reuse that revoked identity.
+    project="native-supervised-workload"
+    worker="supervised-knowledge-service"
+    with database.transaction() as conn:
+        conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
+        conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES ('t',%s,2,'service')",(worker,))
+        conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,worker))
+    admin=KnowledgeNamespaceAdmin(database)
+    namespace=admin.provision("t",project,classification="internal")
+    admin.set_grant("t",project,namespace,worker,"writer",expected_revision=0)
     params=conninfo_to_dict(dsn)
     with tempfile.TemporaryDirectory() as directory, _listener() as listener:
         root=Path(directory)
@@ -38,7 +50,7 @@ async def verify_supervised_workload(test,dsn,role_dsns):
         audit_path=private("audit.sqlite","")
         registry=WorkloadRegistry(ContextStore(audit_path))
         fingerprint=hashlib.sha256(ssl.PEM_cert_to_DER_cert((root/"client.pem").read_text())).hexdigest()
-        registry.provision(fingerprint,"spiffe://fixture.example/native-tls","t","native-tls-service")
+        registry.provision(fingerprint,"spiffe://fixture.example/native-tls","t",worker)
         issuer="https://issuer.example"
         port=listener.getsockname()[1]
         audience="supervised-workload"
@@ -46,7 +58,7 @@ async def verify_supervised_workload(test,dsn,role_dsns):
             "version":1,"port":port,"database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":db_ca,"roles":roles,"issuer":issuer,"introspection_endpoint":issuer+"/introspect",
             "client_id":"fixture","client_secret_file":private("oauth.secret","fixture"),"audience":audience,
-            "identities":[{"subject":"worker","tenant":"t","user":"native-tls-service"},
+            "identities":[{"subject":"worker","tenant":"t","user":worker},
                           {"subject":"other","tenant":"t","user":"writer"}],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"client_ca":str(root/"ca.pem"),
             "audit_path":audit_path,"monitor_interval":5})))
@@ -66,13 +78,21 @@ async def verify_supervised_workload(test,dsn,role_dsns):
                 context.load_cert_chain(root/(cert+".pem"),root/(cert+".key"))
             return httpx.AsyncClient(verify=context,trust_env=False,timeout=10,
                 base_url=f"https://127.0.0.1:{port}")
-        path="/v1/projects/native-network-tls/knowledge"
+        path=f"/v1/projects/{project}/knowledge"
         async with _serve(server,listener):
             async with client("client") as valid:
                 test.assertEqual((await valid.get("/readyz")).json(),{"status":"ready"})
                 test.assertEqual((await valid.get(path)).status_code,401)
                 test.assertEqual((await valid.get(path,headers={"Authorization":"Bearer mismatch"})).status_code,403)
-                test.assertEqual((await valid.get(path,headers={"Authorization":"Bearer valid"})).status_code,200)
+                response=await valid.get(path,headers={"Authorization":"Bearer valid"})
+                test.assertEqual(response.status_code,200)
+                test.assertEqual(response.json()["items"],[{"namespace_id":namespace,
+                    "kind":"shared","classification":"internal"}])
+                # Independently verify native membership revocation, even with
+                # valid OAuth and certificate credentials.
+                with database.transaction() as conn:
+                    conn.execute("DELETE FROM uai_persistence.memberships WHERE tenant_id='t' AND project_id=%s AND user_id=%s",(project,worker))
+                test.assertEqual((await valid.get(path,headers={"Authorization":"Bearer valid"})).status_code,404)
                 registry.set_enabled(fingerprint,False)
                 test.assertEqual((await valid.get("/readyz")).status_code,401)
                 test.assertEqual((await valid.get(path,headers={"Authorization":"Bearer valid"})).status_code,401)
