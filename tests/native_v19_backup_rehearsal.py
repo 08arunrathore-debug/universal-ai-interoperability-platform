@@ -164,7 +164,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         verify_candidate_fence_rehearsal(test, target, expected, manifest_key, record,
                                         reference_snapshot, source.target.database)
         from native_v19_fenced_archive_rehearsal import verify_fenced_archive
-        verify_fenced_archive(test, source, fenced, failed, reference, tools, key, manifest_key, record, root)
+        verify_fenced_archive(test, source, fenced, failed, reference, tools, key, manifest_key, record, root, dsn)
         # A restored accounting row must not be silently omitted or modified.
         for statement in ("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21",
                           "DELETE FROM uai_persistence.execution_token_usage"):

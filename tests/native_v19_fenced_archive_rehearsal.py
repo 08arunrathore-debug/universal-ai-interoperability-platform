@@ -1,4 +1,5 @@
 """Hosted PostgreSQL only: real v3 fenced archive and committed release drill."""
+import os
 from unittest.mock import Mock
 
 import psycopg
@@ -16,7 +17,7 @@ from platform_core.postgres_v19_fenced_archive import (
 from platform_core.recovery import RecoveryError
 
 
-def verify_fenced_archive(test, source, target, failed, reference, tools, key, manifest_key, record, root):
+def verify_fenced_archive(test, source, target, failed, reference, tools, key, manifest_key, record, root, dsn):
     test.assertEqual((source.target.database,target.target.database,failed.target.database,
                       reference.target.database),
         ("uai_ci_v19_source","uai_ci_v19_fenced","uai_ci_v19_failed","uai_ci_v19_reference"))
@@ -88,4 +89,7 @@ def verify_fenced_archive(test, source, target, failed, reference, tools, key, m
             conn.execute("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21")
     with test.assertRaisesRegex(RecoveryError,"offline restore hold missing"):
         _release_candidate(target,reference,sealed,key,fresh,isolated=True,consent=True)
+    if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
+        from native_v19_promotion_rehearsal import verify_promotion
+        verify_promotion(test,target,dsn,report,key,tools,root)
     print("Native v19 fenced archive: encrypted restore, durable failed restore hold, fresh evidence, committed recovery and independent postcommit verification")
