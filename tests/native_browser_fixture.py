@@ -238,3 +238,48 @@ async def verify_dashboard_browser(root, origin, project, application):
                       "dashboard disconnect clears metadata")
         if await ui.evaluate("!!document.getElementById('apply')"):
             raise AssertionError("Read-only dashboard exposes confirmation control")
+
+
+async def verify_finops_browser(root, origin, project):
+    async with browser(root, origin, "/finops") as ui:
+        await ui.fill("project", project)
+        await ui.fill("token", "reviewer-limited")
+        await ui.click("review")
+        await ui.wait("!document.getElementById('review').disabled&&"
+                      "document.getElementById('message').textContent.includes('not authorized')",
+                      "missing usage scope")
+        await ui.wait("document.getElementById('totals').textContent===''&&"
+                      "document.getElementById('states').textContent===''", "no denied usage metadata")
+        await ui.fill("token", "reviewer")
+        await ui.click("review")
+        await ui.wait("!document.getElementById('review').disabled&&"
+                      "document.getElementById('message').textContent.startsWith('Usage loaded')",
+                      "authorized usage report")
+        expected = ["128", "32", "96", "4", "0", "Not accounted"]
+        if await ui.evaluate("Array.from(document.querySelectorAll('#totals dd'),e=>e.textContent)") != expected:
+            raise AssertionError("FinOps allowance values differ")
+        if await ui.evaluate("Array.from(document.querySelectorAll('#states tbody tr'),r=>Array.from(r.cells,c=>c.textContent))") != [
+            ["admitted","0","0"],["claimed","0","0"],["started","0","0"],
+            ["completed","1","32"],["unknown","0","0"]]:
+            raise AssertionError("FinOps execution state counters differ")
+        await ui.wait("!document.getElementById('token').value&&localStorage.length===0&&"
+                      "sessionStorage.length===0&&document.cookie===''", "credentials stay in memory")
+        await ui.fill("project", "unavailable")
+        await ui.wait("document.getElementById('totals').textContent===''&&"
+                      "document.getElementById('states').textContent===''", "project edit clears prior data")
+        await ui.click("review")
+        await ui.wait("!document.getElementById('review').disabled&&"
+                      "document.getElementById('message').textContent.includes('not authorized')",
+                      "unavailable project denied")
+        await ui.fill("project", project)
+        await ui.click("review")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Usage loaded')",
+                      "repeat load with in-memory token")
+        await ui.click("disconnect")
+        await ui.wait("document.getElementById('totals').textContent===''&&"
+                      "document.getElementById('states').textContent===''", "disconnect clears report")
+        await ui.click("review")
+        await ui.wait("document.getElementById('message').textContent.includes('Supply a token')",
+                      "disconnect clears in-memory token")
+        if await ui.evaluate("!!document.getElementById('apply')"):
+            raise AssertionError("FinOps exposes mutation control")
