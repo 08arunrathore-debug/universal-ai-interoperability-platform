@@ -14,6 +14,7 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.native_health_monitor import Target, probe
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.native_membership_admin_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -102,6 +103,8 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
                     test.assertEqual(response.status_code,status)
                     return response.json()
                 test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
+                sample=await probe(Target("membership-admin",listener.getsockname()[1],root/"ca.pem"))
+                test.assertEqual(sample.status,"ready")
                 body={"role":"viewer","expected_role":None,"expected_revision":0}
                 await call("PUT",path+"/member","limited",403,body)
                 await call("PUT",path+"/member","foreign",403,body)
