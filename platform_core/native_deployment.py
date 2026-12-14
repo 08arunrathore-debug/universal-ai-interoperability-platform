@@ -13,6 +13,7 @@ import ipaddress
 from types import MappingProxyType
 
 from fastapi import FastAPI
+from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 
 from .postgres_persistence import PostgresDatabase, PersistenceError, SchemaMigrator
@@ -223,7 +224,7 @@ def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=
     Use Uvicorn lifespan=on, a private TLS listener and private probe access.
     This is not a continuous schema audit or a production activation grant.
     """
-    if (not isinstance(app,FastAPI) or type(deployment) is not NativeDeployment
+    if (type(app) not in (FastAPI,Starlette) or type(deployment) is not NativeDeployment
             or getattr(app.state,"native_deployment_guard",False)):
         raise ValueError("one explicit native deployment guard required")
     if (monitor_interval is not None and (type(monitor_interval) is not int or not 1<=monitor_interval<=300)

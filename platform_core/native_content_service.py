@@ -71,17 +71,18 @@ class ServiceConfig:
     audit_path:Path
     monitor_interval:int
     client_ca:Path | None=None
+    embedding:tuple | None=None
 
 
 def load_config(path):
     return _load_config(path,workload=False)
 
 
-def _load_config(path,*,workload,task=False,action=False,outbox=False):
+def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
-        fields=_FIELDS | ({"client_ca"} if workload else set())
+        fields=_FIELDS | ({"client_ca"} if workload else set()) | ({"embedding"} if mcp else set())
         if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
             raise ValueError("unsupported configuration")
         if type(obj["port"]) is not int or not 1024<=obj["port"]<=65535:
@@ -90,11 +91,25 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False):
             raise ValueError("bounded health interval required")
         endpoint=NativeEndpoint(obj["host"],obj["db_port"])
         roles=obj["roles"]
-        if sum((task,action,outbox))>1 or (outbox and not workload):
+        if sum((task,action,outbox,mcp))>1 or (outbox and not workload):
             raise ValueError("one fixed service profile required")
-        profiles=("outbox",) if outbox else (("broker",) if action else (
-            ("intent","execution","attempt","dispatch") if task else (
-            ("knowledge","promotion","ingest") if workload else ("context","document"))))
+        embedding=None
+        if mcp:
+            profiles=("context","document","knowledge","promotion","semantic","organization")
+            if workload:
+                profiles+=("ingest",)
+            if obj["audience"]!=f'https://127.0.0.1:{obj["port"]}/mcp':
+                raise ValueError("exact loopback MCP resource audience required")
+            model=obj["embedding"]
+            if type(model) is not dict or set(model)!={"model","digest"}:
+                raise ValueError("pinned local embedding model required")
+            from .semantic_memory import OllamaEmbedder
+            checked=OllamaEmbedder(model=model["model"],digest=model["digest"])
+            embedding=(checked.model,checked.digest)
+        else:
+            profiles=("outbox",) if outbox else (("broker",) if action else (
+                ("intent","execution","attempt","dispatch") if task else (
+                ("knowledge","promotion","ingest") if workload else ("context","document"))))
         if type(roles) is not dict or set(roles)!=set(profiles):
             raise ValueError("fixed service role inventory required")
         specs=[]
@@ -117,7 +132,7 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False):
             if parts.scheme!="https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
                 raise ValueError("HTTPS identity endpoint required")
         verifier=TokenVerifier(IntrospectionConfig(endpoint=obj["introspection_endpoint"],client_id=obj["client_id"],
-            client_secret=_secret(paths[1]),issuer=obj["issuer"],audience=obj["audience"],required_scope="platform.access"))
+            client_secret=_secret(paths[1]),issuer=obj["issuer"],audience=obj["audience"],required_scope="mcp" if mcp else "platform.access"))
         if type(obj["identities"]) is not list or not 1<=len(obj["identities"])<=1000:
             raise ValueError("bounded identity inventory required")
         bindings={}
@@ -134,7 +149,7 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False):
             binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
             binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
-            paths[5] if workload else None)
+            paths[5] if workload else None,embedding)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 
