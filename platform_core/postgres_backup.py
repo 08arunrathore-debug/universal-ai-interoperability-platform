@@ -19,6 +19,7 @@ from .recovery import RecoveryError, _destination, _publish
 
 _MAGIC = b"UAIPPG01"
 _MAGIC_V2 = b"UAIPPG02"
+_MAGIC_V3 = b"UAIPPG03"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -157,7 +158,7 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
             raise RecoveryError("invalid backup metadata")
         meta = json.loads(verified.read(length))
         fields = {"source", "version", "major", "digest"}
-        if magic == _MAGIC_V2:
+        if magic in (_MAGIC_V2, _MAGIC_V3):
             fields.add("fence_digest")
         if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
@@ -166,7 +167,7 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
                 or not isinstance(meta["digest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", meta["digest"])):
             raise RecoveryError("invalid backup metadata")
-        if magic == _MAGIC_V2 and (meta["version"] != 18
+        if magic in (_MAGIC_V2, _MAGIC_V3) and (meta["version"] != (18 if magic == _MAGIC_V2 else 19)
                 or not isinstance(meta["fence_digest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", meta["fence_digest"])):
             raise RecoveryError("invalid fence-aware backup metadata")
