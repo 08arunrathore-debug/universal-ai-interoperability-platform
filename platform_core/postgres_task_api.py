@@ -77,7 +77,7 @@ class Recovery(ClaimRef):
 
 
 def create_postgres_task_app(intent_database,admission_database,attempt_database,dispatch_database,
-                             bindings,verifier,*,audit_store,workloads=None,local_client=None):
+                             bindings,verifier,*,audit_store,workloads=None,local_client=None,browser_port=None):
     """Trusted operator supplies distinct verified roles and an optional local client.
 
     Human routes never run inference. Workload routes require actual verified
@@ -153,11 +153,18 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
         return await call(authorization,"task.read",PostgresExecutionAttempts,attempt_database,
                           "get",project_id,task_id)
 
+    if browser_port is not None and service:
+        raise ValueError("FinOps dashboard requires the human listener")
+
     if not service:
         @app.get("/v1/projects/{project_id}/execution-usage")
         async def usage(project_id:str,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.read","task.usage.read"),PostgresExecutionUsage,
                               attempt_database,"summary",project_id)
+
+        if browser_port is not None:
+            from .native_finops_dashboard import install_finops_dashboard
+            install_finops_dashboard(app,browser_port,usage)
 
         @app.post(task+"/decision")
         async def decision(project_id:str,task_id:str,body:Decision,authorization:list[str]|None=Header(default=None)):
