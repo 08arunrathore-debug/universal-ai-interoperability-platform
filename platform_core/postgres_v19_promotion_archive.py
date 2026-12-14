@@ -132,8 +132,8 @@ def restore_promoted(database,source,key,*,tools,isolated=False,max_rows=100000)
     try:
         source=_existing_private_path(source)
         with tempfile.TemporaryDirectory(prefix="uai-pg-v19-promoted-restore-",dir=source.parent) as tmp:
-            source_name,manifest,evidence,pk,fk=_decode(source,_private_file(Path(tmp)/"plain"),
-                archive:=_private_file(Path(tmp)/"archive"),key)
+            archive=_private_file(Path(tmp)/"archive")
+            source_name,manifest,evidence,pk,fk=_decode(source,_private_file(Path(tmp)/"plain"),archive,key)
             _install_hold(database,source_name,manifest.platform.server_major)
             tools.restore(database.target,archive)
             _restore_acl(database,manifest.platform.server_major)
@@ -164,6 +164,8 @@ def release_promoted(restored,reference,source,key,evidence,*,isolated=False,con
             _absent(conn)
             report=_release_candidate_transaction(conn,manifest=manifest,platform_key=pk,fence_key=fk,
                 evidence=evidence,expected=expected,source=name,target=restored.target.database,max_rows=max_rows)
+        from .postgres_v19_fenced_archive import _v3_keys
+        _,new_pk,new_fk=_v3_keys(key)
         with restored.transaction(read_only=True) as conn:
             _check_isolated_connection(conn,manifest.platform.server_major,require_empty=False)
             _absent(conn)
@@ -172,13 +174,10 @@ def release_promoted(restored,reference,source,key,evidence,*,isolated=False,con
             if _verify_candidate_gate(conn)!=report["guarded_tables"]:
                 raise RecoveryError("promoted restore guard inventory mismatch")
             _assert_manifest(_snapshot(conn,pk,fk,held=False,max_rows=max_rows),report["manifest"])
-        # Subsequent independent preparation uses the reviewed v3 manifest
-        # domains, not the archived v4 evidence-bound verification keys.
-        from .postgres_v19_fenced_archive import _v3_keys
-        _,new_pk,new_fk=_v3_keys(key)
-        with restored.transaction(read_only=True) as conn:
-            _check_isolated_connection(conn,manifest.platform.server_major,require_empty=False)
-            _absent(conn)
+            # Use the same verified postcommit snapshot for the next promotion's
+            # existing v3 manifest domains.
+            if conn.execute("SELECT manifest_digest FROM uai_recovery_fence.release_receipt WHERE singleton=1").fetchone()!=(report["receipt"],):
+                raise RecoveryError("promoted release receipt mismatch")
             next_manifest=_snapshot(conn,new_pk,new_fk,held=False,max_rows=max_rows)
         return {**report,"manifest":next_manifest,"archived_promotion_evidence":prior,
             "hold_removed":True,"postcommit_verified":True,"activation_allowed":False}
