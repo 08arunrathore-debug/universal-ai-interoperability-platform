@@ -108,6 +108,13 @@ def verify_v19_dispatch(test, database, dispatch_dsn):
             execute(bad)
         test.assertEqual(client.calls,2)
 
+        # Record-only completion has no provider report. It must remain
+        # unmeasured even when prompt-token reports are available elsewhere.
+        record_only=prepare("record-only")
+        attempts=PostgresExecutionAttempts(database)
+        started=attempts.start(worker,project,record_only[0],record_only[1],"text.generate")
+        attempts.finish(worker,project,record_only[0],record_only[1],started["attempt_id"],
+            action_binding=started["action_binding"],result="Synthetic record only",reported_tokens=3)
         blocked=prepare("blocked")
         with database.transaction() as conn:
             conn.execute("REVOKE INSERT ON uai_persistence.execution_token_usage FROM uai_ci_dispatch")

@@ -272,3 +272,5 @@ Native v19 migration registration: [explicit isolated migration target, fresh in
 Native v19 atomic token accounting: [explicit dispatch mode, execution-bound provider usage and transactional outcome/outbox rollback](phase3-native-v19-atomic-dispatch.md). Native listener activation remains pinned to v18; v19 deployment preflight and reporting remain pending.
 
 Native v19 task activation: [explicit task-listener schema selection, version-matched grants, TLS deployment preflight and atomic accounting HTTP acceptance](phase3-native-v19-task-activation.md). Default remains v18; other listeners and recovered v19 promotion remain gated.
+
+Native v19 model-level FinOps: [provider-reported prompt/completion totals, pinned model grouping and explicit accounting coverage](phase3-native-v19-model-finops.md). Human-only read-only reporting; provider billing reconciliation and remaining deployment compatibility remain pending.

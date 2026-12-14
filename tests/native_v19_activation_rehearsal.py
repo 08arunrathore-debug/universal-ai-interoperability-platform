@@ -56,6 +56,22 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             writer,reviewer,worker=(Principal("t",name) for name in ("writer","reviewer","worker"))
             await verify_native_task_api(test,database,roles,writer,reviewer,worker,
                 schema_version=19,deployment=deployment)
+            from platform_core.postgres_execution_usage import PostgresExecutionUsage
+            report=PostgresExecutionUsage(deployment.runtime_database("attempt"),
+                accounting_version=19).summary(reviewer,"v19-atomic-dispatch")
+            test.assertEqual(report["reserved_output_tokens"],128)
+            test.assertEqual(report["reported_completed_output_tokens"],7)
+            test.assertEqual(report["provider_usage"]["completed_executions"],2)
+            test.assertEqual(report["provider_usage"]["measured_completed_executions"],1)
+            test.assertEqual(report["provider_usage"]["unmeasured_completed_executions"],1)
+            test.assertEqual(report["provider_usage"]["measured_prompt_tokens"],"20")
+            test.assertEqual(report["provider_usage"]["measured_completion_tokens"],4)
+            test.assertEqual(report["provider_usage"]["unmeasured_reported_completion_tokens"],3)
+            test.assertEqual(len(report["provider_usage"]["models"]),1)
+            from native_supervised_task_fixture import verify_supervised_task
+            await verify_supervised_task(test,database,
+                make_conninfo(owner_dsn,dbname=database.target.database),
+                roles,role_dsns,writer,reviewer,worker,schema_version=19)
             app=FastAPI()
             @app.get("/resource")
             async def resource():

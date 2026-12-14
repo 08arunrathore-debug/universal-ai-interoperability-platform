@@ -106,16 +106,82 @@ _JS = r""" "use strict";
  window.addEventListener("pagehide",()=>reset());
 })();"""
 
+# Separate reviewed v19 assets; the legacy browser contract is unchanged.
+_HTML_V19 = _HTML.replace(
+    "<footer>No provider pricing, billed charges, prompt-token history or automatic refresh.</footer>",
+    """<section><h2>Provider-reported model usage</h2><dl id="provider-totals"></dl>
+<div id="models"></div><p>Prompt history is unavailable for completed records without a token report.
+Counts are provider-reported, not verified billing.</p></section>
+<footer>No provider pricing, billed charges or automatic refresh.</footer>""")
+_JS_V19 = _JS.replace(
+    '$("states").replaceChildren();}',
+    '$("states").replaceChildren();$("provider-totals").replaceChildren();$("models").replaceChildren();}'
+).replace('   $("states").append(table);', r'''   $("states").append(table);
+   const usage=data.provider_usage;
+   const digits=value=>typeof value==="string"&&/^(0|[1-9][0-9]{0,18})$/.test(value);
+   if(!usage||usage.source!=="local_provider_report"||
+      usage.coverage_basis!=="completed_execution_records"||
+      ![usage.completed_executions,usage.measured_completed_executions,
+         usage.unmeasured_completed_executions,usage.measured_completion_tokens,
+         usage.unmeasured_reported_completion_tokens].every(valid)||
+      usage.completed_executions!==data.states.completed.count||
+      usage.measured_completed_executions+usage.unmeasured_completed_executions!==usage.completed_executions||
+      usage.measured_completion_tokens+usage.unmeasured_reported_completion_tokens!==data.reported_completed_output_tokens||
+      !digits(usage.measured_prompt_tokens)||!Array.isArray(usage.models)||usage.models.length>100)
+     throw Error("Invalid model usage report.");
+   let count=0,inputs=0n,outputs=0,modelReserved=0;
+   const seen=new Set();
+   for(const model of usage.models){
+     if(!model||typeof model.model!=="string"||!(/^[a-z0-9][a-z0-9_/.-]{0,95}:[a-z0-9_.-]{1,32}$/).test(model.model)||
+        typeof model.model_digest!=="string"||!(/^[a-f0-9]{64}$/).test(model.model_digest)||
+        ![model.completed_executions,model.completion_tokens,model.reserved_output_tokens].every(valid)||
+        model.completed_executions===0||model.reserved_output_tokens<model.completed_executions||
+        model.reserved_output_tokens>4096*model.completed_executions||
+        model.completion_tokens>model.reserved_output_tokens||!digits(model.prompt_tokens)||
+        BigInt(model.prompt_tokens)>1000000000n*BigInt(model.completed_executions))
+       throw Error("Invalid model counters.");
+     const key=model.model+"@"+model.model_digest;
+     if(seen.has(key))throw Error("Duplicate model.");
+     seen.add(key);count+=model.completed_executions;inputs+=BigInt(model.prompt_tokens);
+     outputs+=model.completion_tokens;modelReserved+=model.reserved_output_tokens;
+   }
+   if(count!==usage.measured_completed_executions||inputs!==BigInt(usage.measured_prompt_tokens)||
+       outputs!==usage.measured_completion_tokens||modelReserved>data.states.completed.reserved_output_tokens)
+     throw Error("Inconsistent model totals.");
+   for(const [label,value] of [
+      ["Completed records with token reports",usage.measured_completed_executions+" / "+usage.completed_executions],
+      ["Completed records without token reports",usage.unmeasured_completed_executions],
+      ["Measured prompt tokens",usage.measured_prompt_tokens],
+      ["Measured completion tokens",usage.measured_completion_tokens],
+      ["Other reported completion tokens",usage.unmeasured_reported_completion_tokens]]){
+     const dt=document.createElement("dt"),dd=document.createElement("dd");
+     dt.textContent=label;dd.textContent=String(value);$("provider-totals").append(dt,dd);
+   }
+   const modelTable=document.createElement("table"),modelHead=modelTable.createTHead().insertRow();
+   for(const label of ["Model","Pinned digest","Executions","Prompt tokens","Completion tokens","Reserved output"]){
+     const th=document.createElement("th");th.scope="col";th.textContent=label;modelHead.append(th);
+   }
+   const modelBody=modelTable.createTBody();
+   for(const model of usage.models){
+     const row=modelBody.insertRow();
+     for(const value of [model.model,model.model_digest,model.completed_executions,
+         model.prompt_tokens,model.completion_tokens,model.reserved_output_tokens])
+       row.insertCell().textContent=String(value);
+   }
+   $("models").append(modelTable);''')
+
 _TABLE_CSS = """
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px;
 border-bottom:1px solid #354858;overflow-wrap:anywhere}dl{margin:0}
 """
 
 
-def install_finops_dashboard(app, port, read_usage):
+def install_finops_dashboard(app, port, read_usage, *, accounting_version=18):
     """Mount only on a fixed, supervised human listener; no token forwarding."""
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError("explicit FinOps loopback port required")
+    if type(accounting_version) is not int or accounting_version not in (18,19):
+        raise ValueError("reviewed accounting version required")
     host = f"127.0.0.1:{port}"
     origin = "https://" + host
 
@@ -138,7 +204,7 @@ def install_finops_dashboard(app, port, read_usage):
 
     @app.get("/finops")
     async def page():
-        return Response(_HTML, media_type="text/html")
+        return Response(_HTML_V19 if accounting_version==19 else _HTML, media_type="text/html")
 
     @app.get("/finops-assets/dashboard.css")
     async def css():
@@ -146,7 +212,7 @@ def install_finops_dashboard(app, port, read_usage):
 
     @app.get("/finops-assets/dashboard.js")
     async def js():
-        return Response(_JS, media_type="text/javascript")
+        return Response(_JS_V19 if accounting_version==19 else _JS, media_type="text/javascript")
 
     @app.get("/v1/finops/projects/{project_id}/usage")
     async def usage(project_id: str, authorization: list[str] | None = Header(default=None)):
