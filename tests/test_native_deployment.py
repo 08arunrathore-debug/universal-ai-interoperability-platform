@@ -1,5 +1,6 @@
 """Read-only production deployment checks; no live external endpoints."""
 import unittest
+import asyncio
 from unittest.mock import Mock, patch
 
 import httpx
@@ -86,3 +87,25 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get("/resource")).status_code,503)
                     self.assertEqual((await client.get("/readyz")).status_code,503)
             self.assertEqual((await client.get("/resource")).status_code,503)
+
+    async def test_periodic_probe_latches_without_external_probe(self):
+        app=FastAPI()
+        @app.get("/resource")
+        async def resource(): return {"ok":True}
+        guard_native_listener(app,self.deployment,monitor_interval=1,probe_deadline=5)
+        with patch.object(self.deployment,"verify_runtime",side_effect=[
+                {"verified":True},DeploymentError("private failure")]) as probe:
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                        base_url="https://fixture.example") as client:
+                    self.assertEqual((await client.get("/readyz")).status_code,200)
+                    self.assertEqual(probe.call_count,1)
+                    for _ in range(50):
+                        await asyncio.sleep(.1)
+                        response=await client.get("/resource")
+                        if response.status_code==503:
+                            break
+                    self.assertEqual(response.status_code,503)
+                    self.assertEqual(probe.call_count,2)
+                    self.assertEqual((await client.get("/readyz")).json(),{"status":"not-ready"})
+            self.assertEqual(probe.call_count,2)
