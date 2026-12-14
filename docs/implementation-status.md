@@ -208,3 +208,5 @@ Native production deployment preflight (partial): [read-only owner and actual ru
 Native deployment TLS acceptance (partial): required disposable PostgreSQL verify-full TLS, transaction-bound endpoint verification and guarded listener startup/readiness scenario. Production network, service management and independent operations evidence remain open.
 
 Native supervised human content service (partial): [fixed private TLS launcher, example systemd isolation and periodic fail-closed readiness](phase3-native-supervised-content.md). No live service activation, external monitoring or full production acceptance.
+
+Native supervised workload service (partial): [fixed knowledge/promotion/ingestion runtime roles, TLS 1.3 client certificates, mapped readiness and required real TLS fixture](phase3-native-supervised-workload.md). Production activation and remaining service launchers remain open.
