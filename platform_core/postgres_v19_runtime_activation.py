@@ -144,6 +144,10 @@ def _owner_check(conn,policy,approval_digest):
               p.release_receipt,p.target.database,dict(p.profiles))]:
         raise RecoveryError("activation receipt mismatch")
     _check_receipt(conn,p,policy.prepared_approval)
+    _inventory(conn,p.profiles)
+
+
+def _inventory(conn,profiles):
     # The receipt is owner-only. The only extra runtime authority is USAGE
     # of this namespace and EXECUTE on the exact boolean function.
     acl=conn.execute("""WITH objects AS (
@@ -159,7 +163,7 @@ def _owner_check(conn,policy,approval_digest):
         SELECT o.kind,pg_catalog.pg_get_userbyid(a.grantee),a.privilege_type,a.is_grantable,
           a.grantor=o.owner FROM objects o CROSS JOIN LATERAL pg_catalog.aclexplode(o.acl) a
         WHERE a.grantee<>o.owner""").fetchall()
-    expected={(kind,role,priv,False,True) for _,role in p.profiles
+    expected={(kind,role,priv,False,True) for _,role in profiles
         for kind,priv in (("schema","USAGE"),("function","EXECUTE"))}
     if set(acl)!=expected or conn.execute("""SELECT 1 FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
@@ -173,10 +177,41 @@ def _owner_check(conn,policy,approval_digest):
           coalesce(d.datacl,pg_catalog.acldefault('d',d.datdba))) a
         WHERE d.datname=pg_catalog.current_database() AND a.privilege_type='CONNECT'
           AND a.grantee<>d.datdba""").fetchall()
-    if set(rows)!={(role,False) for _,role in p.profiles}:
+    if set(rows)!={(role,False) for _,role in profiles}:
         raise RecoveryError("activation CONNECT inventory mismatch")
-    for name,role in p.profiles:
+    for name,role in profiles:
         _verify_candidate_gate(conn,role=role)
+
+
+def verify_recovered_owner(conn,digest,requested):
+    """Separate owner preflight checks durable activation and all approved grants."""
+    from .native_deployment import _PROFILES
+    from .postgres_persistence import PostgresTarget
+    _digest(digest)
+    _function(conn)
+    _catalog(conn)
+    rows=conn.execute("""SELECT activation_digest,policy_digest,prepared_approval,
+        release_receipt,target_database,profiles FROM uai_recovery_activation.receipt""").fetchall()
+    if len(rows)!=1:
+        raise RecoveryError("activation receipt missing")
+    actual,policy,approval,release,target,profiles=rows[0]
+    if actual!=digest or conn.execute("SELECT pg_catalog.current_database()").fetchone()!=(target,):
+        raise RecoveryError("activation target mismatch")
+    for value in (policy,approval,release):
+        _digest(value)
+    if (type(profiles) is not dict or not profiles or not set(profiles)<=set(_PROFILES)
+            or len(set(profiles.values()))!=len(profiles)
+            or any(profiles.get(name)!=role for name,role in requested.items())):
+        raise RecoveryError("activation role inventory mismatch")
+    for role in profiles.values():
+        PostgresTarget(target,role)
+    if conn.execute("""SELECT policy_digest,approval_digest,release_receipt
+            FROM uai_recovery_promotion.prepared WHERE singleton=1""").fetchall()!=[(policy,approval,release)]:
+        raise RecoveryError("prepared promotion receipt mismatch")
+    if conn.execute("""SELECT manifest_digest FROM uai_recovery_fence.release_receipt
+            WHERE singleton=1 AND schema_version=19""").fetchall()!=[(release,)]:
+        raise RecoveryError("activation release receipt mismatch")
+    _inventory(conn,tuple(sorted(profiles.items())))
 
 
 def activate_runtime_connections(database,policy,approvals,key,*,now,isolated=False,consent=False,max_rows=100000):
