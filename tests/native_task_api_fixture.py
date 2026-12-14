@@ -17,7 +17,7 @@ from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
 
 
-async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
+async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,schema_version=18,deployment=None):
     project="native-task-api"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
@@ -25,10 +25,10 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",
                          (project,actor.user_id))
     context=PostgresContextStore(roles["context"]).publish(writer,project,"Task input","Synthetic pinned body")
-    admin=DeploymentAdmin(database)
+    admin=DeploymentAdmin(database, schema_version=19 if schema_version==19 else None)
     admin.provision_model("t",project,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent("t",project,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database).provision("t",project,128)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision("t",project,128)
     issuer="https://issuer.example"
     scopes="platform.access task.usage.read task.read task.submit task.cancel task.approve task.execution.approve task.execution.claim task.execution.recover task.local_dispatch.approve task.local_dispatch.run"
     claims={"active":True,"iss":issuer,"sub":"writer","aud":"task-api","scope":scopes,
@@ -58,13 +58,15 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
         registry.provision("e"*64,uri,"t",worker.user_id)
         peer=VerifiedPeer("e"*64,(uri,),time.time()-60,time.time()+3600)
         mappings={(issuer,"writer"):writer,(issuer,"reviewer"):reviewer,(issuer,"worker"):worker}
-        targets=tuple(roles[n] for n in ("intent","execution","attempt","dispatch"))
+        targets=tuple(deployment.runtime_database(n) if deployment is not None else roles[n]
+                      for n in ("intent","execution","attempt","dispatch"))
         with test.assertRaises(ValueError):
             create_postgres_task_app(*targets[:3],targets[2],NativeHumanBindings(mappings),
                                      verifier,audit_store=audit)
-        human=create_postgres_task_app(*targets,NativeHumanBindings(mappings),verifier,audit_store=audit)
+        human=create_postgres_task_app(*targets,NativeHumanBindings(mappings),verifier,audit_store=audit,
+                                       accounting_version=schema_version)
         service=create_postgres_task_app(*targets,NativeServiceBindings(mappings),verifier,
-                                         audit_store=audit,workloads=registry,local_client=local)
+                                         audit_store=audit,workloads=registry,local_client=local,accounting_version=schema_version)
         async def adapter(scope,receive,send):
             await service({**scope,"uaip.verified_peer":peer},receive,send)
         headers={"Authorization":"Bearer fixture"}
@@ -125,6 +127,12 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker):
             test.assertEqual(result["result"],"Synthetic task result")
             await call(w,"POST",path+"/dispatch/run",409,run)
             test.assertEqual(local.calls,1)
+            if schema_version==19:
+                with database.transaction(read_only=True) as conn:
+                    row=conn.execute("""SELECT prompt_tokens,completion_tokens,model_digest,outcome_binding
+                        FROM uai_persistence.execution_token_usage WHERE tenant_id=%s AND project_id=%s AND task_id=%s""",
+                        (writer.tenant_id,project,task["task_id"])).fetchone()
+                    test.assertEqual(row,(20,4,"a"*64,result["outcome_binding"]))
             await call(w,"POST",path+"/execution/finish",404,{})
             claims["sub"]="reviewer"
             usage=await call(h,"GET",usage_path,200)
