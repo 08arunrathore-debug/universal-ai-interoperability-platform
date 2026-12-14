@@ -51,7 +51,8 @@ def _candidate_reference(reference):
         if _hold_present(conn) or conn.execute(
                 "SELECT pg_catalog.to_regnamespace('uai_recovery_fence')").fetchone() != (None,):
             raise RecoveryError("candidate reference must not have recovery sidecars")
-        return _snapshot_connection(conn, reference=True, major=major)
+        return {**_snapshot_connection(conn, reference=True, major=major),
+                "reference_database":reference.target.database}
 
 
 def _candidate_receipt(conn, evidence, manifest, source, target, key):
@@ -84,7 +85,9 @@ def _release_candidate_transaction(conn, *, manifest, platform_key, fence_key,
             or manifest.platform.version != 19
             or type(manifest.platform.server_major) is not int
             or type(evidence) is not ReleaseEvidence
-            or source == target
+            or type(expected) is not dict
+            or not isinstance(expected.get("reference_database"), str)
+            or len({source,target,expected["reference_database"]}) != 3
             or type(max_rows) is not int or not 1 <= max_rows <= 1000000
             or any(type(k) is not bytes or len(k) != 32 for k in (platform_key,fence_key))
             or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d)
@@ -92,6 +95,7 @@ def _release_candidate_transaction(conn, *, manifest, platform_key, fence_key,
         raise ValueError("authenticated isolated v19 recovery inputs required")
     PostgresTarget(source,"owner")
     PostgresTarget(target,"owner")
+    PostgresTarget(expected["reference_database"],"owner")
     if conn.execute("SELECT pg_catalog.current_database()").fetchone() != (target,):
         raise RecoveryError("candidate recovery target identity mismatch")
     conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)", (LOCK_KEY,))
