@@ -28,6 +28,7 @@ class Browser:
         self.origin = origin
         self.sequence = 0
         self.responses = []
+        self.finished = set()
 
     async def command(self, method, **params):
         self.sequence += 1
@@ -36,6 +37,8 @@ class Browser:
         async with asyncio.timeout(15):
             while True:
                 message = json.loads(await self.socket.recv())
+                if message.get("method") == "Network.loadingFinished":
+                    self.finished.add(message["params"]["requestId"])
                 if message.get("method") == "Network.responseReceived":
                     event = message["params"]
                     response = event["response"]
@@ -79,9 +82,18 @@ class Browser:
         url = self.origin + path
         await self.wait("document.readyState==='complete'", "document ready")
         matches = [r for r in self.responses if r[1] == url]
-        if not matches or matches[-1][2] != status:
+        if len(matches) != 1 or matches[0][2] != status:
             raise AssertionError("Unexpected browser HTTP response: " + path)
-        body = await self.command("Network.getResponseBody", requestId=matches[-1][0])
+        # The page deliberately does not consume error response bodies. Chrome may
+        # discard them; verify the actual HTTP status and UI error instead.
+        if status >= 400:
+            return httpx.Response(status)
+        request_id = matches[0][0]
+        async with asyncio.timeout(10):
+            while request_id not in self.finished:
+                await self.evaluate("true")
+                await asyncio.sleep(.02)
+        body = await self.command("Network.getResponseBody", requestId=request_id)
         raw = base64.b64decode(body["body"]) if body.get("base64Encoded") else body["body"]
         return httpx.Response(status, json=json.loads(raw))
 
@@ -195,6 +207,7 @@ async def confirm_in_browser(root, origin, page, fields, token, path, status=200
             await before_confirm()
         await ui.click("consent")
         ui.responses.clear()
+        ui.finished.clear()
         await ui.click("apply")
         await ui.wait("!document.getElementById('review').disabled&&"
                       "document.getElementById('apply').disabled", "confirmation completed")
