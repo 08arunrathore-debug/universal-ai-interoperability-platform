@@ -68,6 +68,9 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             test.assertEqual(report["provider_usage"]["measured_completion_tokens"],4)
             test.assertEqual(report["provider_usage"]["unmeasured_reported_completion_tokens"],3)
             test.assertEqual(len(report["provider_usage"]["models"]),1)
+            from native_v19_billing_rehearsal import verify_billing_comparison
+            verify_billing_comparison(test,database,deployment.runtime_database("attempt"),
+                writer,reviewer,worker)
             from native_supervised_task_fixture import verify_supervised_task
             await verify_supervised_task(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),
