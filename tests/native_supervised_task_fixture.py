@@ -14,6 +14,7 @@ import httpx
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from native_browser_fixture import enabled as browser_enabled, verify_finops_browser
 from platform_core.context_store import ContextStore
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_task_service import load_config, prepare
@@ -57,7 +58,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
         registry.provision(fingerprint,"spiffe://fixture.example/native-tls","t",worker.user_id)
         def config(sock,service):
             audience="task-worker" if service else "task-human"
-            principals={"worker":worker,"reviewer":reviewer} if service else {"writer":writer,"reviewer":reviewer}
+            principals={"worker":worker,"reviewer":reviewer} if service else {"writer":writer,"reviewer":reviewer,"reviewer-limited":reviewer}
             obj={"version":1,"port":sock.getsockname()[1],"database":params["dbname"],
                 "host":params["host"],"db_port":int(params["port"]),"db_ca":ca,"roles":specs,
                 "issuer":issuer,"introspection_endpoint":issuer+"/introspect",
@@ -72,7 +73,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
             def introspect(request):
                 token=parse_qs(request.content.decode()).get("token",[""])[0]
                 return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,
-                    "aud":audience,"scope":scopes,"token_type":"Bearer","exp":time.time()+120}))
+                    "aud":audience,"scope":scopes.replace("task.usage.read ","") if token=="reviewer-limited" else scopes,"token_type":"Bearer","exp":time.time()+120}))
             return replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
             human=prepare(config(human_socket,False),worker=False)
@@ -104,6 +105,20 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 test.assertEqual((await h.get("/readyz")).json(),{"status":"ready"})
                 test.assertEqual((await w.get("/readyz")).json(),{"status":"ready"})
                 usage_path="/v1/projects/"+project+"/execution-usage"
+                finops_path="/v1/finops/projects/"+project+"/usage"
+                for asset in ("/finops","/finops-assets/dashboard.js","/finops-assets/dashboard.css"):
+                    response=await h.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertEqual(response.headers["cache-control"],"no-store")
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                    test.assertEqual((await w.get(asset,headers={"Authorization":"Bearer worker"})).status_code,404)
+                test.assertEqual((await h.get("/finops",headers={"Host":"untrusted.example"})).status_code,403)
+                test.assertEqual((await h.get(finops_path,headers={"Origin":"https://untrusted.example"})).status_code,403)
+                test.assertEqual((await h.get(finops_path,headers={"Sec-Fetch-Site":"cross-site"})).status_code,403)
+                test.assertEqual((await h.get(finops_path)).status_code,401)
+                await call(h,"GET",finops_path,"reviewer-limited",403)
+                await call(w,"GET",finops_path,"worker",404)
+                await call(h,"POST",finops_path,"reviewer",405,{})
                 empty=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(empty["reserved_output_tokens"],0)
                 test.assertEqual(empty["remaining_output_tokens"],128)
@@ -143,6 +158,9 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 test.assertEqual(usage["remaining_output_tokens"],96)
                 test.assertEqual(usage["billing_status"],"not_accounted")
                 test.assertNotIn("Supervised result",json.dumps(usage))
+                test.assertEqual(await call(h,"GET",finops_path,"reviewer",200),usage)
+                if browser_enabled():
+                    await verify_finops_browser(root,str(h.base_url).rstrip("/"),project)
                 state=await call(h,"GET",item+"/execution","reviewer",200)
                 test.assertEqual(state["outcome"]["result"],"Supervised result")
                 await call(h,"GET",item,"worker",403)
