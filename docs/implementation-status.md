@@ -274,3 +274,5 @@ Native v19 atomic token accounting: [explicit dispatch mode, execution-bound pro
 Native v19 task activation: [explicit task-listener schema selection, version-matched grants, TLS deployment preflight and atomic accounting HTTP acceptance](phase3-native-v19-task-activation.md). Default remains v18; other listeners and recovered v19 promotion remain gated.
 
 Native v19 model-level FinOps: [provider-reported prompt/completion totals, pinned model grouping and explicit accounting coverage](phase3-native-v19-model-finops.md). Human-only read-only reporting; provider billing reconciliation and remaining deployment compatibility remain pending.
+
+Native v19 billing reconciliation: [read-only execution-bound comparison with independently reviewed tariff and invoice evidence](phase3-native-v19-billing-reconciliation.md). Exact currency arithmetic and discrepancy coverage implemented; provider-native invoice authentication/import and durable settlement remain pending. No paid inference or live provider billing enabled.
