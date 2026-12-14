@@ -76,6 +76,11 @@ def _verify_release_gate(conn, role=None):
         raise RecoveryError("quarantined restore has no controlled release gate")
     if SchemaMigrator._ledger(conn)!=18:
         raise RecoveryError("release gate requires reviewed v18 schema")
+    return _verify_release_inventory(conn, _SCOPED, role=role)
+
+
+def _verify_release_inventory(conn, scoped, *, role=None):
+    """Verify an already version-checked historical fence inventory."""
     owner=conn.execute("""SELECT n.nspowner=(SELECT oid FROM pg_catalog.pg_roles
         WHERE rolname=current_user), NOT EXISTS (
         SELECT 1 FROM pg_catalog.aclexplode(coalesce(n.nspacl,
@@ -146,7 +151,7 @@ def _verify_release_gate(conn, role=None):
         WHERE n.nspname='uai_persistence' AND t.tgname IN
             ('recovery_guard_row','recovery_guard_truncate')""").fetchall()
     expected={(t.split(".")[1],name,kind,"A",True,True,0,True)
-              for t in _SCOPED for name,kind in (("recovery_guard_row",31),("recovery_guard_truncate",34))}
+              for t in scoped for name,kind in (("recovery_guard_row",31),("recovery_guard_truncate",34))}
     if {tuple(r) for r in triggers}!=expected:
         raise RecoveryError("historical replay trigger inventory changed")
     if role is not None:
@@ -164,7 +169,40 @@ def _verify_release_gate(conn, role=None):
                                  (role,resource,privilege)).fetchone()
                 if not row or row[0] is not False:
                     raise RecoveryError("runtime role has recovery sidecar privileges")
-    return len(_SCOPED)
+    return len(scoped)
+
+
+def _create_release_sidecar(conn, manifest, evidence):
+    """Create the owner-only historical inventory and initial receipt."""
+    conn.execute("CREATE SCHEMA uai_recovery_fence")
+    conn.execute("REVOKE ALL ON SCHEMA uai_recovery_fence FROM PUBLIC")
+    conn.execute("""CREATE TABLE uai_recovery_fence.historical_projects (
+        tenant_id text COLLATE "C" NOT NULL,project_id text COLLATE "C" NOT NULL,
+        PRIMARY KEY(tenant_id,project_id))""")
+    conn.execute("""INSERT INTO uai_recovery_fence.historical_projects
+        SELECT tenant_id,project_id FROM uai_persistence.projects""")
+    conn.execute("""CREATE TABLE uai_recovery_fence.release_receipt (
+        singleton integer PRIMARY KEY CHECK(singleton=1),
+        manifest_digest text NOT NULL,operator text NOT NULL,reviewer text NOT NULL,
+        hosts_digest text NOT NULL,effects_digest text NOT NULL,credentials_digest text NOT NULL)""")
+    conn.execute("""INSERT INTO uai_recovery_fence.release_receipt VALUES (1,%s,%s,%s,%s,%s,%s)""",
+        (manifest.digest,evidence.operator,evidence.reviewer,evidence.old_hosts_fenced,
+         evidence.external_effects_reconciled,evidence.identity_and_credentials_rotated))
+    conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_recovery_fence FROM PUBLIC")
+    conn.execute("CREATE FUNCTION uai_recovery_fence.guard_historical() RETURNS trigger "
+        "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $guard$"+_GUARD+"$guard$")
+    conn.execute("REVOKE ALL ON FUNCTION uai_recovery_fence.guard_historical() FROM PUBLIC")
+
+
+def _install_guards(conn, scoped):
+    """Install the fixed row and truncate barriers on reviewed relations."""
+    for table in scoped:
+        conn.execute("CREATE TRIGGER recovery_guard_row BEFORE INSERT OR UPDATE OR DELETE ON "+
+            table+" FOR EACH ROW EXECUTE FUNCTION uai_recovery_fence.guard_historical()")
+        conn.execute("CREATE TRIGGER recovery_guard_truncate BEFORE TRUNCATE ON "+
+            table+" FOR EACH STATEMENT EXECUTE FUNCTION uai_recovery_fence.guard_historical()")
+        for trigger in ("recovery_guard_row","recovery_guard_truncate"):
+            conn.execute("ALTER TABLE "+table+" ENABLE ALWAYS TRIGGER "+trigger)
 
 
 def arm_release(restored, reference, manifest, backup_key, evidence, *,
@@ -195,31 +233,8 @@ def arm_release(restored, reference, manifest, backup_key, evidence, *,
             _verify_fence(conn)
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(_NAMESPACE,)).fetchone()[0] is not None:
                 raise RecoveryError("release gate already exists; inspect offline")
-            conn.execute("CREATE SCHEMA uai_recovery_fence")
-            conn.execute("REVOKE ALL ON SCHEMA uai_recovery_fence FROM PUBLIC")
-            conn.execute("""CREATE TABLE uai_recovery_fence.historical_projects (
-                tenant_id text COLLATE "C" NOT NULL,project_id text COLLATE "C" NOT NULL,
-                PRIMARY KEY(tenant_id,project_id))""")
-            conn.execute("""INSERT INTO uai_recovery_fence.historical_projects
-                SELECT tenant_id,project_id FROM uai_persistence.projects""")
-            conn.execute("""CREATE TABLE uai_recovery_fence.release_receipt (
-                singleton integer PRIMARY KEY CHECK(singleton=1),
-                manifest_digest text NOT NULL,operator text NOT NULL,reviewer text NOT NULL,
-                hosts_digest text NOT NULL,effects_digest text NOT NULL,credentials_digest text NOT NULL)""")
-            conn.execute("""INSERT INTO uai_recovery_fence.release_receipt VALUES (1,%s,%s,%s,%s,%s,%s)""",
-                (manifest.digest,evidence.operator,evidence.reviewer,evidence.old_hosts_fenced,
-                 evidence.external_effects_reconciled,evidence.identity_and_credentials_rotated))
-            conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_recovery_fence FROM PUBLIC")
-            conn.execute("CREATE FUNCTION uai_recovery_fence.guard_historical() RETURNS trigger "
-                "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $guard$"+_GUARD+"$guard$")
-            conn.execute("REVOKE ALL ON FUNCTION uai_recovery_fence.guard_historical() FROM PUBLIC")
-            for table in _SCOPED:
-                conn.execute("CREATE TRIGGER recovery_guard_row BEFORE INSERT OR UPDATE OR DELETE ON "+
-                    table+" FOR EACH ROW EXECUTE FUNCTION uai_recovery_fence.guard_historical()")
-                conn.execute("CREATE TRIGGER recovery_guard_truncate BEFORE TRUNCATE ON "+
-                    table+" FOR EACH STATEMENT EXECUTE FUNCTION uai_recovery_fence.guard_historical()")
-                for trigger in ("recovery_guard_row","recovery_guard_truncate"):
-                    conn.execute("ALTER TABLE "+table+" ENABLE ALWAYS TRIGGER "+trigger)
+            _create_release_sidecar(conn, manifest, evidence)
+            _install_guards(conn, _SCOPED)
             count=_verify_release_gate(conn)
         with restored.transaction(read_only=True) as conn:
             _check_isolated_connection(conn,manifest.server_major,require_empty=False)

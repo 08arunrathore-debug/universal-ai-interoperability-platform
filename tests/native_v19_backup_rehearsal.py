@@ -121,6 +121,8 @@ def verify_v19_archive_rehearsal(test, database, dsn):
                 (20,4,record["usage_binding"]))
             test.assertFalse(conn.execute("""SELECT pg_catalog.has_database_privilege(
                 'uai_ci_dispatch',current_database(),'CONNECT')""").fetchone()[0])
+        from native_v19_fence_rehearsal import verify_candidate_fence_rehearsal
+        verify_candidate_fence_rehearsal(test, target, expected, manifest_key, record)
         # A restored accounting row must not be silently omitted or modified.
         for statement in ("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21",
                           "DELETE FROM uai_persistence.execution_token_usage"):
