@@ -164,7 +164,10 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
                 test.assertEqual(response.json()["current"]["revision"],"2")
                 test.assertEqual(policy.get(actor,project)["revision"],2)
                 test.assertEqual((await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":False})).status_code,422)
-                response=await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":True})
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/policy-expansion-console",{"project":project,"mode":"propose","payload":json.dumps(draft)},"console-proposer",console+"/proposals",201,denied_tokens=("admin",))
+                else:
+                    response=await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":True})
                 test.assertEqual(response.status_code,201,response.text)
                 fresh=response.json()
                 package=fresh["transfer"]
