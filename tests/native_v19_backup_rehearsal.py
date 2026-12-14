@@ -61,8 +61,23 @@ def verify_v19_archive_rehearsal(test, database, dsn):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
     source, target, reference, fenced, failed = map(clone, names)
-    test.assertEqual(SchemaMigrator(reference,target_version=19).migrate(
-        expected_version=0,execute=True)["version"],19)
+    from platform_core.postgres_persistence import MigrationConflict
+    ref_migrator = SchemaMigrator(reference,target_version=19)
+    # No changes are allowed when CONNECT is not owner-only, even on an empty DB.
+    with reference.transaction() as conn:
+        conn.execute("GRANT CONNECT ON DATABASE uai_ci_v19_reference TO PUBLIC")
+    with test.assertRaisesRegex(MigrationConflict,"isolated owner-only"):
+        ref_migrator.migrate(expected_version=0,execute=True)
+    with reference.transaction() as conn:
+        conn.execute("REVOKE CONNECT ON DATABASE uai_ci_v19_reference FROM PUBLIC")
+        conn.execute("CREATE SCHEMA uai_recovery_hold")
+        conn.execute("REVOKE ALL ON SCHEMA uai_recovery_hold FROM PUBLIC")
+    with test.assertRaisesRegex(MigrationConflict,"recovery sidecars"):
+        ref_migrator.migrate(expected_version=0,execute=True)
+    test.assertEqual(ref_migrator.status()["version"],0)
+    with reference.transaction() as conn:
+        conn.execute("DROP SCHEMA uai_recovery_hold RESTRICT")
+    test.assertEqual(ref_migrator.migrate(expected_version=0,execute=True)["version"],19)
     from platform_core.postgres_v19_held_candidate import _candidate_reference
     reference_snapshot = _candidate_reference(reference)
     tools = _Tools()
