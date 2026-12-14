@@ -22,7 +22,7 @@ from .postgres_runtime_role import (
     PromotionRuntimeRole, IngestionRuntimeRole, SemanticRuntimeRole,
     OrganizationRuntimeRole, TaskIntentRuntimeRole, RegistryRuntimeRole,
     ExecutionAdmissionRuntimeRole, ExecutionAttemptRuntimeRole,
-    LocalDispatchRuntimeRole, OutboxRuntimeRole, CredentialActionRuntimeRole, ProjectAdminRuntimeRole,
+    LocalDispatchRuntimeRole, OutboxRuntimeRole, CredentialActionRuntimeRole, ProjectAdminRuntimeRole, MembershipAdminRuntimeRole,
 )
 
 _PROFILES=MappingProxyType({
@@ -32,7 +32,7 @@ _PROFILES=MappingProxyType({
     "organization":OrganizationRuntimeRole,"intent":TaskIntentRuntimeRole,
     "registry":RegistryRuntimeRole,"execution":ExecutionAdmissionRuntimeRole,
     "attempt":ExecutionAttemptRuntimeRole,"dispatch":LocalDispatchRuntimeRole,
-    "outbox":OutboxRuntimeRole,"broker":CredentialActionRuntimeRole,"project-admin":ProjectAdminRuntimeRole,
+    "outbox":OutboxRuntimeRole,"broker":CredentialActionRuntimeRole,"project-admin":ProjectAdminRuntimeRole,"membership-admin":MembershipAdminRuntimeRole,
 })
 
 
