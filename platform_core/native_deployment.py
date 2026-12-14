@@ -22,7 +22,7 @@ from .postgres_runtime_role import (
     PromotionRuntimeRole, IngestionRuntimeRole, SemanticRuntimeRole,
     OrganizationRuntimeRole, TaskIntentRuntimeRole, RegistryRuntimeRole,
     ExecutionAdmissionRuntimeRole, ExecutionAttemptRuntimeRole,
-    LocalDispatchRuntimeRole, OutboxRuntimeRole, CredentialActionRuntimeRole, ProjectAdminRuntimeRole, MembershipAdminRuntimeRole, ApplicationAdminRuntimeRole, IdentityAdminRuntimeRole, PolicyAdminRuntimeRole, PolicyExpansionRuntimeRole, DocumentGovernanceRuntimeRole,
+    LocalDispatchRuntimeRole, OutboxRuntimeRole, CredentialActionRuntimeRole, ProjectAdminRuntimeRole, MembershipAdminRuntimeRole, ApplicationAdminRuntimeRole, IdentityAdminRuntimeRole, PolicyAdminRuntimeRole, PolicyExpansionRuntimeRole, DocumentGovernanceRuntimeRole, ManagementDashboardRuntimeRole,
 )
 
 _PROFILES=MappingProxyType({
@@ -32,7 +32,7 @@ _PROFILES=MappingProxyType({
     "organization":OrganizationRuntimeRole,"intent":TaskIntentRuntimeRole,
     "registry":RegistryRuntimeRole,"execution":ExecutionAdmissionRuntimeRole,
     "attempt":ExecutionAttemptRuntimeRole,"dispatch":LocalDispatchRuntimeRole,
-    "outbox":OutboxRuntimeRole,"broker":CredentialActionRuntimeRole,"project-admin":ProjectAdminRuntimeRole,"membership-admin":MembershipAdminRuntimeRole,"application-admin":ApplicationAdminRuntimeRole,"identity-admin":IdentityAdminRuntimeRole,"policy-admin":PolicyAdminRuntimeRole,"policy-expansion":PolicyExpansionRuntimeRole,"document-governance":DocumentGovernanceRuntimeRole,
+    "outbox":OutboxRuntimeRole,"broker":CredentialActionRuntimeRole,"project-admin":ProjectAdminRuntimeRole,"membership-admin":MembershipAdminRuntimeRole,"application-admin":ApplicationAdminRuntimeRole,"identity-admin":IdentityAdminRuntimeRole,"policy-admin":PolicyAdminRuntimeRole,"policy-expansion":PolicyExpansionRuntimeRole,"document-governance":DocumentGovernanceRuntimeRole,"management-dashboard":ManagementDashboardRuntimeRole,
 })
 
 

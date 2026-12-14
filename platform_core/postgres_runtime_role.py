@@ -558,3 +558,17 @@ class DocumentGovernanceRuntimeRole(ContextRuntimeRole):
         tables["project_dlp_policies"]=("SELECT","INSERT","UPDATE")
         tables["audit_events"]=("INSERT",)
         return tables,sequence
+
+
+class ManagementDashboardRuntimeRole(ContextRuntimeRole):
+    """Read-only native administration inventory; no content or sequence grants."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 management dashboard inventory required")
+        tables,_=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("projects","memberships","principal_attributes",
+            "principal_suspensions","project_retention","project_access_policies",
+            "project_dlp_policies","applications","audit_events")})
+        return tables,()
