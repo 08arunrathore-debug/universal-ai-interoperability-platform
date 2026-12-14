@@ -63,6 +63,15 @@ class PostgresLocalDispatch:
         self._slot=asyncio.Semaphore(1)
 
     def _prepare(self,conn,worker,project,task_id,claim_id):
+        if self._accounting_version==19:
+            # No provider call if the opt-in ledger or required append grant is
+            # absent. The owner verifies its exact migration digest separately.
+            row=conn.execute("""SELECT pg_catalog.has_table_privilege(
+                current_user,pg_catalog.to_regclass('uai_persistence.execution_token_usage'),'INSERT'),
+                pg_catalog.has_table_privilege(
+                current_user,pg_catalog.to_regclass('uai_persistence.execution_token_usage'),'SELECT')""").fetchone()
+            if row!=(True,True):
+                raise Conflict("v19 token accounting unavailable")
         authorize_project(conn,worker,project,operation="task.local_dispatch.run")
         state=self._attempts._worker(conn,worker,project,task_id,claim_id)
         key,claim,item,attempt,deadline,now=state
