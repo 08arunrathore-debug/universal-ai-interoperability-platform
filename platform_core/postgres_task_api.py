@@ -77,13 +77,15 @@ class Recovery(ClaimRef):
 
 
 def create_postgres_task_app(intent_database,admission_database,attempt_database,dispatch_database,
-                             bindings,verifier,*,audit_store,workloads=None,local_client=None,browser_port=None):
+                             bindings,verifier,*,audit_store,workloads=None,local_client=None,browser_port=None,accounting_version=18):
     """Trusted operator supplies distinct verified roles and an optional local client.
 
     Human routes never run inference. Workload routes require actual verified
     peer metadata through the trusted TLS adapter. No automatic dispatch.
     The optional local_client is a trusted operator/test seam, not request data.
     """
+    if type(accounting_version) is not int or accounting_version not in (18,19):
+        raise ValueError("reviewed accounting version required")
     targets=(intent_database,admission_database,attempt_database,dispatch_database)
     if (any(not isinstance(db,PostgresDatabase) for db in targets)
             or len({db.target.database for db in targets})!=1
@@ -102,6 +104,9 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
     root="/v1/projects/{project_id}/tasks"
     task=root+"/{task_id}"
     slot=asyncio.Semaphore(1)
+
+    def dispatch_store(database):
+        return PostgresLocalDispatch(database,accounting_version=accounting_version)
 
     async def principal(authorization,scope):
         actor=await principal_for(authorization,scope)
@@ -184,12 +189,12 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
 
         @app.post(task+"/dispatch/preview")
         async def dispatch_preview(project_id:str,task_id:str,body:ClaimRef,authorization:list[str]|None=Header(default=None)):
-            return await call(authorization,("task.local_dispatch.approve","task.read"),PostgresLocalDispatch,
+            return await call(authorization,("task.local_dispatch.approve","task.read"),dispatch_store,
                               dispatch_database,"preview",project_id,task_id,body.claim_id)
 
         @app.post(task+"/dispatch/approve")
         async def dispatch_approve(project_id:str,task_id:str,body:DispatchConsent,authorization:list[str]|None=Header(default=None)):
-            return await call(authorization,("task.local_dispatch.approve","task.read"),PostgresLocalDispatch,
+            return await call(authorization,("task.local_dispatch.approve","task.read"),dispatch_store,
                 dispatch_database,"approve",project_id,task_id,body.claim_id,
                 dispatch_binding=body.dispatch_binding,consent=body.consent)
 
@@ -210,7 +215,8 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
                 raise HTTPException(503,"Local dispatch busy")
             async with slot:
                 try:
-                    runner=PostgresLocalDispatch(guard(dispatch_database,actor),client=local_client)
+                    runner=PostgresLocalDispatch(guard(dispatch_database,actor),client=local_client,
+                                                 accounting_version=accounting_version)
                     return await runner.run(actor,project_id,task_id,body.claim_id,dispatch_binding=body.dispatch_binding)
                 except (AccessDenied,NotFound,ContentRejected):
                     raise HTTPException(404,"Not found") from None
