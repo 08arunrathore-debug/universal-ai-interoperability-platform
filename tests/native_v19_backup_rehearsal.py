@@ -48,7 +48,7 @@ class _Tools:
                 stderr=subprocess.DEVNULL, check=True, timeout=60)
 
 
-def verify_v19_archive_rehearsal(test, database, dsn, dispatch_dsn):
+def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
     names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference",
@@ -180,6 +180,9 @@ def verify_v19_archive_rehearsal(test, database, dsn, dispatch_dsn):
     # Only after all reference reconciliation is finished, use the disposable
     # reference for real restricted-role dispatch accounting.
     from native_v19_dispatch_rehearsal import verify_v19_dispatch
-    verify_v19_dispatch(test,reference,dispatch_dsn)
+    verify_v19_dispatch(test,reference,role_dsns["dispatch"])
+    if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
+        from native_v19_activation_rehearsal import verify_v19_activation
+        verify_v19_activation(test,reference,dsn,role_dsns)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")
