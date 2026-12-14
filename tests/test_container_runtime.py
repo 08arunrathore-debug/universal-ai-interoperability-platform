@@ -17,6 +17,44 @@ class ContainerValidationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeUnavailable): await runtime.run({}, ['true'])
 
 
+    async def test_cleanup_verifies_inventory_and_retries_only_remaining_job(self):
+        runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
+        runtime._control = AsyncMock(side_effect=[b'', b'container-id\n', b'', b''])
+        job = dict(configuration='/tmp/fixture',name='uaip-code-fixture')
+        await runtime._cleanup_job(job)
+        calls = runtime._control.await_args_list
+        self.assertEqual(len(calls),4)
+        self.assertEqual(calls[0].args[0][-4:],['container','rm','--force',job['name']])
+        self.assertEqual(calls[1].args[0][-2:],['--filter','name=^/uaip-code-fixture$'])
+
+    async def test_cleanup_remaining_container_fails_closed(self):
+        runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
+        runtime._control = AsyncMock(side_effect=[b'',b'id']*3)
+        with self.assertRaisesRegex(RuntimeUnavailable,'cleanup not verified'):
+            await runtime._cleanup_job(dict(configuration='/tmp/fixture',name='uaip-code-fixture'))
+        self.assertEqual(runtime._control.await_count,6)
+
+    async def test_repeated_cancellation_waits_for_cleanup(self):
+        runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
+        started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def cleanup(job):
+            started.set()
+            await release.wait()
+            finished.set()
+        runtime._cleanup_job = cleanup
+        task = asyncio.create_task(runtime._finish_cleanup({}))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(finished.is_set())
+
+
 @unittest.skipUnless(os.environ.get('UAIP_RUN_CONTAINER_TESTS') == '1', 'requires local Docker; opt in')
 class RealContainerTests(unittest.IsolatedAsyncioTestCase):
     def runtime(self):
@@ -45,6 +83,16 @@ print('READY')
         result = await self.runtime().run({'job.py': code}, ['/usr/local/bin/python3','-I','-B','job.py'])
         self.assertEqual(result['exit_code'], 0, result['stderr'])
         self.assertEqual(result['files']['result.txt'], 'READY')
+        await self.assert_no_jobs()
+
+    async def assert_no_jobs(self):
+        process = await asyncio.create_subprocess_exec('/usr/bin/docker','--host','unix:///var/run/docker.sock',
+            'container','ls','--all','--quiet','--filter','name=^/uaip-code-',
+            stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+        stdout,stderr = await process.communicate()
+        self.assertEqual(process.returncode,0,stderr.decode(errors='replace'))
+        self.assertEqual(stdout.strip(),b'')
+
 
     async def test_deadline_and_cancellation_cleanup(self):
         from platform_core.container_runtime import _job
@@ -62,3 +110,4 @@ print('READY')
         process = await asyncio.create_subprocess_exec('/usr/bin/docker','--host','unix:///var/run/docker.sock',
             'container','inspect',runtime.name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         self.assertNotEqual(await process.wait(), 0)
+        await self.assert_no_jobs()
