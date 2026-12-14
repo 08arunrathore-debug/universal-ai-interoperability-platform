@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, confirm_in_browser
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_identity_admin_service import load_config, prepare
@@ -171,12 +172,21 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await client.post(console+"/confirm",headers={"Authorization":"Bearer admin"},json=confirmation)).status_code,403)
                 test.assertFalse(admin.get(actor,project,requester.user_id)["suspended"])
                 # Membership-role change invalidates the reviewed digest even at the same count.
-                with database.transaction() as conn:
-                    conn.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE tenant_id=%s AND project_id=%s AND user_id=%s",
-                        (tenant,other_project,requester.user_id))
+                async def drift_membership():
+                    with database.transaction() as conn:
+                        conn.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE tenant_id=%s AND project_id=%s AND user_id=%s",
+                            (tenant,other_project,requester.user_id))
+                if browser_enabled():
+                    await confirm_in_browser(root,origin,"/identity-console",{"project":project,"ident":"requester"},
+                        "admin",console+"/confirm",409,before_confirm=drift_membership)
+                else:
+                    await drift_membership()
                 test.assertEqual((await client.post(console+"/confirm",headers=headers,json=confirmation)).status_code,409)
                 fresh=(await client.get(console+"/review",headers=headers)).json()
-                response=await client.post(console+"/confirm",headers=headers,json=fresh["confirmation"]|{"consent":True})
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/identity-console",{"project":project,"ident":"requester"},"admin",console+"/confirm",denied_tokens=("api-only","foreign"))
+                else:
+                    response=await client.post(console+"/confirm",headers=headers,json=fresh["confirmation"]|{"consent":True})
                 test.assertEqual(response.status_code,200,response.text)
                 result=response.json()
                 test.assertFalse((await client.get(console+"/review",headers=headers)).json()["can_confirm"])

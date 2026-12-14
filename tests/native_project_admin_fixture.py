@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, confirm_in_browser
 from platform_core.context_store import Principal
 from platform_core.native_project_admin_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -122,7 +123,10 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await client.post(route,headers=headers,json=confirm|{"consent":False})).status_code,422)
                 test.assertEqual((await client.post(route,headers=headers,json=confirm|{"expected_tenant":other.tenant_id})).status_code,403)
                 test.assertEqual((await call("GET",path,"operator",200))["items"],[])
-                response=await client.post(route,headers=headers,json=confirm)
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/project-console",{"project":body["project_id"],"target":str(body["classification"])},"console",route,201,denied_tokens=("operator",))
+                else:
+                    response=await client.post(route,headers=headers,json=confirm)
                 test.assertEqual(response.status_code,201,response.text)
                 result=response.json()
                 test.assertEqual((await client.post(route,headers=headers,json=confirm)).status_code,409)

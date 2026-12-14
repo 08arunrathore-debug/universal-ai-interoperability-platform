@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, confirm_in_browser
 from platform_core.content_policy import ContentRejected
 from platform_core.context_store import AccessDenied, NotFound, Principal
 from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
@@ -135,6 +136,8 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
+            if token=="browser-expired":
+                return httpx.Response(200,stream=_Stream({"active":False}))
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
                 "scope":"platform.access project.manage"+(" policy.manage document.policy.manage dlp.manage" if token!="limited" else " policy.manage")+(" document.console.manage dlp.console.manage" if token!="api-only" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
@@ -182,7 +185,10 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                     (confirmation|{"expected_revision":0},422)):
                     test.assertEqual((await client.post(console+"/confirm",headers=headers,json=invalid)).status_code,status)
                 test.assertEqual((await call("GET",label,"admin",200))["revision"],0)
-                response=await client.post(console+"/confirm",headers=headers,json=confirmation)
+                if browser_enabled():
+                    response=await confirm_in_browser(root,str(client.base_url).rstrip("/"),"/document-console",{"project":project,"ident":cid,"kind":"context","classification":"2"},"admin",console+"/confirm",denied_tokens=("api-only","foreign","browser-expired"))
+                else:
+                    response=await client.post(console+"/confirm",headers=headers,json=confirmation)
                 test.assertEqual(response.status_code,200,response.text)
                 test.assertEqual(response.json()["revision"],"1")
                 test.assertEqual((await client.post(console+"/confirm",headers=headers,json=confirmation)).status_code,409)
@@ -221,7 +227,10 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                     (confirmation|{"consent":False},422),(confirmation|{"expected_revision":"01"},422)):
                     test.assertEqual((await client.post(dlp_console+"/confirm",headers=headers,json=invalid)).status_code,status)
                 test.assertFalse((await call("GET",dlp,"admin",200))["personal_data"])
-                response=await client.post(dlp_console+"/confirm",headers=headers,json=confirmation)
+                if browser_enabled():
+                    response=await confirm_in_browser(root,str(client.base_url).rstrip("/"),"/dlp-console",{"project":project},"admin",dlp_console+"/confirm",denied_tokens=("api-only",))
+                else:
+                    response=await client.post(dlp_console+"/confirm",headers=headers,json=confirmation)
                 test.assertEqual(response.status_code,200,response.text)
                 test.assertEqual(response.json()["revision"],"1")
                 test.assertFalse((await client.get(dlp_console+"/review",headers=headers)).json()["can_confirm"])

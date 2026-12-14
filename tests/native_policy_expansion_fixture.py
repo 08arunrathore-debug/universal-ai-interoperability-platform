@@ -16,6 +16,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, confirm_in_browser
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.native_policy_expansion_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -163,7 +164,10 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
                 test.assertEqual(response.json()["current"]["revision"],"2")
                 test.assertEqual(policy.get(actor,project)["revision"],2)
                 test.assertEqual((await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":False})).status_code,422)
-                response=await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":True})
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/policy-expansion-console",{"project":project,"mode":"propose","payload":json.dumps(draft)},"console-proposer",console+"/proposals",201,denied_tokens=("admin",))
+                else:
+                    response=await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":True})
                 test.assertEqual(response.status_code,201,response.text)
                 fresh=response.json()
                 package=fresh["transfer"]
@@ -179,7 +183,10 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await client.post(route+"/approve",headers=reviewer_headers,json=request|{"classification":0,"consent":True})).status_code,404)
                 test.assertEqual((await client.post(route+"/approve",headers=reviewer_headers,json=request|{"consent":False})).status_code,422)
                 test.assertEqual((await client.post(route+"/approve",headers={"Authorization":"Bearer console-reviewer"},json=request|{"consent":True})).status_code,403)
-                response=await client.post(route+"/approve",headers=reviewer_headers,json=request|{"consent":True})
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/policy-expansion-console",{"project":project,"mode":"approve","payload":json.dumps(package)},"console-reviewer",route+"/approve",denied_tokens=("console-proposer","console-other"))
+                else:
+                    response=await client.post(route+"/approve",headers=reviewer_headers,json=request|{"consent":True})
                 test.assertEqual(response.status_code,200,response.text)
                 test.assertEqual(response.json()["revision"],"3")
                 test.assertEqual(context.get(worker,project,item["context_id"]),item)

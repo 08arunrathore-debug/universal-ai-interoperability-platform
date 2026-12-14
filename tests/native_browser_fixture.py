@@ -1,0 +1,240 @@
+"""Real Chromium DOM and network acceptance on disposable loopback TLS listeners.
+
+Only synthetic fixture tokens are used. No browser package or runtime dependency.
+The required integration runner supplies Chrome and the existing locked websockets.
+"""
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import tempfile
+from urllib.parse import urlsplit
+
+import httpx
+
+
+def enabled():
+    return os.environ.get("UAI_TEST_NATIVE_BROWSER") == "1"
+
+
+class Browser:
+    def __init__(self, socket, origin):
+        self.socket = socket
+        self.origin = origin
+        self.sequence = 0
+        self.responses = []
+        self.finished = set()
+
+    async def command(self, method, **params):
+        self.sequence += 1
+        ident = self.sequence
+        await self.socket.send(json.dumps({"id": ident, "method": method, "params": params}))
+        async with asyncio.timeout(15):
+            while True:
+                message = json.loads(await self.socket.recv())
+                if message.get("method") == "Network.loadingFinished":
+                    self.finished.add(message["params"]["requestId"])
+                if message.get("method") == "Network.responseReceived":
+                    event = message["params"]
+                    response = event["response"]
+                    if response["url"].startswith(self.origin + "/v1/"):
+                        self.responses.append((event["requestId"], response["url"], int(response["status"])))
+                if message.get("id") == ident:
+                    if "error" in message:
+                        raise AssertionError("Browser command failed: " + method)
+                    return message.get("result", {})
+
+    async def evaluate(self, expression):
+        result = await self.command("Runtime.evaluate", expression=expression,
+                                    returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in result:
+            raise AssertionError("Browser JavaScript evaluation failed")
+        return result["result"].get("value")
+
+    async def wait(self, condition, label):
+        try:
+            async with asyncio.timeout(15):
+                while not await self.evaluate(condition):
+                    await asyncio.sleep(.05)
+        except TimeoutError:
+            raise AssertionError("Browser condition timed out: " + label) from None
+
+    async def fill(self, field, value):
+        await self.evaluate(
+            "(() => {const e=document.getElementById(" + json.dumps(field) +
+            ");e.value=" + json.dumps(value) +
+            ";e.dispatchEvent(new Event('input',{bubbles:true}));"
+            "e.dispatchEvent(new Event('change',{bubbles:true}));})()")
+
+    async def click(self, field):
+        clicked = await self.evaluate(
+            "(() => {const e=document.getElementById(" + json.dumps(field) +
+            ");if(!e||e.disabled)return false;e.click();return true;})()")
+        if not clicked:
+            raise AssertionError("Browser action unavailable: " + field)
+
+    async def response(self, path, status):
+        url = self.origin + path
+        await self.wait("document.readyState==='complete'", "document ready")
+        matches = [r for r in self.responses if r[1] == url]
+        if len(matches) != 1 or matches[0][2] != status:
+            raise AssertionError("Unexpected browser HTTP response: " + path)
+        # The page deliberately does not consume error response bodies. Chrome may
+        # discard them; verify the actual HTTP status and UI error instead.
+        if status >= 400:
+            return httpx.Response(status)
+        request_id = matches[0][0]
+        async with asyncio.timeout(10):
+            while request_id not in self.finished:
+                await self.evaluate("true")
+                await asyncio.sleep(.02)
+        body = await self.command("Network.getResponseBody", requestId=request_id)
+        raw = base64.b64decode(body["body"]) if body.get("base64Encoded") else body["body"]
+        return httpx.Response(status, json=json.loads(raw))
+
+
+@asynccontextmanager
+async def browser(root, origin, page):
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from websockets.asyncio.client import connect
+
+    chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
+    if not chrome:
+        raise AssertionError("Required Chromium executable is unavailable")
+    parsed = urlsplit(origin)
+    if parsed.scheme != "https" or parsed.hostname != "127.0.0.1" or not parsed.port:
+        raise AssertionError("Only disposable loopback TLS browsers are supported")
+    # Exception scoped to this fixture's ephemeral leaf SPKI, not all certificates.
+    cert = x509.load_pem_x509_certificate((root / "server.pem").read_bytes())
+    spki = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    pin = base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+    with tempfile.TemporaryDirectory(prefix="uaip-browser-") as profile:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": profile,
+               "LANG": "C.UTF-8"}
+        process = await asyncio.create_subprocess_exec(
+            chrome, "--headless=new", "--disable-dev-shm-usage",
+            "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+            "--disable-extensions", "--disable-sync", "--disable-component-update",
+            "--disable-default-apps", "--no-proxy-server", "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0", "--user-data-dir=" + profile,
+            "--ignore-certificate-errors-spki-list=" + pin, "about:blank",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            env=env, start_new_session=True)
+        try:
+            async with asyncio.timeout(20):
+                marker = Path(profile) / "DevToolsActivePort"
+                while not marker.exists():
+                    if process.returncode is not None:
+                        raise AssertionError("Chromium stopped during startup")
+                    await asyncio.sleep(.05)
+                port = int(marker.read_text().splitlines()[0])
+                if not 1024 <= port <= 65535:
+                    raise AssertionError("Invalid browser debugging port")
+                async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                    while True:
+                        listing = await client.get(f"http://127.0.0.1:{port}/json/list")
+                        listing.raise_for_status()
+                        targets = [x for x in listing.json() if x.get("type") == "page"]
+                        if targets:
+                            break
+                        await asyncio.sleep(.05)
+                ws = targets[0]["webSocketDebuggerUrl"]
+                endpoint = urlsplit(ws)
+                if endpoint.scheme != "ws" or endpoint.hostname != "127.0.0.1" or endpoint.port != port:
+                    raise AssertionError("Browser debugger must remain loopback-only")
+            async with connect(ws, proxy=None, open_timeout=5, close_timeout=2, max_size=2**22) as socket:
+                driver = Browser(socket, origin)
+                await driver.command("Network.enable")
+                await driver.command("Page.enable")
+                await driver.command("Runtime.enable")
+                await driver.command("Page.navigate", url=origin + page)
+                await driver.wait("location.href===" + json.dumps(origin + page) +
+                                  "&&document.readyState==='complete'&&!!document.getElementById('token')",
+                                  "console loaded")
+                yield driver
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except TimeoutError:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+
+
+async def confirm_in_browser(root, origin, page, fields, token, path, status=200, *,
+                             denied_tokens=(), before_confirm=None):
+    """Drive actual console DOM, returning the actual confirmation HTTP response."""
+    async with browser(root, origin, page) as ui:
+        for key, value in fields.items():
+            await ui.fill(key, value)
+        await ui.wait("document.getElementById('apply').disabled", "initial consent fence")
+        for denied in denied_tokens:
+            await ui.fill("token", denied)
+            await ui.click("review")
+            await ui.wait("!document.getElementById('review').disabled&&"
+                          "/denied|authorized|unavailable|expired/i.test(document.getElementById('message').textContent)",
+                          "denied or expired token")
+            await ui.wait("document.getElementById('apply').disabled", "denied confirmation fence")
+        await ui.fill("token", token)
+        await ui.click("review")
+        reviewed = "!document.getElementById('consent').disabled&&!document.getElementById('review').disabled"
+        await ui.wait(reviewed, "authorized review")
+        await ui.wait("document.getElementById('apply').disabled&&!document.getElementById('token').value",
+                      "review does not authorize mutation")
+        await ui.click("consent")
+        await ui.wait("!document.getElementById('apply').disabled", "explicit consent")
+        # Editing the review target invalidates the previously checked consent.
+        project = fields["project"]
+        await ui.fill("project", project + "-changed")
+        await ui.wait("document.getElementById('apply').disabled&&!document.getElementById('consent').checked",
+                      "edited target invalidates consent")
+        await ui.fill("project", project)
+        await ui.click("review")
+        await ui.wait(reviewed, "re-review using in-memory token")
+        if before_confirm is not None:
+            await before_confirm()
+        await ui.click("consent")
+        ui.responses.clear()
+        ui.finished.clear()
+        await ui.click("apply")
+        await ui.wait("!document.getElementById('review').disabled&&"
+                      "document.getElementById('apply').disabled", "confirmation completed")
+        response = await ui.response(path, status)
+        if status >= 400:
+            await ui.wait("/No automatic retry/.test(document.getElementById('message').textContent)",
+                          "failure requires fresh review")
+        await ui.wait("localStorage.length===0&&sessionStorage.length===0&&document.cookie===''"
+                      "&&!document.getElementById('token').value", "no persistent browser credentials")
+        await ui.click("disconnect")
+        await ui.wait("document.getElementById('apply').disabled&&!document.getElementById('consent').checked",
+                      "disconnect clears review")
+        return response
+
+
+async def verify_dashboard_browser(root, origin, project, application):
+    async with browser(root, origin, "/dashboard") as ui:
+        await ui.fill("token", "admin")
+        await ui.evaluate("document.getElementById('auth').requestSubmit()")
+        await ui.wait("!document.getElementById('project').disabled", "authorized project listing")
+        await ui.fill("project", project)
+        await ui.wait("document.getElementById('applications').textContent.includes(" + json.dumps(application) + ")",
+                      "application metadata rendered")
+        await ui.wait("!document.getElementById('token').value&&localStorage.length===0&&sessionStorage.length===0",
+                      "dashboard token stays in memory")
+        await ui.click("disconnect")
+        await ui.wait("document.getElementById('project').disabled&&document.getElementById('applications').textContent===''",
+                      "dashboard disconnect clears metadata")
+        if await ui.evaluate("!!document.getElementById('apply')"):
+            raise AssertionError("Read-only dashboard exposes confirmation control")

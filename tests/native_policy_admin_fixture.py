@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, confirm_in_browser
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.native_policy_admin_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -143,7 +144,10 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await client.post(console+"/restrict",headers=headers|{"Origin":"https://foreign.example"},json=confirm)).status_code,403)
                 test.assertEqual((await client.post(console+"/restrict",headers=headers,json=confirm|{"consent":False})).status_code,422)
                 test.assertEqual((await client.post(console+"/restrict",headers=headers,json=confirm|{"expected_tenant":foreign.tenant_id})).status_code,404)
-                response=await client.post(console+"/restrict",headers=headers,json=confirm)
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/policy-console",{"project":project,"payload":json.dumps(draft)},"console",console+"/restrict",denied_tokens=("admin",))
+                else:
+                    response=await client.post(console+"/restrict",headers=headers,json=confirm)
                 test.assertEqual(response.status_code,200,response.text)
                 test.assertEqual(response.json()["revision"],"2")
                 after=await call("GET",path,"admin",200)
