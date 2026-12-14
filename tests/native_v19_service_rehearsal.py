@@ -16,7 +16,6 @@ from native_workload_service_fixture import verify_supervised_workload
 from native_supervised_event_fixture import verify_supervised_events
 from native_supervised_action_fixture import verify_supervised_action
 
-from platform_core.context_store import Principal
 from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
 from platform_core.postgres_knowledge_organization import OrganizationKnowledgeAdmin
 from platform_core.postgres_knowledge_promotion import PromotionAdmin
@@ -51,7 +50,11 @@ async def verify_remaining_services(test,database,dsn,roles,role_dsns,writer,rev
     collection=OrganizationKnowledgeAdmin(database,schema_version=19).provision(
         "t",project,namespace,writer.user_id,"V19 fixture collection",classification="internal",consent=True)
     test.assertIsInstance(collection,str)
-    # Verify the inherited retention administration gate with a real record.
+    item=PostgresKnowledgeStore(roles["knowledge"]).publish(writer,project,namespace,
+        "V19 retention fixture","Synthetic retention record","v19-retention")
+    retention=KnowledgeRetentionAdmin(database,schema_version=19).configure(
+        "t",project,namespace,item["knowledge_id"],days=30,expected_revision=0)
+    test.assertEqual(retention["revision"],1)
     with database.transaction(read_only=True) as conn:
         test.assertEqual(conn.execute("""SELECT count(*) FROM uai_persistence.organization_collections
             WHERE tenant_id='t' AND project_id=%s AND collection_id=%s""",(project,collection)).fetchone(),(1,))
