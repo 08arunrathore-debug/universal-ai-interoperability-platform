@@ -252,3 +252,5 @@ Native identity and document governance consoles (partial): [same-origin identit
 Native browser administration acceptance (partial): [required Chromium DOM and network acceptance on disposable supervised PostgreSQL/TLS services](phase3-native-browser-acceptance.md) covers dashboard, project, membership, application, policy proposal/approval, identity, labels and DLP. CI evidence, cross-browser/accessibility, external IdP and production acceptance remain open.
 
 Native execution usage reporting (partial): [human-only read-only project output allowance and durable outcome aggregates](phase3-native-execution-usage.md), no new runtime privileges. Provider billing, prompt usage, reconciliation, and FinOps browser views remain open.
+
+Native FinOps dashboard (partial): [read-only browser output-allowance and execution-state reporting on the existing human task listener](phase3-native-finops-dashboard.md), preserving management dashboard privileges. Actual billed costs, prompt usage and provider reconciliation remain open.
