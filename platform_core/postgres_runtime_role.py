@@ -455,3 +455,17 @@ class CredentialActionRuntimeRole(ExternalActionRuntimeRole):
         tables["connector_credentials"] = ("SELECT",)
         tables["connector_credential_uses"] = ("SELECT", "INSERT")
         return tables, sequence
+
+
+class ProjectAdminRuntimeRole(ContextRuntimeRole):
+    """Version-18 project creation only; no existing membership edits or grants."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 project administration inventory required")
+        tables,sequence=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("principal_attributes","principal_suspensions","project_retention")})
+        tables.update({name:("SELECT","INSERT") for name in ("projects","memberships","project_access_policies")})
+        tables["audit_events"]=("INSERT",)
+        return tables,sequence
