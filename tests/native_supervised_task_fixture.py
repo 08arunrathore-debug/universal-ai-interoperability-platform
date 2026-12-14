@@ -37,7 +37,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
     ExecutionBudgetAdmin(database).provision("t",project,128)
     params=conninfo_to_dict(dsn)
     issuer="https://issuer.example"
-    scopes="platform.access task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
+    scopes="platform.access task.usage.read task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
     with tempfile.TemporaryDirectory() as directory,_listener() as human_socket,_listener() as worker_socket:
         root=Path(directory)
         _certificates(root)
@@ -103,6 +103,11 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     return result.json()
                 test.assertEqual((await h.get("/readyz")).json(),{"status":"ready"})
                 test.assertEqual((await w.get("/readyz")).json(),{"status":"ready"})
+                usage_path="/v1/projects/"+project+"/execution-usage"
+                empty=await call(h,"GET",usage_path,"reviewer",200)
+                test.assertEqual(empty["reserved_output_tokens"],0)
+                test.assertEqual(empty["remaining_output_tokens"],128)
+                await call(w,"GET",usage_path,"worker",404)
                 task=await call(h,"POST",path,"writer",201,{"target_agent":"agent","objective":"Summarize approved source",
                     "request_key":"supervised-task","capabilities":["text.generate"],
                     "context_refs":[{"context_id":context["context_id"],"version":1}],"max_tokens":32,"max_runtime_seconds":90})
@@ -114,8 +119,13 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 preview=await call(h,"POST",item+"/admission/preview","reviewer",200,{"worker":worker.user_id})
                 await call(h,"POST",item+"/admission/approve","reviewer",200,
                     {"worker":worker.user_id,"binding":preview["binding"],"consent":True})
+                admitted=await call(h,"GET",usage_path,"reviewer",200)
+                test.assertEqual(admitted["states"]["admitted"],{"count":1,"reserved_output_tokens":32})
+                test.assertEqual(admitted["remaining_output_tokens"],96)
                 await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
                 claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
+                claimed=await call(h,"GET",usage_path,"reviewer",200)
+                test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
                 dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":claim["claim_id"]})
                 body={"claim_id":claim["claim_id"],"dispatch_binding":dispatch["dispatch_binding"]}
                 await call(h,"POST",item+"/dispatch/run","reviewer",404,body)
@@ -127,6 +137,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     test.assertEqual(result["result"],"Supervised result")
                     await call(w,"POST",item+"/dispatch/run","worker",409,body)
                     test.assertEqual(local.calls,1)
+                usage=await call(h,"GET",usage_path,"reviewer",200)
+                test.assertEqual(usage["states"]["completed"],{"count":1,"reserved_output_tokens":32})
+                test.assertEqual(usage["reported_completed_output_tokens"],4)
+                test.assertEqual(usage["remaining_output_tokens"],96)
+                test.assertEqual(usage["billing_status"],"not_accounted")
+                test.assertNotIn("Supervised result",json.dumps(usage))
                 state=await call(h,"GET",item+"/execution","reviewer",200)
                 test.assertEqual(state["outcome"]["result"],"Supervised result")
                 await call(h,"GET",item,"worker",403)
