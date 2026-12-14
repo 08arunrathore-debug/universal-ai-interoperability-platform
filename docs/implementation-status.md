@@ -230,3 +230,5 @@ Native membership administration (partial): [separate human TLS listener, scoped
 Native application administration (partial): [restricted human TLS inventory lifecycle, disabled-by-default registration, CAS status and bound private knowledge access](phase3-native-application-administration.md). Native connection activity, broader identity deprovisioning and production deployment remain open.
 
 Native identity deprovisioning (partial): [one-way tenant-wide suspension, atomic membership removal, restricted TLS listener and previously consented task fencing](phase3-native-identity-deprovisioning.md). External identity/certificate revocation, SCIM, recovery and production acceptance remain separate.
+
+Native project policy administration (partial): [restricted TLS service, monotonic classification/subject/operation restrictions and revision CAS](phase3-native-policy-administration.md). Reviewed policy widening, document labels, DLP and subject administration remain open.
