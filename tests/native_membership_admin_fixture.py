@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, confirm_in_browser
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.native_membership_admin_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -139,7 +140,10 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await client.put(route.rsplit("/",1)[0]+"/admin",
                     headers=headers,json=confirm)).status_code,403)
                 test.assertIsNone((await call("GET",path+"/member","admin",200))["role"])
-                response=await client.put(route,headers=headers,json=confirm)
+                if browser_enabled():
+                    response=await confirm_in_browser(root,origin,"/membership-console",{"project":project,"user":"member","target":"viewer"},"console",route,denied_tokens=("admin",))
+                else:
+                    response=await client.put(route,headers=headers,json=confirm)
                 test.assertEqual(response.status_code,200,response.text)
                 first=await call("GET",path+"/member","admin",200)
                 test.assertEqual(response.json()["revision"],str(first["revision"]))
