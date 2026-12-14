@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 from platform_core.context_store import Conflict, IntegrityError
 from platform_core.model_gateway import LocalModelTarget
-from platform_core.postgres_migrations import MIGRATIONS
+from platform_core.postgres_migrations import MIGRATIONS, MIGRATION_19, SUPPORTED_MIGRATIONS
 from platform_core.postgres_token_accounting_candidate import CANDIDATE, insert_usage, usage_record
 
 
@@ -16,10 +16,13 @@ class TokenAccountingCandidateTests(unittest.TestCase):
             target=LocalModelTarget("fixture:tag","c"*64,64),
             prompt_tokens=20,completion_tokens=4,reserved_tokens=32)
 
-    def test_candidate_is_not_active(self):
+    def test_registered_candidate_is_not_the_default(self):
         self.assertEqual(CANDIDATE.version,19)
         self.assertEqual(MIGRATIONS[-1].version,18)
         self.assertNotIn(CANDIDATE,MIGRATIONS)
+        self.assertIs(CANDIDATE,MIGRATION_19)
+        self.assertEqual(SUPPORTED_MIGRATIONS,(*MIGRATIONS,CANDIDATE))
+        self.assertEqual(tuple(m.version for m in SUPPORTED_MIGRATIONS),tuple(range(1,20)))
 
     def test_exact_record_binding(self):
         first=usage_record(**self.fields)
