@@ -1,6 +1,5 @@
 """Private, metadata-only native identity and document governance consoles."""
 import re
-from typing import Literal
 
 from fastapi import Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
@@ -157,7 +156,7 @@ class LabelConfirmation(RevisionConfirmation):
 
 
 class DLPConfirmation(RevisionConfirmation):
-    personal_data: Literal[True]
+    personal_data: StrictBool
 
     def check(self, actor):
         super().check(actor)
