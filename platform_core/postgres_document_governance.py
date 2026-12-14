@@ -91,6 +91,15 @@ class PostgresDocumentGovernance:
             _,key=self._authorize(conn,actor,project,kind,ident)
             return self._label_state(conn,key,kind,ident) | {"kind":kind,"resource_id":ident}
 
+    def preview_label(self,actor,project,kind,ident,classification):
+        _classification(classification)
+        with self._tx(read_only=True) as conn:
+            clearance,key=self._authorize(conn,actor,project,kind,ident)
+            old=self._label_state(conn,key,kind,ident)
+            if not old["classification"]<=classification<=clearance:
+                raise AccessDenied("classification reduction or clearance violation")
+            return old | {"kind":kind,"resource_id":ident}
+
     def restrict_label(self,actor,project,kind,ident,classification,*,expected_revision):
         _classification(classification)
         _revision(expected_revision)
@@ -159,7 +168,7 @@ class DLPEnablement(BaseModel):
     expected_revision:StrictInt
 
 
-def create_postgres_document_governance_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_document_governance_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human document governance configuration required")
@@ -195,4 +204,8 @@ def create_postgres_document_governance_app(database,bindings,verifier,*,audit_s
     async def enable_dlp(project:str,body:DLPEnablement,authorization:list[str]|None=Header(default=None)):
         return await call(authorization,"dlp.manage","enable_dlp",project,**body.model_dump())
 
+    if browser_port is not None:
+        from .native_governance_console import install_console
+        for mode in ("document","dlp"):
+            install_console(app,principal_for,invoke,factory,database,browser_port,mode=mode)
     return app
