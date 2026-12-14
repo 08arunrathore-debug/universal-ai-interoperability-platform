@@ -437,7 +437,7 @@ class RealPostgresTests(unittest.TestCase):
         from platform_core.postgres_runtime_role import (
             ContextRuntimeRole, RegistryRuntimeRole, KnowledgeRuntimeRole,
             PromotionRuntimeRole, IngestionRuntimeRole, OrganizationRuntimeRole,
-            DocumentRuntimeRole, SemanticRuntimeRole, TaskIntentRuntimeRole, ExecutionAdmissionRuntimeRole, ExecutionAttemptRuntimeRole, OutboxRuntimeRole, LocalDispatchRuntimeRole, ExternalActionRuntimeRole, CredentialActionRuntimeRole, ProjectAdminRuntimeRole, MembershipAdminRuntimeRole,
+            DocumentRuntimeRole, SemanticRuntimeRole, TaskIntentRuntimeRole, ExecutionAdmissionRuntimeRole, ExecutionAttemptRuntimeRole, OutboxRuntimeRole, LocalDispatchRuntimeRole, ExternalActionRuntimeRole, CredentialActionRuntimeRole, ProjectAdminRuntimeRole, MembershipAdminRuntimeRole, ApplicationAdminRuntimeRole,
         )
 
         self.assertEqual((target.database,target.role),("uai_ci_test","uai_ci_owner"),
@@ -451,7 +451,7 @@ class RealPostgresTests(unittest.TestCase):
             ("knowledge",KnowledgeRuntimeRole),("promotion",PromotionRuntimeRole),
             ("ingest",IngestionRuntimeRole),("organization",OrganizationRuntimeRole),
             ("document",DocumentRuntimeRole),("semantic",SemanticRuntimeRole),
-            ("intent",TaskIntentRuntimeRole),("execution",ExecutionAdmissionRuntimeRole),("attempt",ExecutionAttemptRuntimeRole),("outbox",OutboxRuntimeRole),("dispatch",LocalDispatchRuntimeRole),("external",ExternalActionRuntimeRole),("broker",CredentialActionRuntimeRole),("project-admin",ProjectAdminRuntimeRole),("membership-admin",MembershipAdminRuntimeRole),
+            ("intent",TaskIntentRuntimeRole),("execution",ExecutionAdmissionRuntimeRole),("attempt",ExecutionAttemptRuntimeRole),("outbox",OutboxRuntimeRole),("dispatch",LocalDispatchRuntimeRole),("external",ExternalActionRuntimeRole),("broker",CredentialActionRuntimeRole),("project-admin",ProjectAdminRuntimeRole),("membership-admin",MembershipAdminRuntimeRole),("application-admin",ApplicationAdminRuntimeRole),
         ):
             role="uai_ci_"+name
             password=secrets.token_hex(24)
@@ -473,7 +473,7 @@ class RealPostgresTests(unittest.TestCase):
                 ("semantic",SemanticRuntimeRole),("intent",TaskIntentRuntimeRole),
                 ("registry",RegistryRuntimeRole),("execution",ExecutionAdmissionRuntimeRole),
                 ("attempt",ExecutionAttemptRuntimeRole),("dispatch",LocalDispatchRuntimeRole),
-                ("outbox",OutboxRuntimeRole),("broker",CredentialActionRuntimeRole),("project-admin",ProjectAdminRuntimeRole),("membership-admin",MembershipAdminRuntimeRole)):
+                ("outbox",OutboxRuntimeRole),("broker",CredentialActionRuntimeRole),("project-admin",ProjectAdminRuntimeRole),("membership-admin",MembershipAdminRuntimeRole),("application-admin",ApplicationAdminRuntimeRole)):
             runtime=roles[name]
             self.assertTrue(profile(runtime,runtime.target.role,runtime_only=True).verify_runtime()["verified"])
         from platform_core.postgres_runtime_role import RuntimeRoleError
@@ -781,6 +781,8 @@ class RealPostgresTests(unittest.TestCase):
                 asyncio.run(verify_project_admin(self,database,dsn,roles,role_dsns))
                 from native_membership_admin_fixture import verify_membership_admin
                 asyncio.run(verify_membership_admin(self,database,dsn,roles,role_dsns))
+                from native_application_admin_fixture import verify_application_admin
+                asyncio.run(verify_application_admin(self,database,dsn,roles,role_dsns))
 
     async def _native_remote_mcp_checks(self,database,roles,writer,reviewer):
         import json
