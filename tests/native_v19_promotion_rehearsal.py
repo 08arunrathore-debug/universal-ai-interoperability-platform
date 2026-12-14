@@ -73,5 +73,6 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
     with test.assertRaisesRegex(RecoveryError,"prepared promotion cannot be archived"):
         _backup_candidate(database,root/"prepared-v19.enc",key,tools=tools,writers_fenced=True)
     from native_v19_connect_rehearsal import verify_connect
-    verify_connect(test,database,role_dsns,policy,approvals,result,keys,key,now,dsn)
+    digest=verify_connect(test,database,role_dsns,policy,approvals,result,keys,key,now,dsn)
     print("Native v19 signed promotion: atomic grant preparation, rollback, one-use receipt, historical fences and owner-only CONNECT verified")
+    return endpoint,digest
