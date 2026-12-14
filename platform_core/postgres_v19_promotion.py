@@ -146,6 +146,13 @@ def _check_receipt(conn,policy,approval_digest):
         WHERE n.nspname=%s AND c.relkind IN ('r','p','v','m','f','S')""",(_NAMESPACE,)).fetchall()
     if owner!=(True,True) or relations!=[("prepared","r",True,True)]:
         raise RecoveryError("promotion receipt inventory or ACL mismatch")
+    if conn.execute("""SELECT 1 FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) acl
+        WHERE n.nspname=%s AND a.attnum>0 AND acl.grantee<>c.relowner LIMIT 1""",
+        (_NAMESPACE,)).fetchone():
+        raise RecoveryError("promotion receipt column ACL mismatch")
     rows=conn.execute("""SELECT policy_digest,approval_digest,challenge,release_receipt
         FROM uai_recovery_promotion.prepared""").fetchall()
     if rows!=[(policy.fingerprint(),approval_digest,policy.challenge,policy.release_receipt)]:
