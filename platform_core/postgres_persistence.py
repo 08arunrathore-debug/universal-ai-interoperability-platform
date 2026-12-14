@@ -121,11 +121,15 @@ class SchemaMigrator:
                         raise MigrationConflict("migration relation missing")
         return len(rows)
 
+    def _read_ledger(self,conn):
+        # Preserve the default v18 ledger contract for existing callers.
+        return self._ledger(conn,target_version=19) if self.target_version==19 else self._ledger(conn)
+
     def status(self):
         """Inspect version and pending steps without writing or acquiring locks."""
         try:
             with self.database.transaction(read_only=True) as conn:
-                version=self._ledger(conn,target_version=self.target_version) or 0
+                version=self._read_ledger(conn) or 0
                 return {"version":version,"target_version":len(self._chain),
                         "pending":[m.version for m in self._chain[version:]]}
         except PersistenceError:
@@ -158,7 +162,7 @@ class SchemaMigrator:
     def _apply(self,conn,expected_version):
         """Shared migration body; caller owns transaction and commit policy."""
         conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(%s)",(LOCK_KEY,))
-        observed=self._ledger(conn,target_version=self.target_version)
+        observed=self._read_ledger(conn)
         version=observed or 0
         if version!=expected_version:
             raise MigrationConflict("schema version changed")
@@ -180,7 +184,7 @@ class SchemaMigrator:
                          (migration.version,migration.digest))
         conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_persistence FROM PUBLIC")
         conn.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA uai_persistence FROM PUBLIC")
-        if self._ledger(conn,target_version=self.target_version)!=len(self._chain):
+        if self._read_ledger(conn)!=len(self._chain):
             raise MigrationConflict("migration verification failed")
         return version
 
@@ -199,6 +203,7 @@ class SchemaMigrator:
         for schema in ("uai_recovery_hold","uai_recovery_fence"):
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
                 raise MigrationConflict("v19 upgrade refuses recovery sidecars")
+        conn.execute("SET LOCAL row_security = off")
         if version and conn.execute(
                 "SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
                 ("recovery.quarantined",)).fetchone():
