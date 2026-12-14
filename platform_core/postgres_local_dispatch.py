@@ -16,6 +16,7 @@ from .postgres_execution_attempts import PostgresExecutionAttempts, _claim, _clo
 from .postgres_execution_admission import _TASK, _audit
 from .postgres_knowledge_authorization import _subject
 from .model_gateway import LocalModelTarget, LiteLLMLocalClient, GatewayUnavailable
+from .postgres_token_accounting_candidate import insert_usage, usage_record
 
 _PROFILE="local-text-v1"
 _CAPABILITY="text.generate"
@@ -48,17 +49,29 @@ def _response(result,limit):
             or any(type(v) is not int or not 0<=v<=10**9 for v in usage.values())
             or usage["completion_tokens"]>limit):
         raise GatewayUnavailable("Invalid or missing local model usage")
-    return body,usage["completion_tokens"]
+    return body,usage["prompt_tokens"],usage["completion_tokens"]
 
 
 class PostgresLocalDispatch:
-    def __init__(self,database,*,client=None):
+    def __init__(self,database,*,client=None,accounting_version=18):
+        if type(accounting_version) is not int or accounting_version not in (18,19):
+            raise ValueError("explicit reviewed accounting version required")
+        self._accounting_version=accounting_version
         self._attempts=PostgresExecutionAttempts(database)
         self._tx=self._attempts._tx
         self._client=client if client is not None else LiteLLMLocalClient()
         self._slot=asyncio.Semaphore(1)
 
     def _prepare(self,conn,worker,project,task_id,claim_id):
+        if self._accounting_version==19:
+            # No provider call if the opt-in ledger or required append grant is
+            # absent. The owner verifies its exact migration digest separately.
+            row=conn.execute("""SELECT pg_catalog.has_table_privilege(
+                current_user,pg_catalog.to_regclass('uai_persistence.execution_token_usage'),'INSERT'),
+                pg_catalog.has_table_privilege(
+                current_user,pg_catalog.to_regclass('uai_persistence.execution_token_usage'),'SELECT')""").fetchone()
+            if row!=(True,True):
+                raise Conflict("v19 token accounting unavailable")
         authorize_project(conn,worker,project,operation="task.local_dispatch.run")
         state=self._attempts._worker(conn,worker,project,task_id,claim_id)
         key,claim,item,attempt,deadline,now=state
@@ -182,14 +195,14 @@ class PostgresLocalDispatch:
                     result=await self._client.complete(target,messages,tokens)
             except TimeoutError:
                 raise GatewayUnavailable("Local dispatch timed out; inspect claim") from None
-            text,reported=_response(result,tokens)
+            text,prompt_tokens,reported=_response(result,tokens)
             # Finish must revalidate dispatch consent and the same source/model
             # state in the exact transaction that persists the result.
-            return await _db_call(self._finish,worker,project,task_id,claim_id,dispatch_binding,record,text,reported)
+            return await _db_call(self._finish,worker,project,task_id,claim_id,dispatch_binding,record,text,prompt_tokens,reported)
 
-    def _finish(self,worker,project,task_id,claim_id,binding,record,text,tokens):
+    def _finish(self,worker,project,task_id,claim_id,binding,record,text,prompt_tokens,tokens):
         with self._tx(read_only=False) as conn:
-            state,*_=self._validate(conn,worker,project,task_id,claim_id,binding)
+            state,target,_,_,actual=self._validate(conn,worker,project,task_id,claim_id,binding)
             key,claim,_,attempt,deadline,_=state
             if attempt is None or attempt!=record or tokens>claim["tokens"]:
                 raise Conflict("attempt or reservation changed")
@@ -199,4 +212,13 @@ class PostgresLocalDispatch:
                 raise Conflict("attempt deadline elapsed")
             response=self._attempts._terminal(conn,key,task_id,claim,attempt,worker.user_id,"completed",now,
                 result=text,tokens=tokens)
+            if self._accounting_version==19:
+                # Both terminal outcome (including its audit/outbox effects)
+                # and execution-bound provider usage commit or roll back together.
+                usage=usage_record(tenant_id=key[0],project_id=key[1],task_id=task_id,
+                    claim_id=claim_id,attempt_id=attempt["attempt_id"],
+                    outcome_binding=response["outcome_binding"],dispatch_binding=actual,
+                    target=target,prompt_tokens=prompt_tokens,completion_tokens=tokens,
+                    reserved_tokens=claim["tokens"])
+                insert_usage(conn,usage)
         return dict(response,execution_profile=_PROFILE,billing_status="not_accounted")

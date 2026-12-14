@@ -1,7 +1,7 @@
 """v19 usage ledger: explicit isolated migration, not the default runtime schema.
 
-No runtime API imports this module. Activation requires a reviewed migration,
-role inventory, recovery/backup contract and local dispatch integration.
+The opt-in v19 local dispatch service uses this append-only contract.
+Default native listener activation remains separately gated.
 """
 import hashlib
 import json
@@ -43,8 +43,8 @@ def usage_record(*, tenant_id, project_id, task_id, claim_id, attempt_id,
 def insert_usage(conn, record):
     """Append in the caller's existing terminal-result transaction.
 
-    The candidate is not installed by the runtime. Future callers must derive
-    the record from the freshly revalidated local dispatch and actual response.
+    Callers must derive the record from the freshly revalidated local
+    dispatch and actual response.
     No independent commit, update, retry, historical backfill or refund.
     """
     if type(record) is not dict or set(record) != set(_FIELDS) | {"usage_binding"}:

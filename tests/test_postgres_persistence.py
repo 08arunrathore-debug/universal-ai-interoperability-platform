@@ -762,7 +762,7 @@ class RealPostgresTests(unittest.TestCase):
             verify_token_accounting_candidate(self,database,roles)
             if not live and os.environ.get("GITHUB_ACTIONS") == "true":
                 from native_v19_backup_rehearsal import verify_v19_archive_rehearsal
-                verify_v19_archive_rehearsal(self,database,dsn)
+                verify_v19_archive_rehearsal(self,database,dsn,role_dsns["dispatch"])
             if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
                 from native_supervised_task_fixture import verify_supervised_task
                 asyncio.run(verify_supervised_task(self,database,dsn,roles,role_dsns,writer,reviewer,worker))
