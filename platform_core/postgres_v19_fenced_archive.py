@@ -58,8 +58,9 @@ def _assert_manifest(actual, expected):
 def _capture(database, platform_key, fence_key, *, held, max_rows):
     with database.transaction(read_only=True) as conn:
         _check_isolated_connection(conn,conn.info.server_version//10000,require_empty=False)
-        if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_promotion",)).fetchone()!=(None,):
-            raise RecoveryError("prepared promotion cannot be archived by this format")
+        for sidecar in ("uai_recovery_promotion","uai_recovery_activation"):
+            if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(sidecar,)).fetchone()!=(None,):
+                raise RecoveryError("prepared promotion cannot be archived by this format")
         return _snapshot(conn,platform_key,fence_key,held=held,max_rows=max_rows)
 
 
