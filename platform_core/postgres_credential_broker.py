@@ -87,14 +87,27 @@ def _public(key,item):
 class ConnectorCredentialAdmin:
     """Trusted migration owner; explicit CAS rotation and disable."""
 
-    def __init__(self,database,providers):
+    def __init__(self,database,providers,*,schema_version=None):
+        if schema_version is not None and (type(schema_version) is not int or schema_version!=19):
+            raise ValueError("explicit reviewed v19 admin schema required")
+        self._schema_version=schema_version
         self._tx=PostgresContextStore(database)._transaction
         self._providers=_providers(providers)
 
     def _scope(self,conn,tenant,project,*,active=True):
         for value in (tenant,project):
             _identifier(value,"scope")
-        if SchemaMigrator._ledger(conn) not in (17,18):
+        if self._schema_version==19:
+            from .postgres_v19_recovery_candidate import _verify_candidate_schema
+            _verify_candidate_schema(conn)
+            conn.execute("SET LOCAL row_security = off")
+            for sidecar in ("uai_recovery_hold","uai_recovery_fence"):
+                if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(sidecar,)).fetchone()!=(None,):
+                    raise PersistenceError("v19 recovery activation not authorized")
+            if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                    ("recovery.quarantined",)).fetchone():
+                raise PersistenceError("v19 recovery activation not authorized")
+        elif SchemaMigrator._ledger(conn) not in (17,18):
             raise PersistenceError("version-17 or version-18 credential schema required")
         key=(tenant,project)
         if not conn.execute("SELECT 1 FROM uai_persistence.projects WHERE "+_SCOPE,key).fetchone():
