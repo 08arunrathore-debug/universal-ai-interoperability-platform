@@ -152,8 +152,8 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                     test.assertEqual(response.status_code,status,response.text)
                     return response.json()
                 test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
-                sample=await probe(Target("document-governance",listener.getsockname()[1],root/"ca.pem"))
-                test.assertEqual(sample.status,"ready")
+                health_sample=await probe(Target("document-governance",listener.getsockname()[1],root/"ca.pem"))
+                test.assertEqual(health_sample.status,"ready")
                 label=path+"/document-labels/context/"+cid
                 body={"classification":2,"expected_revision":0}
                 test.assertEqual((await call("GET",label,"admin",200))["revision"],0)
