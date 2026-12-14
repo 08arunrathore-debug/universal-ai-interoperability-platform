@@ -469,3 +469,18 @@ class ProjectAdminRuntimeRole(ContextRuntimeRole):
         tables.update({name:("SELECT","INSERT") for name in ("projects","memberships","project_access_policies")})
         tables["audit_events"]=("INSERT",)
         return tables,sequence
+
+
+class MembershipAdminRuntimeRole(ContextRuntimeRole):
+    """Version-18 membership lifecycle; no project, policy or identity writes."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 membership administration inventory required")
+        tables,sequence=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("projects","principal_attributes",
+            "principal_suspensions","project_retention","project_access_policies")})
+        tables["memberships"]=("SELECT","INSERT","UPDATE","DELETE")
+        tables["audit_events"]=("SELECT","INSERT")
+        return tables,sequence
