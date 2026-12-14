@@ -218,3 +218,5 @@ Native supervised external action service (partial): [separate human reference-o
 Native supervised event delivery (partial): [dedicated mTLS outbox listener and private one-shot durable consumer](phase3-native-supervised-events.md). No automatic polling, production activation or broker fanout.
 
 Native supervised MCP (partial): [separate TLS human and mTLS worker Streamable HTTP services, pinned local embedding configuration, Starlette readiness and SDK acceptance](phase3-native-supervised-mcp.md). Production and independent external AI host acceptance remain open.
+
+Native operational monitoring (partial): [private nine-listener readiness aggregation, durable sample metrics, threshold transitions and opt-in local timer](phase3-native-operational-monitoring.md). No external alerts, production activation or automatic remediation.

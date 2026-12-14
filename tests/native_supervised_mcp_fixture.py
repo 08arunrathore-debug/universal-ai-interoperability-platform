@@ -18,6 +18,7 @@ from psycopg.conninfo import conninfo_to_dict
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.context_store import ContextStore, Principal
 from platform_core.native_mcp_service import load_config, prepare
+from platform_core.native_health_monitor import Target, probe
 from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
 from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
@@ -89,6 +90,10 @@ async def verify_supervised_mcp(test,database,dsn,role_dsns,writer):
             test.assertFalse(result.isError,result.content)
             return result.structuredContent
         async with _serve(human,hs),_serve(service,ws):
+            hp=Target("mcp-human",hs.getsockname()[1],root/"ca.pem")
+            wp=Target("mcp-worker",ws.getsockname()[1],root/"ca.pem",root/"client.pem",root/"client.key")
+            test.assertEqual((await probe(hp)).status,"ready")
+            test.assertEqual((await probe(wp)).status,"ready")
             async with client(hs,"human") as h,client(ws,"worker","client") as w:
                 test.assertEqual((await h.get("/readyz")).json(),{"status":"ready"})
                 test.assertEqual((await w.get("/readyz")).json(),{"status":"ready"})
@@ -116,6 +121,8 @@ async def verify_supervised_mcp(test,database,dsn,role_dsns,writer):
                         test.assertTrue(denied.isError)
                 registry.set_enabled(fingerprint,False)
                 test.assertEqual((await w.get("/readyz")).status_code,401)
+                test.assertEqual((await probe(wp)).status,"denied")
+                test.assertEqual((await probe(hp)).status,"ready")
             async with client(ws,"worker","unregistered") as unknown:
                 test.assertEqual((await unknown.get("/readyz")).status_code,401)
             async with client(ws,"worker") as anonymous:
