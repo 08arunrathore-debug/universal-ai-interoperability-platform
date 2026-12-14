@@ -499,3 +499,19 @@ class ApplicationAdminRuntimeRole(ContextRuntimeRole):
         tables["applications"]=("SELECT","INSERT","UPDATE")
         tables["audit_events"]=("SELECT","INSERT")
         return tables,sequence
+
+
+class IdentityAdminRuntimeRole(ContextRuntimeRole):
+    """Reviewed v18 one-way principal suspension and membership removal."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 identity administration inventory required")
+        tables,sequence=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("projects","principal_attributes",
+            "project_retention","project_access_policies")})
+        tables["principal_suspensions"]=("SELECT","INSERT")
+        tables["memberships"]=("SELECT","DELETE")
+        tables["audit_events"]=("INSERT",)
+        return tables,sequence
