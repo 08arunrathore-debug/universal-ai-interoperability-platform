@@ -131,7 +131,7 @@ class ApplicationStatusChange(BaseModel):
     expected_revision:StrictInt
 
 
-def create_postgres_application_admin_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_application_admin_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human application administration configuration required")
@@ -169,4 +169,7 @@ def create_postgres_application_admin_app(database,bindings,verifier,*,audit_sto
         return await call(authorization,"set_status",project,application,body.status,
             expected_status=body.expected_status,expected_revision=body.expected_revision)
 
+    if browser_port is not None:
+        from .native_application_console import install_application_console
+        install_application_console(app,principal_for,invoke,factory,database,browser_port)
     return app

@@ -240,3 +240,5 @@ Native document governance (partial): [revision-bound restrictive context/artifa
 Native historical DLP (partial): [current-policy context and native/unified knowledge retrieval, browse/search and history filtering](phase3-native-historical-dlp.md). Historical content is preserved; full corpus remediation, broader detection and remaining cross-service surfaces are separate.
 
 Native management dashboard (partial): [read-only private TLS browser inventory and governance visibility](phase3-native-management-dashboard.md). Mutation review, task/action/knowledge views, browser acceptance and operational monitoring remain open.
+
+Native application console (partial dashboard mutations): [dedicated same-origin application lifecycle review and confirmation](phase3-native-application-console.md). Other administrative and independently approved mutation workflows remain separate.

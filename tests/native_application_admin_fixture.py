@@ -79,14 +79,14 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("admin",actor),("limited",actor),("foreign",foreign),
+                for subject,p in (("admin",actor),("console",actor),("limited",actor),("foreign",foreign),
                                   ("viewer",Principal(tenant,"viewer")),("worker",worker))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access project.manage"+(" application.manage" if token!="limited" else ""),
+                "scope":"platform.access project.manage"+(" application.manage" if token!="limited" else "")+(" application.console.manage" if token=="console" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -120,7 +120,34 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await call("GET",path,"admin",200))["items"],[first])
                 def change(old,status):
                     return {"status":status,"expected_status":old["status"],"expected_revision":old["revision"]}
-                enabled=await call("PUT",item+"/status","admin",200,change(first,"enabled"))
+                origin=f"https://127.0.0.1:{listener.getsockname()[1]}"
+                headers={"Authorization":"Bearer console","Origin":origin}
+                console="/v1/application-console/projects/"+project+"/applications/"+ident
+                for route in ("/application-console","/application-console-assets/console.js","/application-console-assets/console.css"):
+                    response=await client.get(route)
+                    test.assertEqual(response.status_code,200)
+                    test.assertEqual(response.headers["cache-control"],"no-store")
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                test.assertEqual((await client.get("/application-console",headers={"Host":"untrusted.example"})).status_code,403)
+                test.assertEqual((await client.get(console)).status_code,401)
+                await call("GET",console,"admin",403)
+                reviewed=await call("GET",console,"console",200)
+                test.assertNotIn("name",reviewed)
+                test.assertEqual(reviewed["revision"],str(first["revision"]))
+                confirm={"status":"enabled","expected_status":"disabled","expected_revision":reviewed["revision"],"consent":True}
+                route=console+"/status"
+                test.assertEqual((await client.put(route,headers={"Authorization":"Bearer console"},json=confirm)).status_code,403)
+                test.assertEqual((await client.put(route,headers=headers|{"Origin":"https://untrusted.example"},json=confirm)).status_code,403)
+                test.assertEqual((await client.put(route,headers=headers|{"Authorization":"Bearer admin"},json=confirm)).status_code,403)
+                test.assertEqual((await client.put(route,headers=headers,json=confirm|{"consent":False})).status_code,422)
+                test.assertEqual((await client.put(route,headers=headers,json=confirm|{"expected_revision":first["revision"]})).status_code,422)
+                test.assertEqual((await client.put(route,headers=headers,json=confirm|{"tenant_id":foreign.tenant_id})).status_code,422)
+                test.assertEqual((await call("GET",item,"admin",200))["status"],"disabled")
+                response=await client.put(route,headers=headers,json=confirm)
+                test.assertEqual(response.status_code,200,response.text)
+                enabled=await call("GET",item,"admin",200)
+                test.assertEqual(response.json()["revision"],str(enabled["revision"]))
+                test.assertEqual((await client.put(route,headers=headers,json=confirm)).status_code,409)
                 test.assertEqual(enabled["connection_state"],"unverified")
                 namespace=KnowledgeNamespaceAdmin(database).provision(tenant,project,classification="internal",
                     application_id=ident,service_principal=worker.user_id)
@@ -128,7 +155,10 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
                 record=knowledge.publish(worker,project,namespace,"Fixture","Private source","application-lifecycle")
                 test.assertEqual(knowledge.get(worker,project,namespace,record["knowledge_id"]),record)
                 test.assertEqual(PostgresDiscovery(roles["ingest"]).applications(worker,project,service=True)["items"][0]["application_id"],ident)
-                disabled=await call("PUT",item+"/status","admin",200,change(enabled,"disabled"))
+                response=await client.put(route,headers=headers,json={"status":"disabled","expected_status":"enabled",
+                    "expected_revision":str(enabled["revision"]),"consent":True})
+                test.assertEqual(response.status_code,200,response.text)
+                disabled=await call("GET",item,"admin",200)
                 with test.assertRaises(AccessDenied):
                     knowledge.get(worker,project,namespace,record["knowledge_id"])
                 test.assertEqual(PostgresDiscovery(roles["ingest"]).applications(worker,project,service=True)["items"],[])
@@ -141,4 +171,4 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
         test.assertEqual(conn.execute("""SELECT operation FROM uai_persistence.audit_events
             WHERE tenant_id=%s AND project_id=%s AND resource_id=%s ORDER BY seq""",(tenant,project,ident)).fetchall(),
             [("application.register",),("application.enabled",),("application.disabled",),("application.enabled",)])
-    print("Native application admin: real TLS, disabled-by-default registration, revision CAS, private namespace revocation and audit rollback verified")
+    print("Native application admin: real TLS, browser console consent and origin boundary, revision CAS, private namespace revocation and audit rollback verified")
