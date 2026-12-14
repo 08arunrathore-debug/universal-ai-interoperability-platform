@@ -82,10 +82,11 @@ class NativeEndpoint:
 
 class _VerifiedRuntimeDatabase(PostgresDatabase):
     """Use the reviewed endpoint on every actual application transaction."""
-    def __init__(self,database,endpoint):
+    def __init__(self,database,endpoint,schema_version=18):
         self.target=database.target
         self._base=database
         self._endpoint=endpoint
+        self._schema_version=schema_version
 
     @contextmanager
     def transaction(self,*,read_only=False,migration=False):
@@ -97,20 +98,29 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
                 raise DeploymentError("runtime session identity mismatch")
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
                 raise DeploymentError("offline recovery hold")
+            if self._schema_version==19:
+                if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()!=(None,):
+                    raise DeploymentError("v19 recovery activation not authorized")
+                if conn.execute("SELECT pg_catalog.to_regclass(%s)",
+                        ("uai_persistence.execution_token_usage",)).fetchone() in (None,(None,)):
+                    raise DeploymentError("v19 usage ledger unavailable")
             yield conn
 
 
 class NativeDeployment:
     """Fixed role inventory for one listener; no owner credentials retained."""
-    def __init__(self,endpoint,databases):
+    def __init__(self,endpoint,databases,*,schema_version=18):
         if (type(endpoint) is not NativeEndpoint or type(databases) is not dict or not databases
                 or not set(databases)<=set(_PROFILES)
                 or any(not isinstance(db,PostgresDatabase) for db in databases.values())
                 or len({db.target.database for db in databases.values()})!=1
                 or len({db.target.role for db in databases.values()})!=len(databases)):
             raise ValueError("distinct native runtime targets and explicit endpoint required")
+        if type(schema_version) is not int or schema_version not in (18,19):
+            raise ValueError("reviewed native schema version required")
         self.endpoint=endpoint
-        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint)
+        self.schema_version=schema_version
+        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint,schema_version)
                                          for name,db in databases.items()})
 
     def runtime_database(self,profile):
@@ -130,7 +140,11 @@ class NativeDeployment:
                 self.endpoint.check(conn)
                 if conn.execute("SELECT session_user, current_user").fetchone()!=(owner.target.role,owner.target.role):
                     raise DeploymentError("owner session identity mismatch")
-                if SchemaMigrator._ledger(conn)!=18:
+                if self.schema_version==19:
+                    from .postgres_v19_recovery_candidate import _verify_candidate_schema
+                    _verify_candidate_schema(conn)
+                    conn.execute("SET LOCAL row_security = off")
+                elif SchemaMigrator._ledger(conn)!=18:
                     raise DeploymentError("reviewed migration ledger v18 required")
                 if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
                     raise DeploymentError("offline recovery hold")
@@ -139,13 +153,16 @@ class NativeDeployment:
                 fence=conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()
                 if not fence:
                     raise DeploymentError("recovery inventory unavailable")
+                if self.schema_version==19 and (quarantined or fence[0] is not None):
+                    raise DeploymentError("v19 recovery activation not authorized")
                 for name,db in self.databases.items():
                     if quarantined or fence[0] is not None:
                         from .postgres_recovery_release import _verify_release_gate
                         _verify_release_gate(conn,db.target.role)
-                    if _PROFILES[name](owner,db.target.role)._inspect(conn):
+                    profile=_PROFILES[name](owner,db.target.role)
+                    if (profile._inspect(conn,version=19) if self.schema_version==19 else profile._inspect(conn)):
                         raise DeploymentError("runtime privileges incomplete")
-            return {"verified":True,"schema_version":18,"profiles":sorted(self.databases)}
+            return {"verified":True,"schema_version":self.schema_version,"profiles":sorted(self.databases)}
         except PersistenceError:
             raise
         except Exception:
@@ -154,7 +171,11 @@ class NativeDeployment:
     def verify_runtime(self):
         """Fresh actual-role catalog and TLS checks, no migration owner needed."""
         for name,db in self.databases.items():
-            _PROFILES[name](db,db.target.role,runtime_only=True).verify_runtime(connection_check=self.endpoint.check)
+            profile=_PROFILES[name](db,db.target.role,runtime_only=True)
+            if self.schema_version==19:
+                profile.verify_runtime(connection_check=self.endpoint.check,schema_version=19)
+            else:
+                profile.verify_runtime(connection_check=self.endpoint.check)
         return {"verified":True,"profiles":sorted(self.databases)}
 
 

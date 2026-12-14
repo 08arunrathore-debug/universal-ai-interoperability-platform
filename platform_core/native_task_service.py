@@ -44,7 +44,8 @@ def prepare(config,*,worker):
     targets=tuple(deployment.runtime_database(name) for name in _TASK_PROFILES)
     # No local-client or model endpoint override exposed by this launcher.
     app=create_postgres_task_app(*targets,config.bindings,config.verifier,
-                                 audit_store=audit,workloads=registry,browser_port=None if worker else config.port)
+                                 audit_store=audit,workloads=registry,browser_port=None if worker else config.port,
+                                 accounting_version=config.schema_version)
     guard_native_listener(app,deployment,monitor_interval=config.monitor_interval)
     tls={}
     if worker:

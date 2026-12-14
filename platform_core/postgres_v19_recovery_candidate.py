@@ -1,7 +1,7 @@
 """Candidate v19 recovery inventory; not an active backup or release API.
 
-No public restore, deployment, or migration entry point accepts this version.
-The candidate can be rehearsed on isolated disposable databases.
+Explicit v19 migration and task deployment use the reviewed schema inventory.
+Recovery activation remains separately gated; no public restore or release API.
 """
 import hmac
 import re

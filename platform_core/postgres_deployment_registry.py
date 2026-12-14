@@ -75,7 +75,10 @@ def _audit(conn,key,operation,ident,revision):
 
 class DeploymentAdmin:
     """Trusted owner-only mutations, scoped CAS enablement and immutable descriptors."""
-    def __init__(self,database):
+    def __init__(self,database,*,schema_version=None):
+        if schema_version is not None and (type(schema_version) is not int or schema_version!=19):
+            raise ValueError("explicit reviewed v19 admin schema required")
+        self._schema_version=schema_version
         self._tx=PostgresContextStore(database)._transaction
 
     @contextmanager
@@ -84,7 +87,17 @@ class DeploymentAdmin:
         _identifier(project,"project")
         key=(tenant,project)
         with self._tx(read_only=False) as conn:
-            if SchemaMigrator._ledger(conn) not in (11,12,13,14,15,16,17,18):
+            if self._schema_version==19:
+                from .postgres_v19_recovery_candidate import _verify_candidate_schema
+                _verify_candidate_schema(conn)
+                conn.execute("SET LOCAL row_security = off")
+                for sidecar in ("uai_recovery_hold","uai_recovery_fence"):
+                    if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(sidecar,)).fetchone()!=(None,):
+                        raise PersistenceError("v19 recovery activation not authorized")
+                if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                        ("recovery.quarantined",)).fetchone():
+                    raise PersistenceError("v19 recovery activation not authorized")
+            elif SchemaMigrator._ledger(conn) not in (11,12,13,14,15,16,17,18):
                 raise PersistenceError("version-11 through version-18 registry schema required")
             if not conn.execute("SELECT 1 FROM uai_persistence.projects WHERE "+_SCOPE,key).fetchone():
                 raise NotFound("project unavailable")

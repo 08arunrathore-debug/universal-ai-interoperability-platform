@@ -40,7 +40,7 @@ class RuntimeRoleError(PersistenceError):
 
 
 class ContextRuntimeRole:
-    """Active v2-v18 grants and staged v19 inventory; deployment stays pinned to v18."""
+    """Active v2-v18 grants and explicitly selected v19 inventory."""
 
     def __init__(self, database, role, *, runtime_only=False):
         if not isinstance(database, PostgresDatabase):
@@ -175,8 +175,8 @@ class ContextRuntimeRole:
                 missing.append(("SEQUENCE", resource, privilege))
         return missing
 
-    def verify_runtime(self, *, connection_check=None):
-        """Inspect current v18 runtime grants without owner credentials or ledger reads.
+    def verify_runtime(self, *, connection_check=None, schema_version=18):
+        """Inspect explicitly selected v18/v19 runtime grants without owner credentials or ledger reads.
 
         The separate owner preflight checks migration digests and recovery release.
         The optional trusted connection check validates transport in the same
@@ -184,6 +184,8 @@ class ContextRuntimeRole:
         """
         if not self._runtime_only:
             raise RuntimeRoleError("self-inspection requires runtime-only profile")
+        if type(schema_version) is not int or schema_version not in (18,19):
+            raise ValueError("reviewed runtime schema version required")
         try:
             with self.database.transaction(read_only=True) as conn:
                 if conn.execute("SELECT session_user, current_user").fetchone() != (self.role, self.role):
@@ -192,15 +194,18 @@ class ContextRuntimeRole:
                     raise RuntimeRoleError("offline recovery hold")
                 if connection_check is not None:
                     connection_check(conn)
-                if self._inspect(conn,version=18):
+                if schema_version==19 and conn.execute(
+                        "SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()!=(None,):
+                    raise RuntimeRoleError("v19 recovery activation not authorized")
+                if self._inspect(conn,version=schema_version):
                     raise RuntimeRoleError("runtime privileges incomplete")
-            return {"verified":True,"schema_inventory_version":18}
+            return {"verified":True,"schema_inventory_version":schema_version}
         except PersistenceError:
             raise
         except Exception:
             raise RuntimeRoleError("runtime self-inspection failed") from None
 
-    def configure(self, *, execute=False):
+    def configure(self, *, execute=False, schema_version=None):
         """Inspect by default; explicit grants commit atomically or fail closed.
 
         No role creation, revocation, credential management or automatic retry.
@@ -210,6 +215,8 @@ class ContextRuntimeRole:
             raise RuntimeRoleError("runtime-only profile cannot configure grants")
         if type(execute) is not bool:
             raise ValueError("explicit execute flag required")
+        if schema_version is not None and (type(schema_version) is not int or schema_version!=19):
+            raise ValueError("only explicit v19 grant inventory supported")
         try:
             with self.database.transaction(read_only=not execute, migration=execute) as conn:
                 if execute:
@@ -226,13 +233,23 @@ class ContextRuntimeRole:
                         _verify_release_gate(conn, self.role)
                     except Exception:
                         raise RuntimeRoleError("quarantined restore cannot receive runtime grants without a verified release gate") from None
-                missing = self._inspect(conn)
+                if schema_version==19:
+                    from .postgres_v19_recovery_candidate import _verify_candidate_schema
+                    _verify_candidate_schema(conn)
+                    conn.execute("SET LOCAL row_security = off")
+                    for sidecar in ("uai_recovery_hold","uai_recovery_fence"):
+                        if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(sidecar,)).fetchone()!=(None,):
+                            raise RuntimeRoleError("v19 recovery activation not authorized")
+                    if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                            ("recovery.quarantined",)).fetchone():
+                        raise RuntimeRoleError("v19 recovery activation not authorized")
+                missing = self._inspect(conn,version=19) if schema_version==19 else self._inspect(conn)
                 if execute:
                     # PostgresTarget validates the role against a strict identifier grammar.
                     role = '"' + self.role + '"'
                     for kind, resource, privilege in missing:
                         conn.execute(f"GRANT {privilege} ON {kind} {resource} TO {role}")
-                    if self._inspect(conn):
+                    if (self._inspect(conn,version=19) if schema_version==19 else self._inspect(conn)):
                         raise RuntimeRoleError("runtime grants incomplete")
             return {"role": self.role, "executed": execute, "grants": missing,
                     "verified": execute or not missing}
