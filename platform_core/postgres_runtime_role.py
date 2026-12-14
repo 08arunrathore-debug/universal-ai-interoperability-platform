@@ -484,3 +484,18 @@ class MembershipAdminRuntimeRole(ContextRuntimeRole):
         tables["memberships"]=("SELECT","INSERT","UPDATE","DELETE")
         tables["audit_events"]=("SELECT","INSERT")
         return tables,sequence
+
+
+class ApplicationAdminRuntimeRole(ContextRuntimeRole):
+    """Reviewed v18 application inventory only, no identity or namespace mutation."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 application administration inventory required")
+        tables,sequence=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("projects","memberships","principal_attributes",
+            "principal_suspensions","project_retention","project_access_policies","project_dlp_policies")})
+        tables["applications"]=("SELECT","INSERT","UPDATE")
+        tables["audit_events"]=("SELECT","INSERT")
+        return tables,sequence
