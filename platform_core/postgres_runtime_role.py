@@ -530,3 +530,14 @@ class PolicyAdminRuntimeRole(ContextRuntimeRole):
         tables["project_access_policies"]=("SELECT","INSERT","UPDATE")
         tables["audit_events"]=("INSERT",)
         return tables,sequence
+
+
+class PolicyExpansionRuntimeRole(PolicyAdminRuntimeRole):
+    """Reviewed v18 policy expansion and append-only proposal evidence."""
+
+    def _profile(self, version):
+        tables,sequence=super()._profile(version)
+        tables["audit_events"]=("SELECT","INSERT")
+        # Only existing configured policies may be expanded.
+        tables["project_access_policies"]=("SELECT","UPDATE")
+        return tables,sequence
