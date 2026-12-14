@@ -72,6 +72,7 @@ class ServiceConfig:
     monitor_interval:int
     client_ca:Path | None=None
     embedding:tuple | None=None
+    schema_version:int=18
 
 
 def load_config(path):
@@ -83,8 +84,14 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
         fields=_FIELDS | ({"client_ca"} if workload else set()) | ({"embedding"} if mcp else set())
+        # Only the native task launcher opts into v19 in this release.
+        if task and type(obj) is dict and "schema_version" in obj:
+            fields=fields|{"schema_version"}
         if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
             raise ValueError("unsupported configuration")
+        schema_version=obj.get("schema_version",18)
+        if type(schema_version) is not int or schema_version not in (18,19):
+            raise ValueError("reviewed task schema version required")
         if type(obj["port"]) is not int or not 1024<=obj["port"]<=65535:
             raise ValueError("unprivileged port required")
         if type(obj["monitor_interval"]) is not int or not 5<=obj["monitor_interval"]<=300:
@@ -165,7 +172,7 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
             binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
             binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
-            paths[5] if workload else None,embedding)
+            paths[5] if workload else None,embedding,schema_version)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 
@@ -187,7 +194,7 @@ def build_deployment(config):
                 sslrootcert=str(config.db_ca),gssencmode="disable",connect_timeout=5,
                 application_name="uaip-native-workload" if config.client_ca else "uaip-native-content",autocommit=True)
         databases[name]=PostgresDatabase(target,connect)
-    return NativeDeployment(config.endpoint,databases)
+    return NativeDeployment(config.endpoint,databases,schema_version=config.schema_version)
 
 
 def _check_server_certificate(config):
