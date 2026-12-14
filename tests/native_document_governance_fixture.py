@@ -15,7 +15,10 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.content_policy import ContentRejected
-from platform_core.context_store import AccessDenied, Principal
+from platform_core.context_store import AccessDenied, NotFound, Principal
+from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
+from platform_core.postgres_knowledge_store import PostgresKnowledgeStore
+from platform_core.postgres_knowledge_promotion import PostgresKnowledgePromotion
 from platform_core.native_document_governance_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
 from platform_core.postgres_context_store import PostgresContextStore
@@ -62,6 +65,24 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
     # Clearly synthetic payment-card test vector; no real personal data.
     sample="Test card 4111 1111 1111 1111"
     old_artifact=artifacts.publish(actor,project,"DLP fixture",sample.encode())
+    historical=contexts.publish(actor,project,"Governance historical fixture",sample)
+    repaired=contexts.publish(actor,project,"Governance clean fixture","Safe revision")
+    contexts.publish(actor,project,"Governance clean fixture",sample,context_id=repaired["context_id"],expected_version=1)
+    admin_ns=KnowledgeNamespaceAdmin(database)
+    namespace=admin_ns.provision(tenant,project,classification="internal")
+    admin_ns.set_grant(tenant,project,namespace,actor.user_id,"writer",expected_revision=0)
+    knowledge=PostgresKnowledgeStore(roles["knowledge"])
+    unified=PostgresKnowledgePromotion(roles["promotion"])
+    safe=knowledge.publish(actor,project,namespace,"Historical knowledge","Safe first revision","dlp-safe")
+    kid=safe["knowledge_id"]
+    knowledge.publish(actor,project,namespace,"Historical knowledge",sample,"dlp-unsafe",
+                      knowledge_id=kid,expected_version=1)
+    clean=knowledge.publish(actor,project,namespace,"Historical knowledge","Safe separate entry","dlp-clean")
+    recover=knowledge.publish(actor,project,namespace,"Historical knowledge",sample,"dlp-recover-1")
+    recovered=knowledge.publish(actor,project,namespace,"Historical knowledge","Safe latest","dlp-recover-2",
+                                knowledge_id=recover["knowledge_id"],expected_version=1)
+    test.assertEqual(contexts.get(actor,project,historical["context_id"]),historical)
+    test.assertEqual(knowledge.get(actor,project,namespace,kid)["content"],sample)
     contexts.get(low,project,cid,version=1)
     artifacts.get(low,project,aid)
     handoffs.get(low,project,hid)
@@ -173,6 +194,44 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                     artifacts.get(actor,project,old_artifact["artifact_id"])
                 with test.assertRaises(ContentRejected):
                     handoffs.create(actor,project,"DLP fixture",sample,[])
+                # Direct historical reads and matching metadata are denied;
+                # an unsafe latest revision never falls back to safe history.
+                for ident in (historical["context_id"],repaired["context_id"]):
+                    with test.assertRaises(NotFound):
+                        contexts.get(actor,project,ident)
+                test.assertEqual(contexts.get(actor,project,repaired["context_id"],version=1),repaired)
+                for items in (contexts.list_latest(actor,project),
+                              contexts.search(actor,project,"Governance"),
+                              contexts.list_latest_page(actor,project)["items"],
+                              contexts.search_page(actor,project,"Governance")["items"]):
+                    ids={x["context_id"] for x in items}
+                    test.assertNotIn(historical["context_id"],ids)
+                    test.assertNotIn(repaired["context_id"],ids)
+                    test.assertIn(cid,ids)
+                for reader in (knowledge,unified):
+                    with test.assertRaises(NotFound):
+                        reader.get(actor,project,namespace,kid)
+                    with test.assertRaises(NotFound):
+                        reader.get(actor,project,namespace,recover["knowledge_id"],version=1)
+                    test.assertEqual(reader.get(actor,project,namespace,kid,version=1),safe)
+                    test.assertEqual(reader.get(actor,project,namespace,recover["knowledge_id"]),recovered)
+                    history=reader.history(actor,project,namespace,kid)
+                    test.assertEqual([x["version"] for x in history["items"]],[1])
+                    history=reader.history(actor,project,namespace,recover["knowledge_id"])
+                    test.assertEqual([x["version"] for x in history["items"]],[2])
+                    for page in (reader.browse(actor,project,namespace,limit=1),
+                                 reader.search(actor,project,namespace,"Historical",limit=1)):
+                        test.assertEqual(len(page["items"]),1)
+                        test.assertNotEqual(page["items"][0]["knowledge_id"],kid)
+                        test.assertIsNotNone(page["next_cursor"])
+                    for page in (reader.browse(actor,project,namespace),
+                                 reader.search(actor,project,namespace,"Historical")):
+                        test.assertEqual({x["knowledge_id"] for x in page["items"]},
+                                         {clean["knowledge_id"],recovered["knowledge_id"]})
+                with database.transaction(read_only=True) as conn:
+                    test.assertEqual(conn.execute("""SELECT content FROM uai_persistence.context_revisions
+                        WHERE tenant_id=%s AND project_id=%s AND context_id=%s AND version=1""",
+                        (tenant,project,historical["context_id"])).fetchone(),(sample,))
     with database.transaction(read_only=True) as conn:
         test.assertEqual(conn.execute("""SELECT operation,count(*) FROM uai_persistence.audit_events
             WHERE tenant_id=%s AND project_id=%s AND operation LIKE 'policy.%%'

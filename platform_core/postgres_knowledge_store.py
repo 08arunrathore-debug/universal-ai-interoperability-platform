@@ -15,6 +15,7 @@ from .access_policy import _LEVELS
 from .content_policy import check_content
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, _identifier, _text, _verify_content
 from .postgres_authorization import authorize_project
+from .postgres_context_store import _read_dlp_mode, _checked_read, _SCAN_LIMIT
 from .postgres_knowledge_authorization import authorize_namespace, _subject
 from .postgres_persistence import PersistenceError, PostgresDatabase
 from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
@@ -98,7 +99,7 @@ def _dlp(conn, key, *values):
 
 def _visible_native(conn,principal,key,ns,query,limit,after):
     """Bounded batches; hidden source rows never become public cursors."""
-    sql=("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
+    sql=("SELECT "+_METADATA+", r.content FROM uai_persistence.knowledge_revisions r"
          " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s AND "
          +_LATEST+" AND "+LIVE_SQL)
     params=[*key,time.time()]
@@ -108,14 +109,21 @@ def _visible_native(conn,principal,key,ns,query,limit,after):
         params.extend((query,query))
     items=[]
     cursor=after or ""
+    personal_data=_read_dlp_mode(conn,key)
+    scanned=0
     while True:
         rows=conn.execute(sql+" AND r.knowledge_id>%s ORDER BY r.knowledge_id LIMIT %s",
                           (*params,cursor,64)).fetchall()
         for row in rows:
-            item=_metadata(row,ns)
+            scanned+=1
+            if scanned>_SCAN_LIMIT:
+                raise PersistenceError("knowledge discovery scan exceeds bound")
+            item=_metadata(row[:-1],ns)
             try:
+                _verify_content(row[-1],item["content_hash"],expected_type=str)
+                _checked_read(item["title"],row[-1],personal_data)
                 ensure_source(conn,principal,key,item["knowledge_id"],ns["classification"])
-            except NotFound:
+            except (NotFound,IntegrityError):
                 continue
             items.append(item)
             if len(items)>limit:
@@ -123,6 +131,35 @@ def _visible_native(conn,principal,key,ns,query,limit,after):
         if len(rows)<64:
             return items
         cursor=rows[-1][1]
+
+
+def _visible_history(conn,key,ns,knowledge_id,limit,after):
+    """Scan immutable revisions independently; never return hidden cursors."""
+    personal_data=_read_dlp_mode(conn,key)
+    cursor=after
+    items=[]
+    scanned=0
+    while True:
+        rows=conn.execute("SELECT "+_METADATA+", r.content FROM uai_persistence.knowledge_revisions r"
+            " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
+            " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
+            (*key,knowledge_id,cursor,32)).fetchall()
+        for row in rows:
+            scanned+=1
+            if scanned>_SCAN_LIMIT:
+                raise PersistenceError("knowledge history scan exceeds bound")
+            item=_metadata(row[:-1],ns)
+            try:
+                _verify_content(row[-1],item["content_hash"],expected_type=str)
+                _checked_read(item["title"],row[-1],personal_data)
+            except (NotFound,IntegrityError):
+                continue
+            items.append(item)
+            if len(items)>limit:
+                return {"items":items[:limit],"next_cursor":items[limit-1]["version"]}
+        if len(rows)<32:
+            return {"items":items,"next_cursor":None}
+        cursor=rows[-1][2]
 
 
 class PostgresKnowledgeStore:
@@ -233,6 +270,7 @@ class PostgresKnowledgeStore:
             if row is None:
                 raise NotFound("knowledge unavailable")
             result = _record(row,ns)
+            _checked_read(result["title"],result["content"],_read_dlp_mode(conn,key))
             provenance=ensure_source(conn,principal,key,knowledge_id,ns["classification"])
             if provenance is not None:
                 result["source"]=provenance
@@ -297,11 +335,7 @@ class PostgresKnowledgeStore:
                 + _SCOPE + " AND knowledge_id=%s",(*key,knowledge_id)).fetchone()
             if exists is None:
                 raise NotFound("knowledge unavailable")
-            rows = conn.execute("SELECT " + _METADATA + " FROM uai_persistence.knowledge_revisions r"
-                " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
-                " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
-                (*key,knowledge_id,after,limit+1)).fetchall()
-            result = _page(rows,ns,limit,"version")
+            result=_visible_history(conn,key,ns,knowledge_id,limit,after)
         return result
 
 

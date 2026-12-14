@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, _identifier, _text, _verify_content
 from .postgres_authorization import authorize_context, authorize_project, authorize_publication
+from .content_policy import check_content, ContentRejected
 from .postgres_persistence import PersistenceError, PostgresDatabase
 
 _COLUMNS = ("tenant_id", "project_id", "context_id", "version", "author",
@@ -36,6 +37,25 @@ _SEARCH = """(pg_catalog.strpos(pg_catalog.lower(r.summary),
         pg_catalog.lower(CAST(%s AS text) COLLATE "C"))>0 OR
     pg_catalog.strpos(pg_catalog.lower(r.content),
         pg_catalog.lower(CAST(%s AS text) COLLATE "C"))>0)"""
+
+
+_SCAN_LIMIT = 1024
+
+
+def _read_dlp_mode(conn,key):
+    row=conn.execute("""SELECT personal_data FROM uai_persistence.project_dlp_policies
+        WHERE tenant_id=%s AND project_id=%s""",key[:2]).fetchone()
+    if row is not None and (type(row[0]) is not int or row[0] not in (0,1)):
+        raise AccessDenied("content unavailable")
+    return bool(row and row[0])
+
+
+def _checked_read(summary,content,personal_data):
+    """Hide rejected historical bodies and metadata without revealing matches."""
+    try:
+        check_content(summary,content,personal_data=personal_data)
+    except (ContentRejected,ValueError,TypeError):
+        raise NotFound("content unavailable") from None
 
 
 def _version(value, *, allow_zero=False):
@@ -152,6 +172,8 @@ class PostgresContextStore:
             if row is None:
                 raise NotFound("context not found")
             result = _record(row, include_content=True)
+            _checked_read(result["summary"],result["content"],
+                          _read_dlp_mode(conn,(principal.tenant_id,project_id)))
         return result
 
     def _discover(self, principal, project_id, *, limit, after=None, query=None, paged):
@@ -163,22 +185,49 @@ class PostgresContextStore:
             _pg_text(query, "query", 256)
         with self._transaction(read_only=True) as conn:
             authorize_project(conn, principal, project_id, operation="context.read")
-            sql = ("SELECT " + _METADATA + " FROM uai_persistence.context_revisions r"
+            personal_data=_read_dlp_mode(conn,(principal.tenant_id,project_id))
+            sql = ("SELECT " + _METADATA + ", r.content FROM uai_persistence.context_revisions r"
                    " WHERE r.tenant_id=%s AND r.project_id=%s AND " + _VISIBLE
                    + " AND " + _LATEST)
             args = [principal.tenant_id, project_id, principal.user_id]
-            if after is not None:
-                sql += " AND r.context_id>%s"
-                args.append(after)
             if query is not None:
+                check_content(query,personal_data=personal_data)
                 sql += " AND " + _SEARCH
                 args.extend((query, query))
-            sql += " ORDER BY r.context_id" if paged else " ORDER BY r.created_at DESC,r.context_id"
-            args.append(limit + 1 if paged else limit)
-            rows = conn.execute(sql + " LIMIT %s", args).fetchall()
-            items = [_record(row) for row in rows[:limit]]
-            result = ({"items": items, "next_cursor": items[-1]["context_id"]
-                       if len(rows) > limit else None} if paged else items)
+            items=[]
+            scanned=0
+            anchor=after
+            wanted=limit+1 if paged else limit
+            while len(items)<wanted:
+                predicate=""
+                params=list(args)
+                if anchor is not None:
+                    if paged:
+                        predicate=" AND r.context_id>%s"
+                        params.append(anchor)
+                    else:
+                        predicate=" AND (r.created_at<%s OR (r.created_at=%s AND r.context_id>%s))"
+                        params.extend((anchor[0],anchor[0],anchor[1]))
+                order=" ORDER BY r.context_id" if paged else " ORDER BY r.created_at DESC,r.context_id"
+                rows=conn.execute(sql+predicate+order+" LIMIT %s",(*params,32)).fetchall()
+                for row in rows:
+                    scanned+=1
+                    if scanned>_SCAN_LIMIT:
+                        raise PersistenceError("context discovery scan exceeds bound")
+                    try:
+                        record=_record(row,include_content=True)
+                        _checked_read(record["summary"],record["content"],personal_data)
+                    except (NotFound,IntegrityError):
+                        continue
+                    del record["content"]
+                    items.append(record)
+                    if len(items)>=wanted:
+                        break
+                if len(rows)<32 or len(items)>=wanted:
+                    break
+                anchor=rows[-1][2] if paged else (rows[-1][7],rows[-1][2])
+            result = ({"items":items[:limit],"next_cursor":items[limit-1]["context_id"]
+                       if len(items)>limit else None} if paged else items)
         return result
 
     def list_latest(self, principal, project_id, *, limit=100):

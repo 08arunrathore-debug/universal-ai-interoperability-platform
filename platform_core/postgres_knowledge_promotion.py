@@ -10,13 +10,14 @@ from uuid import uuid4
 
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier, _text
 from .content_policy import ContentRejected
+from .postgres_context_store import _read_dlp_mode, _checked_read
 from .postgres_authorization import authorize_project
 from .postgres_knowledge_retention import ensure_live, check_request_key, LIVE_SQL
 from .postgres_knowledge_sources import ensure_source
 from .postgres_knowledge_authorization import KnowledgeNamespaceAdmin, authorize_namespace, _subject, _audit, _revision
 from .postgres_knowledge_store import (
     PostgresKnowledgeStore, _digest, _dlp, _record, _SELECT, _version, _LEVELS,
-    _SCOPE, _METADATA, _LATEST, _MATCH, _metadata, _limit, _page, _visible_native,
+    _SCOPE, _METADATA, _LATEST, _MATCH, _metadata, _limit, _page, _visible_native, _visible_history,
 )
 
 
@@ -298,6 +299,7 @@ class PostgresKnowledgePromotion:
             if row is not None:
                 ensure_live(conn,key,knowledge_id)
                 result=_record(row,ns)
+                _checked_read(result["title"],result["content"],_read_dlp_mode(conn,key))
                 provenance=ensure_source(conn,principal,key,knowledge_id,ns["classification"])
                 if provenance is not None:
                     result["source"]=provenance
@@ -320,11 +322,7 @@ class PostgresKnowledgePromotion:
             if self._native_exists(conn,key,knowledge_id):
                 ensure_live(conn,key,knowledge_id)
                 ensure_source(conn,principal,key,knowledge_id,ns["classification"])
-                rows=conn.execute("SELECT "+_METADATA+" FROM uai_persistence.knowledge_revisions r"
-                    " WHERE r.tenant_id=%s AND r.project_id=%s AND r.namespace_id=%s"
-                    " AND r.knowledge_id=%s AND r.version>%s ORDER BY r.version LIMIT %s",
-                    (*key,knowledge_id,after,limit+1)).fetchall()
-                result=_page(rows,ns,limit,"version")
+                result=_visible_history(conn,key,ns,knowledge_id,limit,after)
             else:
                 record=self._approved_record(conn,key,knowledge_id,principal) if ns["kind"]=="shared" else None
                 if record is None:
