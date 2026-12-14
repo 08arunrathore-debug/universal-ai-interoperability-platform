@@ -210,3 +210,5 @@ Native deployment TLS acceptance (partial): required disposable PostgreSQL verif
 Native supervised human content service (partial): [fixed private TLS launcher, example systemd isolation and periodic fail-closed readiness](phase3-native-supervised-content.md). No live service activation, external monitoring or full production acceptance.
 
 Native supervised workload service (partial): [fixed knowledge/promotion/ingestion runtime roles, TLS 1.3 client certificates, mapped readiness and required real TLS fixture](phase3-native-supervised-workload.md). Production activation and remaining service launchers remain open.
+
+Native supervised task service (partial): [separate human approval and mTLS worker launchers, fixed task runtime roles, readiness and required real TLS lifecycle fixture](phase3-native-supervised-task.md). Live production operations and remaining broker/outbox/MCP launchers remain open.
