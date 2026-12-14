@@ -282,3 +282,5 @@ Native v19 service compatibility: [explicit version selection across fixed nativ
 Native v19 recovered runtime promotion (first stage): [independently signed, manifest-bound offline object grant preparation and one-use receipt](phase3-native-v19-recovery-promotion.md). CONNECT and recovered listener activation remain disabled; promotion-aware archival and fresh-project runtime acceptance remain pending.
 
 Native v19 recovered runtime connection activation: [separately signed CONNECT, exact activation receipt, profile-bound runtime gate and disposable fresh context acceptance](phase3-native-v19-recovery-connect.md). Historical fences remain permanent. Full fresh-project lifecycle, promotion-aware backup/re-quarantine and production acceptance remain pending.
+
+Native v19 recovered fresh-project lifecycle: [explicit scoped owner provisioning, project creation, knowledge retention, supervised TLS task and FinOps browser acceptance](phase3-native-v19-recovered-lifecycle.md). Historical scopes remain fenced; promotion-aware backup/re-quarantine, remaining recovered provisioning and full governance acceptance remain pending.
