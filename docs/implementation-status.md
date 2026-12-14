@@ -276,3 +276,5 @@ Native v19 task activation: [explicit task-listener schema selection, version-ma
 Native v19 model-level FinOps: [provider-reported prompt/completion totals, pinned model grouping and explicit accounting coverage](phase3-native-v19-model-finops.md). Human-only read-only reporting; provider billing reconciliation and remaining deployment compatibility remain pending.
 
 Native v19 billing reconciliation: [read-only execution-bound comparison with independently reviewed tariff and invoice evidence](phase3-native-v19-billing-reconciliation.md). Exact currency arithmetic and discrepancy coverage implemented; provider-native invoice authentication/import and durable settlement remain pending. No paid inference or live provider billing enabled.
+
+Native v19 service compatibility: [explicit version selection across fixed native listeners, remaining knowledge/credential owner administration and disposable all-profile TLS acceptance](phase3-native-v19-service-compatibility.md). Default v18 preserved; recovered v19 runtime promotion and complete governance v19 browser lifecycle acceptance remain gated.
