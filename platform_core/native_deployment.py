@@ -4,6 +4,8 @@ Owner inspection is a separate operator action, never a listener dependency.
 No migrations, role grants, credentials, service activation or public bind.
 """
 import asyncio
+import logging
+import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import re
@@ -155,6 +157,39 @@ class NativeDeployment:
         return {"verified":True,"profiles":sorted(self.databases)}
 
 
+_LOG=logging.getLogger("uaip.native.readiness")
+
+
+def _close_readiness(state):
+    if state["ready"]:
+        state["ready"]=False
+        _LOG.warning("native readiness lost; controlled restart required")
+
+
+def _fresh(state):
+    if state["interval"] is not None and state["ready"]:
+        if time.monotonic()-state["checked"]>state["interval"]+state["deadline"]:
+            _close_readiness(state)
+    return state["ready"]
+
+
+async def _monitor(state,deployment):
+    """One bounded read-only probe at a time; failure never auto-reopens."""
+    while _fresh(state):
+        await asyncio.sleep(state["interval"])
+        if not _fresh(state):
+            return
+        async with state["lock"]:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(deployment.verify_runtime),
+                                       timeout=state["deadline"])
+            except Exception:
+                _close_readiness(state)
+                return
+            if state["ready"]:
+                state["checked"]=time.monotonic()
+
+
 class _ReadinessGate:
     def __init__(self,app,state,deployment):
         self.app,self.state,self.deployment=app,state,deployment
@@ -164,24 +199,24 @@ class _ReadinessGate:
             return await self.app(scope,receive,send)
         if scope["path"]=="/readyz" and scope["method"]=="GET":
             # Private health probe only; no database names, roles or errors.
-            if self.state["ready"]:
+            if _fresh(self.state) and self.state["interval"] is None:
                 async with self.state["lock"]:
                     if self.state["ready"]:
                         try:
                             await asyncio.to_thread(self.deployment.verify_runtime)
                         except Exception:
-                            self.state["ready"]=False
-            ready=self.state["ready"]
+                            _close_readiness(self.state)
+            ready=_fresh(self.state)
             response=JSONResponse({"status":"ready" if ready else "not-ready"},
                 status_code=200 if ready else 503,headers={"Cache-Control":"no-store"})
             return await response(scope,receive,send)
-        if not self.state["ready"]:
+        if not _fresh(self.state):
             return await JSONResponse({"detail":"Service not ready"},status_code=503,
                 headers={"Cache-Control":"no-store"})(scope,receive,send)
         return await self.app(scope,receive,send)
 
 
-def guard_native_listener(app,deployment):
+def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=30):
     """Install before serving; operator must separately run owner preflight.
 
     Readiness failure latches the listener closed until controlled restart.
@@ -191,7 +226,11 @@ def guard_native_listener(app,deployment):
     if (not isinstance(app,FastAPI) or type(deployment) is not NativeDeployment
             or getattr(app.state,"native_deployment_guard",False)):
         raise ValueError("one explicit native deployment guard required")
-    state={"ready":False,"lock":None}
+    if (monitor_interval is not None and (type(monitor_interval) is not int or not 1<=monitor_interval<=300)
+            or type(probe_deadline) is not int or not 1<=probe_deadline<=60):
+        raise ValueError("bounded readiness timing required")
+    state={"ready":False,"lock":None,"interval":monitor_interval,
+           "deadline":probe_deadline,"checked":0.0}
     previous=app.router.lifespan_context
 
     @asynccontextmanager
@@ -199,15 +238,23 @@ def guard_native_listener(app,deployment):
         state["ready"]=False
         state["lock"]=asyncio.Lock()
         try:
-            await asyncio.to_thread(deployment.verify_runtime)
+            await asyncio.wait_for(asyncio.to_thread(deployment.verify_runtime),timeout=probe_deadline)
         except Exception:
             raise DeploymentError("native startup preflight failed") from None
         async with previous(application) as value:
+            state["checked"]=time.monotonic()
             state["ready"]=True
+            task=asyncio.create_task(_monitor(state,deployment)) if monitor_interval is not None else None
             try:
                 yield value
             finally:
                 state["ready"]=False
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
 
     app.router.lifespan_context=lifespan
     app.add_middleware(_ReadinessGate,state=state,deployment=deployment)

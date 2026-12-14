@@ -1,0 +1,187 @@
+"""Explicitly provisioned private native human context/document service.
+
+No owner credentials, migrations, workload routes or automatic activation.
+Only a trusted operator may supply the private configuration and secrets.
+"""
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import ssl
+from urllib.parse import urlsplit
+
+import uvicorn
+from cryptography import x509
+
+from .context_store import ContextStore, Principal
+from .identity_cli import _existing_private_path
+from .native_deployment import NativeDeployment, NativeEndpoint, DeploymentError, guard_native_listener
+from .postgres_api import NativeHumanBindings, create_postgres_app
+from .postgres_persistence import PostgresDatabase, PostgresTarget
+from .token_verifier import IntrospectionConfig, TokenVerifier
+
+_FIELDS=frozenset(("version","port","database","host","db_port","db_ca","roles",
+    "issuer","introspection_endpoint","client_id","client_secret_file","audience",
+    "identities","certificate","key","audit_path","monitor_interval"))
+
+
+def _pairs(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key]=value
+    return result
+
+
+def _private(value):
+    if not isinstance(value,str) or not Path(value).is_absolute():
+        raise ValueError("absolute private path required")
+    return _existing_private_path(value)
+
+
+def _read(path,limit):
+    with path.open("rb") as stream:
+        value=stream.read(limit+1)
+    if not 1<=len(value)<=limit:
+        raise ValueError("private file exceeds bound")
+    return value
+
+
+def _secret(path):
+    value=_read(path,2048).decode("utf-8").removesuffix("\n")
+    if not value or any(ord(c)<32 or ord(c)==127 for c in value):
+        raise ValueError("invalid secret file")
+    return value
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    port:int
+    endpoint:NativeEndpoint
+    database:str
+    db_ca:Path
+    roles:tuple
+    verifier:TokenVerifier
+    bindings:NativeHumanBindings
+    certificate:Path
+    key:Path
+    audit_path:Path
+    monitor_interval:int
+
+
+def load_config(path):
+    try:
+        source=_private(str(path))
+        obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
+        if type(obj) is not dict or set(obj)!=_FIELDS or type(obj["version"]) is not int or obj["version"]!=1:
+            raise ValueError("unsupported configuration")
+        if type(obj["port"]) is not int or not 1024<=obj["port"]<=65535:
+            raise ValueError("unprivileged port required")
+        if type(obj["monitor_interval"]) is not int or not 5<=obj["monitor_interval"]<=300:
+            raise ValueError("bounded health interval required")
+        endpoint=NativeEndpoint(obj["host"],obj["db_port"])
+        roles=obj["roles"]
+        if type(roles) is not dict or set(roles)!={"context","document"}:
+            raise ValueError("fixed content role inventory required")
+        specs=[]
+        for name in ("context","document"):
+            row=roles[name]
+            if type(row) is not dict or set(row)!={"role","password_file"}:
+                raise ValueError("explicit role and secret file required")
+            target=PostgresTarget(obj["database"],row["role"])
+            specs.append((name,target,_private(row["password_file"])))
+        if specs[0][1].role==specs[1][1].role:
+            raise ValueError("distinct roles required")
+        paths=tuple(_private(obj[name]) for name in ("db_ca","client_secret_file","certificate","key","audit_path"))
+        if len(set((source,*paths,*(item[2] for item in specs))))!=8:
+            raise ValueError("distinct private files required")
+        for field in ("issuer","introspection_endpoint"):
+            parts=urlsplit(obj[field])
+            if parts.scheme!="https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+                raise ValueError("HTTPS identity endpoint required")
+        verifier=TokenVerifier(IntrospectionConfig(endpoint=obj["introspection_endpoint"],client_id=obj["client_id"],
+            client_secret=_secret(paths[1]),issuer=obj["issuer"],audience=obj["audience"],required_scope="platform.access"))
+        if type(obj["identities"]) is not list or not 1<=len(obj["identities"])<=1000:
+            raise ValueError("bounded identity inventory required")
+        bindings={}
+        for row in obj["identities"]:
+            if type(row) is not dict or set(row)!={"subject","tenant","user"}:
+                raise ValueError("explicit identity binding required")
+            ident=(obj["issuer"],row["subject"])
+            if ident in bindings:
+                raise ValueError("duplicate identity")
+            bindings[ident]=Principal(row["tenant"],row["user"])
+        return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
+            NativeHumanBindings(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"])
+    except Exception:
+        raise DeploymentError("invalid or unavailable private content service configuration") from None
+
+
+def build_deployment(config):
+    # Libpq's PG* environment variables can silently override unspecified
+    # options. This dedicated launcher accepts no ambient libpq config.
+    if any(name.startswith("PG") for name in os.environ):
+        raise DeploymentError("ambient PostgreSQL configuration forbidden")
+    if type(config) is not ServiceConfig:
+        raise ValueError("validated service configuration required")
+    databases={}
+    for name,target,path in config.roles:
+        password=_secret(path)
+        def connect(target=target,password=password):
+            import psycopg
+            return psycopg.connect(host=config.endpoint.host,port=config.endpoint.port,
+                dbname=target.database,user=target.role,password=password,sslmode="verify-full",
+                sslrootcert=str(config.db_ca),gssencmode="disable",connect_timeout=5,
+                application_name="uaip-native-content",autocommit=True)
+        databases[name]=PostgresDatabase(target,connect)
+    return NativeDeployment(config.endpoint,databases)
+
+
+def prepare(config):
+    """Construct only the fixed native human content API with guarded roles."""
+    deployment=build_deployment(config)
+    deployment.verify_runtime()
+    cert=x509.load_pem_x509_certificate(_read(config.certificate,1024*1024))
+    now=datetime.now(timezone.utc)
+    if not cert.not_valid_before_utc<=now<=cert.not_valid_after_utc:
+        raise DeploymentError("server certificate outside validity")
+    import ipaddress
+    sans=cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    if ipaddress.ip_address("127.0.0.1") not in sans.get_values_for_type(x509.IPAddress):
+        raise DeploymentError("loopback IP server certificate required")
+    audit=ContextStore(config.audit_path)
+    app=create_postgres_app(deployment.runtime_database("context"),deployment.runtime_database("document"),
+        config.bindings,config.verifier,audit_store=audit)
+    guard_native_listener(app,deployment,monitor_interval=config.monitor_interval)
+    server=uvicorn.Config(app,host="127.0.0.1",port=config.port,http="h11",lifespan="on",
+        proxy_headers=False,access_log=False,log_level="warning",workers=1,
+        ssl_certfile=str(config.certificate),ssl_keyfile=str(config.key),ssl_keyfile_password="",
+        timeout_keep_alive=5,timeout_graceful_shutdown=20,limit_concurrency=64)
+    server.load()
+    server.ssl.minimum_version=ssl.TLSVersion.TLSv1_3
+    return server
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description="Private native human content service")
+    parser.add_argument("command",choices=("check","serve"))
+    parser.add_argument("--config",required=True)
+    args=parser.parse_args(argv)
+    try:
+        config=prepare(load_config(args.config))
+        if args.command=="check":
+            print("native content preflight passed",flush=True)
+            return
+        server=uvicorn.Server(config)
+        server.run()
+        if not server.started:
+            raise DeploymentError("native content startup failed")
+    except Exception:
+        parser.exit(2,"Native content service configuration or startup failed\n")
+
+
+if __name__=="__main__":
+    main()

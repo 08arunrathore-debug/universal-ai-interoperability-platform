@@ -206,3 +206,5 @@ Native end-to-end interoperability (partial): [combined required integration sce
 Native production deployment preflight (partial): [read-only owner and actual runtime role inspection, verify-full TLS startup guard and readiness latch](phase3-native-deployment-preflight.md). Production TLS deployment, independent infrastructure and operational evidence remain open.
 
 Native deployment TLS acceptance (partial): required disposable PostgreSQL verify-full TLS, transaction-bound endpoint verification and guarded listener startup/readiness scenario. Production network, service management and independent operations evidence remain open.
+
+Native supervised human content service (partial): [fixed private TLS launcher, example systemd isolation and periodic fail-closed readiness](phase3-native-supervised-content.md). No live service activation, external monitoring or full production acceptance.
