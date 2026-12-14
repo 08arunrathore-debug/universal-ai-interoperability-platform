@@ -31,6 +31,14 @@ class _Tools:
                 "--no-owner", "--no-privileges", "--no-tablespaces"],
                 stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
 
+    def dump_fenced(self, target, archive):
+        with archive.open("wb") as output:
+            subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
+                "--no-password", "--username="+target.role, "--dbname="+target.database,
+                "--format=custom", "--schema=uai_persistence", "--schema=uai_recovery_fence",
+                "--extension=vector", "--no-owner", "--no-privileges", "--no-tablespaces"],
+                stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+
     def restore(self, target, archive):
         with archive.open("rb") as source:
             subprocess.run(["docker", "exec", "-i", "uai-postgres-ci", "pg_restore",
@@ -43,7 +51,8 @@ class _Tools:
 def verify_v19_archive_rehearsal(test, database, dsn):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
-    names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference")
+    names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference",
+             "uai_ci_v19_fenced", "uai_ci_v19_failed")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -51,7 +60,7 @@ def verify_v19_archive_rehearsal(test, database, dsn):
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
-    source, target, reference = map(clone, names)
+    source, target, reference, fenced, failed = map(clone, names)
     test.assertEqual(SchemaMigrator(reference).migrate(expected_version=0, execute=True)["version"],18)
     with reference.transaction() as conn:
         for statement in CANDIDATE.statements:
@@ -132,6 +141,8 @@ def verify_v19_archive_rehearsal(test, database, dsn):
         from native_v19_fence_rehearsal import verify_candidate_fence_rehearsal
         verify_candidate_fence_rehearsal(test, target, expected, manifest_key, record,
                                         reference_snapshot, source.target.database)
+        from native_v19_fenced_archive_rehearsal import verify_fenced_archive
+        verify_fenced_archive(test, source, fenced, failed, reference, tools, key, manifest_key, record, root)
         # A restored accounting row must not be silently omitted or modified.
         for statement in ("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21",
                           "DELETE FROM uai_persistence.execution_token_usage"):
