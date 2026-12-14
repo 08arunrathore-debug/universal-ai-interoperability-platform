@@ -172,6 +172,28 @@ def _verify_release_inventory(conn, scoped, *, role=None):
     return len(scoped)
 
 
+def _create_release_sidecar(conn, manifest, evidence):
+    """Create the owner-only historical inventory and initial receipt."""
+    conn.execute("CREATE SCHEMA uai_recovery_fence")
+    conn.execute("REVOKE ALL ON SCHEMA uai_recovery_fence FROM PUBLIC")
+    conn.execute("""CREATE TABLE uai_recovery_fence.historical_projects (
+        tenant_id text COLLATE "C" NOT NULL,project_id text COLLATE "C" NOT NULL,
+        PRIMARY KEY(tenant_id,project_id))""")
+    conn.execute("""INSERT INTO uai_recovery_fence.historical_projects
+        SELECT tenant_id,project_id FROM uai_persistence.projects""")
+    conn.execute("""CREATE TABLE uai_recovery_fence.release_receipt (
+        singleton integer PRIMARY KEY CHECK(singleton=1),
+        manifest_digest text NOT NULL,operator text NOT NULL,reviewer text NOT NULL,
+        hosts_digest text NOT NULL,effects_digest text NOT NULL,credentials_digest text NOT NULL)""")
+    conn.execute("""INSERT INTO uai_recovery_fence.release_receipt VALUES (1,%s,%s,%s,%s,%s,%s)""",
+        (manifest.digest,evidence.operator,evidence.reviewer,evidence.old_hosts_fenced,
+         evidence.external_effects_reconciled,evidence.identity_and_credentials_rotated))
+    conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_recovery_fence FROM PUBLIC")
+    conn.execute("CREATE FUNCTION uai_recovery_fence.guard_historical() RETURNS trigger "
+        "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $guard$"+_GUARD+"$guard$")
+    conn.execute("REVOKE ALL ON FUNCTION uai_recovery_fence.guard_historical() FROM PUBLIC")
+
+
 def _install_guards(conn, scoped):
     """Install the fixed row and truncate barriers on reviewed relations."""
     for table in scoped:
@@ -211,24 +233,7 @@ def arm_release(restored, reference, manifest, backup_key, evidence, *,
             _verify_fence(conn)
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(_NAMESPACE,)).fetchone()[0] is not None:
                 raise RecoveryError("release gate already exists; inspect offline")
-            conn.execute("CREATE SCHEMA uai_recovery_fence")
-            conn.execute("REVOKE ALL ON SCHEMA uai_recovery_fence FROM PUBLIC")
-            conn.execute("""CREATE TABLE uai_recovery_fence.historical_projects (
-                tenant_id text COLLATE "C" NOT NULL,project_id text COLLATE "C" NOT NULL,
-                PRIMARY KEY(tenant_id,project_id))""")
-            conn.execute("""INSERT INTO uai_recovery_fence.historical_projects
-                SELECT tenant_id,project_id FROM uai_persistence.projects""")
-            conn.execute("""CREATE TABLE uai_recovery_fence.release_receipt (
-                singleton integer PRIMARY KEY CHECK(singleton=1),
-                manifest_digest text NOT NULL,operator text NOT NULL,reviewer text NOT NULL,
-                hosts_digest text NOT NULL,effects_digest text NOT NULL,credentials_digest text NOT NULL)""")
-            conn.execute("""INSERT INTO uai_recovery_fence.release_receipt VALUES (1,%s,%s,%s,%s,%s,%s)""",
-                (manifest.digest,evidence.operator,evidence.reviewer,evidence.old_hosts_fenced,
-                 evidence.external_effects_reconciled,evidence.identity_and_credentials_rotated))
-            conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA uai_recovery_fence FROM PUBLIC")
-            conn.execute("CREATE FUNCTION uai_recovery_fence.guard_historical() RETURNS trigger "
-                "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $guard$"+_GUARD+"$guard$")
-            conn.execute("REVOKE ALL ON FUNCTION uai_recovery_fence.guard_historical() FROM PUBLIC")
+            _create_release_sidecar(conn, manifest, evidence)
             _install_guards(conn, _SCOPED)
             count=_verify_release_gate(conn)
         with restored.transaction(read_only=True) as conn:
