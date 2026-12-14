@@ -172,9 +172,15 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await client.post(console+"/confirm",headers={"Authorization":"Bearer admin"},json=confirmation)).status_code,403)
                 test.assertFalse(admin.get(actor,project,requester.user_id)["suspended"])
                 # Membership-role change invalidates the reviewed digest even at the same count.
-                with database.transaction() as conn:
-                    conn.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE tenant_id=%s AND project_id=%s AND user_id=%s",
-                        (tenant,other_project,requester.user_id))
+                async def drift_membership():
+                    with database.transaction() as conn:
+                        conn.execute("UPDATE uai_persistence.memberships SET role='viewer' WHERE tenant_id=%s AND project_id=%s AND user_id=%s",
+                            (tenant,other_project,requester.user_id))
+                if browser_enabled():
+                    await confirm_in_browser(root,origin,"/identity-console",{"project":project,"ident":"requester"},
+                        "admin",console+"/confirm",409,before_confirm=drift_membership)
+                else:
+                    await drift_membership()
                 test.assertEqual((await client.post(console+"/confirm",headers=headers,json=confirmation)).status_code,409)
                 fresh=(await client.get(console+"/review",headers=headers)).json()
                 if browser_enabled():
