@@ -23,7 +23,8 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
     now=datetime.now(timezone.utc)
     keys=(Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate())
     policy,approvals=signed_policy(database.target,endpoint,report["manifest"],
-        report["receipt"],(("context","uai_ci_context"),("dispatch","uai_ci_dispatch")),now,keys=keys)
+        report["receipt"],tuple((name,"uai_ci_"+name) for name in ("attempt","context","dispatch","execution",
+            "intent","knowledge","project-admin")),now,keys=keys)
 
     def prepare(policy=policy,approvals=approvals,key=key):
         return prepare_runtime_grants(database,policy,approvals,key,now=now,
@@ -72,5 +73,5 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
     with test.assertRaisesRegex(RecoveryError,"prepared promotion cannot be archived"):
         _backup_candidate(database,root/"prepared-v19.enc",key,tools=tools,writers_fenced=True)
     from native_v19_connect_rehearsal import verify_connect
-    verify_connect(test,database,role_dsns,policy,approvals,result,keys,key,now)
+    verify_connect(test,database,role_dsns,policy,approvals,result,keys,key,now,dsn)
     print("Native v19 signed promotion: atomic grant preparation, rollback, one-use receipt, historical fences and owner-only CONNECT verified")

@@ -25,17 +25,18 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker,*,schema_version=18):
-    project="native-supervised-task"
+async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker,*,schema_version=18,recovery_activation=None):
+    project="native-supervised-task" if recovery_activation is None else "v19-recovered-supervised-task"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         for actor in (writer,reviewer,worker):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,actor.user_id))
     context=PostgresContextStore(roles["context"]).publish(writer,project,"Fixture input","Supervised pinned source")
-    admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None)
+    admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None,recovery_activation=recovery_activation)
     admin.provision_model("t",project,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent("t",project,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision("t",project,128)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
+        recovery_activation=recovery_activation).provision("t",project,128)
     params=conninfo_to_dict(dsn)
     issuer="https://issuer.example"
     scopes="platform.access task.usage.read task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
@@ -69,6 +70,8 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 "audit_path":audit_path if service else private("human.sqlite",""),"monitor_interval":30}
             if schema_version==19:
                 obj["schema_version"]=19
+            if recovery_activation is not None:
+                obj["recovery_activation"]=recovery_activation
             if service:
                 obj["client_ca"]=str(root/"ca.pem")
             cfg=load_config(private(audience+".json",json.dumps(obj)),worker=service)
@@ -129,6 +132,8 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     test.assertEqual(empty["provider_usage"]["measured_prompt_tokens"],"0")
                 else:
                     test.assertNotIn("provider_usage",empty)
+                if recovery_activation is not None:
+                    await call(h,"GET","/v1/projects/v19-after-release/execution-usage","reviewer",404)
                 await call(w,"GET",usage_path,"worker",404)
                 task=await call(h,"POST",path,"writer",201,{"target_agent":"agent","objective":"Summarize approved source",
                     "request_key":"supervised-task","capabilities":["text.generate"],

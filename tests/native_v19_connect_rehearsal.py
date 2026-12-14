@@ -18,7 +18,7 @@ from platform_core.postgres_v19_runtime_activation import (
 from platform_core.recovery import RecoveryError
 
 
-def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys,key,now):
+def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys,key,now,dsn):
     test.assertEqual(database.target.database,"uai_ci_v19_fenced")
     policy=ActivationPolicy(promotion,prepared["approval_digest"],"9"*64)
     approvals=tuple(Approval(role,now,signer.sign(activation_payload(policy,role,signed_at=now)))
@@ -50,6 +50,7 @@ def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys
     with test.assertRaises(RecoveryError):
         activate()
 
+    owner_dsn=dsn
     roles={}
     for name,role in promotion.profiles:
         dsn=make_conninfo(role_dsns[name],dbname=database.target.database)
@@ -80,7 +81,11 @@ def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys
                     (tenant_id,project_id,context_id) VALUES
                     ('t','v19-after-release','forbidden-context')""")
         with database.transaction(read_only=True) as conn:
-            test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_attempt',current_database(),'CONNECT')").fetchone()[0])
+            test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_broker',current_database(),'CONNECT')").fetchone()[0])
+
+        from native_v19_recovered_lifecycle import verify_fresh_lifecycle
+        asyncio.run(verify_fresh_lifecycle(test,database,make_conninfo(owner_dsn,dbname=database.target.database),
+            roles,role_dsns,deployment,digest))
 
         async def readiness():
             app=FastAPI()
