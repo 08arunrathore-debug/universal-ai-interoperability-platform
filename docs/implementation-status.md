@@ -1,5 +1,7 @@
 # Implementation status
 
+**Current audit (2026-12-14):** [requirement-by-requirement gap audit and next queue](implementation-gap-audit-2026-12-14.md), through PR #155. Historical entries below remain for provenance; use the current audit for scoring and residual gaps.
+
 Baseline status reviewed on 2026-12-05 against the [reference architecture and roadmap](unified_ai_platform_architecture.md#5-phased-implementation-roadmap) and repository contents. This is an evidence inventory, not a production certification. The P3.15 recovery engineering inventory was refreshed on 2026-12-13; other entries retain their original review scope. “Partial” means that some local foundation or documentation exists; it does not mean that the roadmap item or its acceptance criteria are complete. Claude Code connection and Codex app-server tool-call smoke tests are recorded below; neither establishes cross-host exchange.
 
 ## Phase 0 — Architecture validation and proof of concept
