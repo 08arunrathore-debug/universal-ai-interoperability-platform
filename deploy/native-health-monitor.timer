@@ -1,0 +1,12 @@
+# Install/enable only after independent operator provisioning.
+[Unit]
+Description=Sample Unified AI private native listener health
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=native-health-monitor.service
+
+[Install]
+WantedBy=timers.target
