@@ -74,7 +74,7 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
     def _command(self,seconds):
         job=_job.get()
         if job is None: raise RuntimeUnavailable('container job context missing')
-        return [*self._docker(job['configuration']),'run','--rm','--pull=never','--name',job['name'],'-i',
+        return [*self._docker(job['configuration']),'run','--pull=never','--name',job['name'],'-i',
             '--network=none','--read-only','--user','65534:65534','--cap-drop=ALL',
             '--security-opt=no-new-privileges','--pids-limit=64','--memory=512m','--memory-swap=512m','--cpus=1',
             '--ulimit','nofile=64:64','--ulimit','fsize=1048576:1048576','--ulimit','core=0:0',
@@ -86,6 +86,36 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
             '--mount',f'type=bind,src={self.helper},dst=/runner.py,readonly',
             '--entrypoint','/usr/local/bin/python3',self.image,'-I','-B','/runner.py']
 
+    async def _cleanup_job(self,job):
+        """Remove only the generated job name and verify the daemon inventory."""
+        command=self._docker(job['configuration'])
+        name=job['name']
+        # Explicit cleanup owns removal instead of racing Docker's --rm.
+        # A killed run client can leave a daemon-side container behind.
+        for attempt in range(3):
+            await self._control([*command,'container','rm','--force',name],allow_missing=True)
+            remaining=await self._control([*command,'container','ls','--all','--quiet',
+                '--filter','name=^/'+name+'$'])
+            if not remaining.strip():
+                return
+            if attempt<2:
+                await asyncio.sleep(0.1)
+        raise RuntimeUnavailable('local container cleanup not verified')
+
+    async def _finish_cleanup(self,job):
+        # Keep the cleanup task and its private Docker configuration alive
+        # even if the caller cancels again while waiting for removal.
+        task=asyncio.create_task(self._cleanup_job(job))
+        cancelled=False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled=True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def run(self,files,argv,*,stdin='',timeout_seconds=30):
         with tempfile.TemporaryDirectory(prefix='uaip-docker-config-') as configuration:
             job={'configuration':configuration,'name':'uaip-code-'+str(uuid4())}; token=_job.set(job)
@@ -96,5 +126,5 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
                 return await super().run(files,argv,stdin=stdin,timeout_seconds=timeout_seconds)
             finally:
                 try:
-                    if checked: await asyncio.shield(self._control([*self._docker(configuration),'container','rm','--force',job['name']],allow_missing=True))
+                    if checked: await self._finish_cleanup(job)
                 finally: _job.reset(token)
