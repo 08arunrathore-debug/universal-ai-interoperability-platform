@@ -56,6 +56,10 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             writer,reviewer,worker=(Principal("t",name) for name in ("writer","reviewer","worker"))
             await verify_native_task_api(test,database,roles,writer,reviewer,worker,
                 schema_version=19,deployment=deployment)
+            from native_supervised_task_fixture import verify_supervised_task
+            await verify_supervised_task(test,database,
+                make_conninfo(owner_dsn,dbname=database.target.database),
+                roles,role_dsns,writer,reviewer,worker,schema_version=19)
             app=FastAPI()
             @app.get("/resource")
             async def resource():
