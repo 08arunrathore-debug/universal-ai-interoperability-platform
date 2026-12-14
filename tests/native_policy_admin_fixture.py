@@ -87,13 +87,13 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("admin",actor),("limited",actor),("worker",worker),("foreign",foreign),("viewer",Principal(tenant,"viewer")))],
+                for subject,p in (("admin",actor),("console",actor),("limited",actor),("worker",worker),("foreign",foreign),("viewer",Principal(tenant,"viewer")))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access project.manage"+(" policy.manage" if token!="limited" else ""),
+                "scope":"platform.access project.manage"+(" policy.manage" if token!="limited" else "")+(" policy.console.manage" if token=="console" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -119,7 +119,32 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns):
                 await call("PUT",path,"admin",422,{**narrowed,"tenant_id":foreign.tenant_id})
                 await call("PUT",path,"admin",404,{**narrowed,"classification":0})
                 await call("PUT",path,"admin",404,{**narrowed,"classification":3})
-                after=await call("PUT",path,"admin",200,narrowed)
+                origin=f"https://127.0.0.1:{listener.getsockname()[1]}"
+                headers={"Authorization":"Bearer console","Origin":origin}
+                console="/v1/policy-console/projects/"+project
+                for asset in ("/policy-console","/policy-console-assets/console.js","/policy-console-assets/console.css"):
+                    response=await client.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                await call("GET",console+"/current","admin",403)
+                current=await call("GET",console+"/current","console",200)
+                test.assertEqual(current["current"]["revision"],"1")
+                draft=narrowed|{"expected_revision":"1","expected_tenant":tenant}
+                response=await client.post(console+"/preview",headers=headers,json=draft)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["current"]["revision"],"1")
+                test.assertEqual((await client.post(console+"/preview",headers=headers,json=draft|{"classification":0})).status_code,404)
+                test.assertEqual((await call("GET",path,"admin",200))["revision"],1)
+                confirm=draft|{"consent":True}
+                test.assertEqual((await client.post(console+"/restrict",headers={"Authorization":"Bearer console"},json=confirm)).status_code,403)
+                test.assertEqual((await client.post(console+"/restrict",headers=headers|{"Origin":"https://foreign.example"},json=confirm)).status_code,403)
+                test.assertEqual((await client.post(console+"/restrict",headers=headers,json=confirm|{"consent":False})).status_code,422)
+                test.assertEqual((await client.post(console+"/restrict",headers=headers,json=confirm|{"expected_tenant":foreign.tenant_id})).status_code,404)
+                response=await client.post(console+"/restrict",headers=headers,json=confirm)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["revision"],"2")
+                after=await call("GET",path,"admin",200)
+                test.assertEqual((await client.post(console+"/restrict",headers=headers,json=confirm)).status_code,409)
                 test.assertEqual(after["revision"],2)
                 test.assertEqual(await call("GET",path,"admin",200),after)
                 await call("PUT",path,"admin",409,narrowed)

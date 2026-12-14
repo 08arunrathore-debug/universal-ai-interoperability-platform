@@ -244,3 +244,5 @@ Native management dashboard (partial): [read-only private TLS browser inventory 
 Native application console (partial dashboard mutations): [dedicated same-origin application lifecycle review and confirmation](phase3-native-application-console.md). Other administrative and independently approved mutation workflows remain separate.
 
 Native project and membership consoles (partial): [separate browser review and confirmation on existing restricted listeners](phase3-native-project-membership-consoles.md). Policy review and full browser acceptance remain open.
+
+Native policy consoles (partial): [restrictive review and independent expansion proposal/approval browser workflows](phase3-native-policy-consoles.md). Full proposal persistence, browser acceptance and further governance consoles remain open.

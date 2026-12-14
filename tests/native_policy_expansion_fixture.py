@@ -92,13 +92,13 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("admin",actor),("limited",actor),("worker",worker),("foreign",foreign),("reviewer",reviewer),("other",other))],
+                for subject,p in (("admin",actor),("console-proposer",actor),("console-reviewer",reviewer),("console-other",other),("limited",actor),("worker",worker),("foreign",foreign),("reviewer",reviewer),("other",other))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access project.manage"+(" policy.manage policy.expand.propose policy.expand.approve" if token!="limited" else " policy.manage"),
+                "scope":"platform.access project.manage"+(" policy.manage policy.expand.propose policy.expand.approve" if token!="limited" else " policy.manage")+(" policy-expansion.console.manage" if token.startswith("console-") else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -144,13 +144,43 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
                 policy.restrict(actor,project,2,{"project.read":["writer"]},["human"],expected_revision=1)
                 await call("POST",route+"/approve","reviewer",409,request|{"consent":True})
                 body["expected_revision"]=2
-                fresh=await call("POST",path,"admin",201,body)
-                route=path+"/"+fresh["proposal_id"]
-                request=proposed|{"expected_revision":2,"binding":fresh["binding"],"consent":True}
-                result=await call("POST",route+"/approve","reviewer",200,request)
-                test.assertEqual(result["revision"],3)
+                origin=f"https://127.0.0.1:{listener.getsockname()[1]}"
+                console="/v1/policy-expansion-console/projects/"+project
+                proposer_headers={"Authorization":"Bearer console-proposer","Origin":origin}
+                reviewer_headers={"Authorization":"Bearer console-reviewer","Origin":origin}
+                other_headers={"Authorization":"Bearer console-other","Origin":origin}
+                for asset in ("/policy-expansion-console","/policy-expansion-console-assets/console.js","/policy-expansion-console-assets/console.css"):
+                    response=await client.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                draft=body|{"expected_revision":"2","expected_tenant":tenant}
+                await call("GET",console+"/current","admin",403)
+                response=await client.post(console+"/preview",headers=proposer_headers,json=draft)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["current"]["revision"],"2")
+                test.assertEqual(policy.get(actor,project)["revision"],2)
+                test.assertEqual((await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":False})).status_code,422)
+                response=await client.post(console+"/proposals",headers=proposer_headers,json=draft|{"consent":True})
+                test.assertEqual(response.status_code,201,response.text)
+                fresh=response.json()
+                package=fresh["transfer"]
+                test.assertEqual(package["project"],project)
+                test.assertEqual(package["proposal_id"],fresh["proposal_id"])
+                test.assertEqual(package["body"]["expected_revision"],"2")
+                test.assertEqual(policy.get(actor,project)["revision"],2)
+                route=console+"/proposals/"+fresh["proposal_id"]
+                request=package["body"]
+                test.assertEqual((await client.post(route+"/review",headers=reviewer_headers,json=request)).status_code,200)
+                test.assertEqual((await client.post(route+"/approve",headers=proposer_headers,json=request|{"consent":True})).status_code,404)
+                test.assertEqual((await client.post(route+"/approve",headers=other_headers,json=request|{"consent":True})).status_code,404)
+                test.assertEqual((await client.post(route+"/approve",headers=reviewer_headers,json=request|{"classification":0,"consent":True})).status_code,404)
+                test.assertEqual((await client.post(route+"/approve",headers=reviewer_headers,json=request|{"consent":False})).status_code,422)
+                test.assertEqual((await client.post(route+"/approve",headers={"Authorization":"Bearer console-reviewer"},json=request|{"consent":True})).status_code,403)
+                response=await client.post(route+"/approve",headers=reviewer_headers,json=request|{"consent":True})
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["revision"],"3")
                 test.assertEqual(context.get(worker,project,item["context_id"]),item)
-                await call("POST",route+"/approve","reviewer",409,request)
+                test.assertEqual((await client.post(route+"/approve",headers=reviewer_headers,json=request|{"consent":True})).status_code,409)
     with database.transaction(read_only=True) as conn:
         test.assertEqual(conn.execute("""SELECT actor_id,resource_id,resource_version FROM uai_persistence.audit_events
             WHERE tenant_id=%s AND project_id=%s AND operation='policy.expansion_approve'""",

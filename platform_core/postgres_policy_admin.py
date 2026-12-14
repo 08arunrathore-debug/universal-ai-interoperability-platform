@@ -82,6 +82,18 @@ class PostgresPolicyAdministration:
             self._authorize(conn,actor,project)
             return self._load(conn,(actor.tenant_id,project))
 
+    def preview_restriction(self,actor,project,classification,permissions,subject_types,*,expected_revision):
+        new=_validate(classification,permissions,subject_types)
+        if type(expected_revision) is not int or not 0<=expected_revision<2**63-1:
+            raise ValueError("explicit policy revision required")
+        with self._tx(read_only=True) as conn:
+            clearance=self._authorize(conn,actor,project)
+            old=self._load(conn,(actor.tenant_id,project))
+            if old["revision"]!=expected_revision:
+                raise Conflict("policy revision changed")
+            _restriction(old,new,clearance)
+            return {"current":old,"proposed":new}
+
     def restrict(self,actor,project,classification,permissions,subject_types,*,expected_revision):
         new=_validate(classification,permissions,subject_types)
         if type(expected_revision) is not int or not 0<=expected_revision<2**63-1:
@@ -123,7 +135,7 @@ class PolicyRestriction(BaseModel):
     expected_revision:StrictInt
 
 
-def create_postgres_policy_admin_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_policy_admin_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human policy administration configuration required")
@@ -152,4 +164,7 @@ def create_postgres_policy_admin_app(database,bindings,verifier,*,audit_store,ad
         return await call(authorization,"restrict",project,body.classification,body.permissions,body.subject_types,
             expected_revision=body.expected_revision)
 
+    if browser_port is not None:
+        from .native_policy_console import install_console
+        install_console(app,principal_for,invoke,factory,database,browser_port,kind="policy")
     return app
