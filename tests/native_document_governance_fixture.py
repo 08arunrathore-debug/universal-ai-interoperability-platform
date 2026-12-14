@@ -129,13 +129,13 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
             "issuer":issuer,"introspection_endpoint":issuer+"/introspect","client_id":"fixture",
             "client_secret_file":private("oauth.secret","fixture"),"audience":audience,
             "identities":[{"subject":subject,"tenant":p.tenant_id,"user":p.user_id}
-                for subject,p in (("admin",actor),("limited",actor),("worker",worker),("foreign",foreign),("viewer",Principal(tenant,"viewer")))],
+                for subject,p in (("admin",actor),("limited",actor),("api-only",actor),("worker",worker),("foreign",foreign),("viewer",Principal(tenant,"viewer")))],
             "certificate":str(root/"server.pem"),"key":str(root/"server.key"),"audit_path":private("audit.sqlite",""),
             "monitor_interval":30})))
         def introspect(request):
             token=parse_qs(request.content.decode()).get("token",[""])[0]
             return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,"aud":audience,
-                "scope":"platform.access project.manage"+(" policy.manage document.policy.manage dlp.manage" if token!="limited" else " policy.manage"),
+                "scope":"platform.access project.manage"+(" policy.manage document.policy.manage dlp.manage" if token!="limited" else " policy.manage")+(" document.console.manage dlp.console.manage" if token!="api-only" else ""),
                 "token_type":"Bearer","exp":time.time()+120}))
         cfg=replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
@@ -158,7 +158,32 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                     await call("PUT",label,subject,code,body)
                 await call("PUT",label,"admin",422,body|{"classification":True})
                 await call("PUT",label,"admin",404,body|{"classification":3})
-                result=await call("PUT",label,"admin",200,body)
+                console="/v1/document-console/projects/"+project+"/labels/context/"+cid
+                headers={"Authorization":"Bearer admin","Origin":str(client.base_url).rstrip("/")}
+                for page_path in ("/document-console","/dlp-console"):
+                    page=await client.get(page_path)
+                    test.assertEqual(page.status_code,200)
+                    test.assertEqual(page.headers["cache-control"],"no-store")
+                draft={"classification":2}
+                test.assertEqual((await client.post(console+"/review",headers=headers|{"Authorization":"Bearer api-only"},json=draft)).status_code,403)
+                test.assertEqual((await client.post(console+"/review",headers=headers|{"Origin":"https://invalid.example"},json=draft)).status_code,403)
+                test.assertEqual((await client.post(console+"/review",headers=headers,json={"classification":3})).status_code,404)
+                response=await client.post(console+"/review",headers=headers,json=draft)
+                test.assertEqual(response.status_code,200,response.text)
+                preview=response.json()
+                test.assertEqual(preview["current"]["revision"],"0")
+                test.assertEqual(preview["proposed"]["classification"],2)
+                confirmation=preview["confirmation"]|{"consent":True}
+                for invalid,status in ((confirmation|{"consent":False},422),
+                    (confirmation|{"expected_tenant":foreign.tenant_id},404),
+                    (confirmation|{"expected_revision":0},422)):
+                    test.assertEqual((await client.post(console+"/confirm",headers=headers,json=invalid)).status_code,status)
+                test.assertEqual((await call("GET",label,"admin",200))["revision"],0)
+                response=await client.post(console+"/confirm",headers=headers,json=confirmation)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["revision"],"1")
+                test.assertEqual((await client.post(console+"/confirm",headers=headers,json=confirmation)).status_code,409)
+                result=await call("GET",label,"admin",200)
                 test.assertEqual(result["revision"],1)
                 await call("PUT",label,"admin",409,body)
                 await call("PUT",label,"admin",404,{"classification":1,"expected_revision":1})
@@ -183,7 +208,22 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                 test.assertFalse((await call("GET",dlp,"admin",200))["personal_data"])
                 await call("PUT",dlp,"limited",403,{"personal_data":True,"expected_revision":0})
                 await call("PUT",dlp,"admin",422,{"personal_data":False,"expected_revision":0})
-                enabled=await call("PUT",dlp,"admin",200,{"personal_data":True,"expected_revision":0})
+                dlp_console="/v1/dlp-console/projects/"+project+"/dlp-policy"
+                test.assertEqual((await client.get(dlp_console+"/review",headers=headers|{"Authorization":"Bearer api-only"})).status_code,403)
+                preview=(await client.get(dlp_console+"/review",headers=headers)).json()
+                test.assertFalse(preview["current"]["personal_data"])
+                test.assertTrue(preview["can_confirm"])
+                confirmation=preview["confirmation"]|{"consent":True}
+                for invalid,status in ((confirmation|{"personal_data":False},422),
+                    (confirmation|{"consent":False},422),(confirmation|{"expected_revision":"01"},422)):
+                    test.assertEqual((await client.post(dlp_console+"/confirm",headers=headers,json=invalid)).status_code,status)
+                test.assertFalse((await call("GET",dlp,"admin",200))["personal_data"])
+                response=await client.post(dlp_console+"/confirm",headers=headers,json=confirmation)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["revision"],"1")
+                test.assertFalse((await client.get(dlp_console+"/review",headers=headers)).json()["can_confirm"])
+                test.assertEqual((await client.post(dlp_console+"/confirm",headers=headers,json=confirmation)).status_code,409)
+                enabled=await call("GET",dlp,"admin",200)
                 test.assertEqual(enabled,{"personal_data":True,"revision":1,"configured":True})
                 await call("PUT",dlp,"admin",409,{"personal_data":True,"expected_revision":0})
                 await call("PUT",dlp,"admin",422,{"personal_data":False,"expected_revision":1})
