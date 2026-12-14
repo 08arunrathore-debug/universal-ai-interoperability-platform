@@ -760,6 +760,9 @@ class RealPostgresTests(unittest.TestCase):
             asyncio.run(verify_native_task_api(self,database,roles,writer,reviewer,worker))
             from native_token_accounting_rehearsal import verify_token_accounting_candidate
             verify_token_accounting_candidate(self,database,roles)
+            if not live and os.environ.get("GITHUB_ACTIONS") == "true":
+                from native_v19_backup_rehearsal import verify_v19_archive_rehearsal
+                verify_v19_archive_rehearsal(self,database,dsn)
             if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
                 from native_supervised_task_fixture import verify_supervised_task
                 asyncio.run(verify_supervised_task(self,database,dsn,roles,role_dsns,writer,reviewer,worker))
@@ -2690,6 +2693,12 @@ class RecoveryManifestTests(unittest.TestCase):
         self.f.tables.add("uai_persistence.projects")
         self.f.ledger[-1] = (18, "changed")
         with self.assertRaises(RecoveryVerificationError):
+            self.manifest()
+
+    def test_legacy_manifest_rejects_partial_candidate_table(self):
+        from platform_core.postgres_recovery_verification import RecoveryVerificationError
+        self.f.tables.add("uai_persistence.execution_token_usage")
+        with self.assertRaisesRegex(RecoveryVerificationError, "unexpected token accounting relation"):
             self.manifest()
 
     def test_input_validation(self):
