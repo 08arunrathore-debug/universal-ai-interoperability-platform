@@ -88,7 +88,22 @@ jobs:
           set -euo pipefail
           export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
           echo "::add-mask::$POSTGRES_PASSWORD"
-          trap 'docker rm -f uai-postgres-ci >/dev/null 2>&1 || true' EXIT
+          tls_dir="$(mktemp -d)"
+          chmod 700 "$tls_dir"
+          trap 'docker rm -f uai-postgres-ci >/dev/null 2>&1 || true; rm -rf -- "$tls_dir"' EXIT
+          umask 077
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=uaip-postgres-ci-ca \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+            -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem"
+          openssl req -newkey rsa:2048 -nodes -subj /CN=uaip-postgres-ci \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr"
+          printf '%s\n' 'basicConstraints=CA:FALSE' 'keyUsage=digitalSignature,keyEncipherment' \
+            'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1' > "$tls_dir/server.ext"
+          openssl x509 -req -days 1 -in "$tls_dir/server.csr" -CA "$tls_dir/ca.pem" \
+            -CAkey "$tls_dir/ca.key" -CAcreateserial -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=uaip-untrusted-ca \
+            -keyout "$tls_dir/wrong.key" -out "$tls_dir/wrong.pem"
+          rm -f "$tls_dir/ca.key" "$tls_dir/wrong.key"
           docker run --detach --name uai-postgres-ci \
             --env POSTGRES_PASSWORD --env POSTGRES_USER=uai_ci_owner \
             --env POSTGRES_DB=uai_ci_test --publish 127.0.0.1::5432 \
@@ -104,8 +119,27 @@ jobs:
           test "$ready" = 1
           port="$(docker port uai-postgres-ci 5432/tcp | sed -n 's/^127\.0\.0\.1://p')"
           [[ "$port" =~ ^[0-9]+$ ]]
+          docker cp "$tls_dir/server.pem" uai-postgres-ci:/tmp/uaip-ci-server.pem
+          docker cp "$tls_dir/server.key" uai-postgres-ci:/tmp/uaip-ci-server.key
+          docker exec -u root uai-postgres-ci sh -ec 'chown postgres:postgres /tmp/uaip-ci-server.pem /tmp/uaip-ci-server.key; chmod 600 /tmp/uaip-ci-server.pem /tmp/uaip-ci-server.key'
+          docker exec uai-postgres-ci psql -X -v ON_ERROR_STOP=1 -U uai_ci_owner -d uai_ci_test -c "ALTER SYSTEM SET ssl_cert_file = '/tmp/uaip-ci-server.pem'"
+          docker exec uai-postgres-ci psql -X -v ON_ERROR_STOP=1 -U uai_ci_owner -d uai_ci_test -c "ALTER SYSTEM SET ssl_key_file = '/tmp/uaip-ci-server.key'"
+          docker exec uai-postgres-ci psql -X -v ON_ERROR_STOP=1 -U uai_ci_owner -d uai_ci_test -c "ALTER SYSTEM SET ssl = 'on'"
+          docker restart uai-postgres-ci >/dev/null
+          ready=0
+          for attempt in $(seq 1 60); do
+            if docker exec uai-postgres-ci pg_isready -h 127.0.0.1 -U uai_ci_owner -d uai_ci_test >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+          port="$(docker port uai-postgres-ci 5432/tcp | sed -n 's/^127\.0\.0\.1://p')"
+          [[ "$port" =~ ^[0-9]+$ ]]
           export UAI_TEST_POSTGRES_DB=uai_ci_test UAI_TEST_POSTGRES_ROLE=uai_ci_owner
-          export UAI_TEST_POSTGRES_DSN="host=127.0.0.1 port=$port dbname=uai_ci_test user=uai_ci_owner password=$POSTGRES_PASSWORD sslmode=disable connect_timeout=5"
+          export UAI_TEST_POSTGRES_TLS=1 UAI_TEST_POSTGRES_WRONG_CA="$tls_dir/wrong.pem"
+          export UAI_TEST_POSTGRES_DSN="host=127.0.0.1 port=$port dbname=uai_ci_test user=uai_ci_owner password=$POSTGRES_PASSWORD sslmode=verify-full sslrootcert=$tls_dir/ca.pem connect_timeout=5"
           echo "::add-mask::$UAI_TEST_POSTGRES_DSN"
           export UAI_TEST_POSTGRES_RUNTIME_ROLES=1
           python - <<'PY'

@@ -4,9 +4,10 @@ Owner inspection is a separate operator action, never a listener dependency.
 No migrations, role grants, credentials, service activation or public bind.
 """
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import re
+import ipaddress
 from types import MappingProxyType
 
 from fastapi import FastAPI
@@ -52,11 +53,48 @@ class NativeEndpoint:
         params=conn.info.get_parameters()
         if (conn.info.host!=self.host or str(conn.info.port)!=str(self.port)
                 or params.get("sslmode")!="verify-full"
-                or params.get("hostaddr") or not params.get("sslrootcert")):
+                or not params.get("sslrootcert")):
             raise DeploymentError("pinned verify-full PostgreSQL endpoint required")
+        # Psycopg itself resolves hosts into hostaddr before connecting. The
+        # effective connection parameters cannot distinguish that from an
+        # operator-provided address. Do not confuse resolution with a bypass
+        # of verify-full, which still verifies the configured host identity.
+        address=params.get("hostaddr")
+        if address:
+            try:
+                resolved=ipaddress.ip_address(address)
+                peer=ipaddress.ip_address(conn.info.hostaddr)
+                try:
+                    literal=ipaddress.ip_address(self.host)
+                except ValueError:
+                    literal=None
+                if resolved!=peer or (literal is not None and resolved!=literal):
+                    raise ValueError("address mismatch")
+            except (ValueError,TypeError,AttributeError):
+                raise DeploymentError("PostgreSQL peer address mismatch") from None
         row=conn.execute("SELECT ssl,version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()").fetchone()
         if not row or row[0] is not True or row[1] not in ("TLSv1.2","TLSv1.3"):
             raise DeploymentError("verified PostgreSQL TLS session required")
+
+
+class _VerifiedRuntimeDatabase(PostgresDatabase):
+    """Use the reviewed endpoint on every actual application transaction."""
+    def __init__(self,database,endpoint):
+        self.target=database.target
+        self._base=database
+        self._endpoint=endpoint
+
+    @contextmanager
+    def transaction(self,*,read_only=False,migration=False):
+        if migration is not False:
+            raise DeploymentError("runtime migration forbidden")
+        with self._base.transaction(read_only=read_only) as conn:
+            self._endpoint.check(conn)
+            if conn.execute("SELECT session_user, current_user").fetchone()!=(self.target.role,self.target.role):
+                raise DeploymentError("runtime session identity mismatch")
+            if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
+                raise DeploymentError("offline recovery hold")
+            yield conn
 
 
 class NativeDeployment:
@@ -69,7 +107,14 @@ class NativeDeployment:
                 or len({db.target.role for db in databases.values()})!=len(databases)):
             raise ValueError("distinct native runtime targets and explicit endpoint required")
         self.endpoint=endpoint
-        self.databases=MappingProxyType(dict(databases))
+        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint)
+                                         for name,db in databases.items()})
+
+    def runtime_database(self,profile):
+        """Pass this guarded target, not the raw factory, to the app builder."""
+        if profile not in self.databases:
+            raise ValueError("unconfigured runtime profile")
+        return self.databases[profile]
 
     def verify_owner(self,owner):
         """Read-only offline preflight; run separately from the listener process."""

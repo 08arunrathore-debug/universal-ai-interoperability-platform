@@ -33,11 +33,20 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         conn.execute.return_value.fetchone.return_value=(True,"TLSv1.3")
         self.endpoint.check(conn)
         for params in ({"sslmode":"require","sslrootcert":"/private/ca.pem"},
-                       {"sslmode":"verify-full","sslrootcert":"/private/ca.pem","hostaddr":"127.0.0.1"},
                        {"sslmode":"verify-full"}):
             conn.info.get_parameters.return_value=params
             with self.assertRaises(DeploymentError):
                 self.endpoint.check(conn)
+        conn.info.get_parameters.return_value={"sslmode":"verify-full","sslrootcert":"/private/ca.pem","hostaddr":"127.0.0.1"}
+        conn.info.hostaddr="127.0.0.1"
+        self.endpoint.check(conn)
+        conn.info.hostaddr="127.0.0.2"
+        with self.assertRaises(DeploymentError):
+            self.endpoint.check(conn)
+        conn.info.host="127.0.0.2"
+        with self.assertRaises(DeploymentError):
+            NativeEndpoint("127.0.0.2").check(conn)
+        conn.info.host="db.example"
         conn.info.get_parameters.return_value={"sslmode":"verify-full","sslrootcert":"/private/ca.pem"}
         conn.execute.return_value.fetchone.return_value=(False,None)
         with self.assertRaises(DeploymentError):
