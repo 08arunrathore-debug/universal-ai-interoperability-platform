@@ -1,0 +1,31 @@
+# Manual one-shot only; no timer, restart or automatic boot activation.
+[Unit]
+Description=Unified AI private native event consumer
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=uaip-consumer
+Group=uaip-consumer
+WorkingDirectory=/opt/uaip
+ExecStart=/opt/uaip/.venv/bin/python -m platform_core.native_event_consumer_service once --config /var/lib/uaip-consumer/consumer.json
+Restart=no
+TimeoutStartSec=35s
+TimeoutStopSec=15s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/uaip-consumer
+LimitNOFILE=256
+TasksMax=32
