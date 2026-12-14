@@ -78,7 +78,7 @@ def load_config(path):
     return _load_config(path,workload=False)
 
 
-def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,project_admin=False,membership_admin=False,application_admin=False,identity_admin=False):
+def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,project_admin=False,membership_admin=False,application_admin=False,identity_admin=False,policy_admin=False):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
@@ -91,10 +91,12 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
             raise ValueError("bounded health interval required")
         endpoint=NativeEndpoint(obj["host"],obj["db_port"])
         roles=obj["roles"]
-        if sum((task,action,outbox,mcp,project_admin,membership_admin,application_admin,identity_admin))>1 or (outbox and not workload) or ((project_admin or membership_admin or application_admin or identity_admin) and workload):
+        if sum((task,action,outbox,mcp,project_admin,membership_admin,application_admin,identity_admin,policy_admin))>1 or (outbox and not workload) or ((project_admin or membership_admin or application_admin or identity_admin or policy_admin) and workload):
             raise ValueError("one fixed service profile required")
         embedding=None
-        if identity_admin:
+        if policy_admin:
+            profiles=("policy-admin",)
+        elif identity_admin:
             profiles=("identity-admin",)
         elif application_admin:
             profiles=("application-admin",)

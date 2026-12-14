@@ -515,3 +515,18 @@ class IdentityAdminRuntimeRole(ContextRuntimeRole):
         tables["memberships"]=("SELECT","DELETE")
         tables["audit_events"]=("INSERT",)
         return tables,sequence
+
+
+class PolicyAdminRuntimeRole(ContextRuntimeRole):
+    """Reviewed v18 project policy administration, no identity or content writes."""
+
+    def _profile(self, version):
+        if version != 18:
+            raise RuntimeRoleError("reviewed version-18 policy administration inventory required")
+        tables,sequence=super()._profile(version)
+        tables={name:() for name in tables}
+        tables.update({name:("SELECT",) for name in ("projects","memberships","principal_attributes",
+            "principal_suspensions","project_retention")})
+        tables["project_access_policies"]=("SELECT","INSERT","UPDATE")
+        tables["audit_events"]=("INSERT",)
+        return tables,sequence
