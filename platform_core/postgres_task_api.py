@@ -108,6 +108,9 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
     def dispatch_store(database):
         return PostgresLocalDispatch(database,accounting_version=accounting_version)
 
+    def usage_store(database):
+        return PostgresExecutionUsage(database,accounting_version=accounting_version)
+
     async def principal(authorization,scope):
         actor=await principal_for(authorization,scope)
         if not service and await asyncio.to_thread(workload_required,audit_store,actor):
@@ -164,12 +167,12 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
     if not service:
         @app.get("/v1/projects/{project_id}/execution-usage")
         async def usage(project_id:str,authorization:list[str]|None=Header(default=None)):
-            return await call(authorization,("task.read","task.usage.read"),PostgresExecutionUsage,
+            return await call(authorization,("task.read","task.usage.read"),usage_store,
                               attempt_database,"summary",project_id)
 
         if browser_port is not None:
             from .native_finops_dashboard import install_finops_dashboard
-            install_finops_dashboard(app,browser_port,usage)
+            install_finops_dashboard(app,browser_port,usage,accounting_version=accounting_version)
 
         @app.post(task+"/decision")
         async def decision(project_id:str,task_id:str,body:Decision,authorization:list[str]|None=Header(default=None)):
