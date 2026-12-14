@@ -2,6 +2,7 @@
 import psycopg
 
 from platform_core.model_gateway import LocalModelTarget
+from platform_core.postgres_persistence import MigrationConflict
 from platform_core.postgres_recovery_quarantine import _quarantine
 from platform_core.postgres_recovery_release import ReleaseEvidence, _verify_release_gate, _SCOPED
 from platform_core.postgres_recovery_verification import RecoveryManifest
@@ -30,7 +31,7 @@ def verify_candidate_fence_rehearsal(test, database, restored_manifest, key, rec
             count = _arm_candidate_fence(conn, post, key, evidence)
             test.assertEqual(count, len(_SCOPED)+1)
             test.assertEqual(_verify_candidate_gate(conn, role="uai_ci_dispatch"), count)
-            with test.assertRaises(Exception):
+            with test.assertRaises(MigrationConflict):
                 _verify_release_gate(conn)
             for statement in (
                     "INSERT INTO uai_persistence.execution_token_usage SELECT * FROM uai_persistence.execution_token_usage",
