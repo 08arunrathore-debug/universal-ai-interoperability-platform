@@ -1,0 +1,139 @@
+"""Required real TLS task-service deployment and approved local dispatch."""
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import ssl
+import tempfile
+import time
+from unittest.mock import patch
+from urllib.parse import parse_qs
+
+import httpx
+from psycopg.conninfo import conninfo_to_dict
+
+from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.context_store import ContextStore
+from platform_core.model_gateway import LocalModelTarget
+from platform_core.native_task_service import load_config, prepare
+from platform_core.postgres_context_store import PostgresContextStore
+from platform_core.postgres_deployment_registry import DeploymentAdmin
+from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
+from platform_core.token_verifier import TokenVerifier
+from platform_core.workload_identity import WorkloadRegistry
+
+
+async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker):
+    project="native-supervised-task"
+    with database.transaction() as conn:
+        conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
+        for actor in (writer,reviewer,worker):
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,actor.user_id))
+    context=PostgresContextStore(roles["context"]).publish(writer,project,"Fixture input","Supervised pinned source")
+    admin=DeploymentAdmin(database)
+    admin.provision_model("t",project,"model",LocalModelTarget("fixture:tag","a"*64,64))
+    admin.provision_agent("t",project,"agent","model",["text.generate"])
+    ExecutionBudgetAdmin(database).provision("t",project,128)
+    params=conninfo_to_dict(dsn)
+    issuer="https://issuer.example"
+    scopes="platform.access task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
+    with tempfile.TemporaryDirectory() as directory,_listener() as human_socket,_listener() as worker_socket:
+        root=Path(directory)
+        _certificates(root)
+        def private(name,data):
+            path=root/name
+            path.write_text(data)
+            path.chmod(0o600)
+            return str(path)
+        ca=private("db-ca.pem",Path(params["sslrootcert"]).read_text())
+        specs={}
+        for name in ("intent","execution","attempt","dispatch"):
+            target=conninfo_to_dict(role_dsns[name])
+            specs[name]={"role":target["user"],"password_file":private(name+".secret",target["password"])}
+        audit_path=private("worker.sqlite","")
+        registry=WorkloadRegistry(ContextStore(audit_path))
+        fingerprint=hashlib.sha256(ssl.PEM_cert_to_DER_cert((root/"client.pem").read_text())).hexdigest()
+        registry.provision(fingerprint,"spiffe://fixture.example/native-tls","t",worker.user_id)
+        def config(sock,service):
+            audience="task-worker" if service else "task-human"
+            principals={"worker":worker,"reviewer":reviewer} if service else {"writer":writer,"reviewer":reviewer}
+            obj={"version":1,"port":sock.getsockname()[1],"database":params["dbname"],
+                "host":params["host"],"db_port":int(params["port"]),"db_ca":ca,"roles":specs,
+                "issuer":issuer,"introspection_endpoint":issuer+"/introspect",
+                "client_id":"fixture","client_secret_file":private(audience+".secret","fixture"),
+                "audience":audience,"identities":[{"subject":subject,"tenant":actor.tenant_id,
+                    "user":actor.user_id} for subject,actor in principals.items()],
+                "certificate":str(root/"server.pem"),"key":str(root/"server.key"),
+                "audit_path":audit_path if service else private("human.sqlite",""),"monitor_interval":30}
+            if service:
+                obj["client_ca"]=str(root/"ca.pem")
+            cfg=load_config(private(audience+".json",json.dumps(obj)),worker=service)
+            def introspect(request):
+                token=parse_qs(request.content.decode()).get("token",[""])[0]
+                return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,
+                    "aud":audience,"scope":scopes,"token_type":"Bearer","exp":time.time()+120}))
+            return replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
+            human=prepare(config(human_socket,False),worker=False)
+            service=prepare(config(worker_socket,True),worker=True)
+        test.assertEqual(service.ssl.verify_mode,ssl.CERT_REQUIRED)
+        test.assertEqual(human.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
+        def client(sock,cert=False):
+            ssl_context=ssl.create_default_context(cafile=str(root/"ca.pem"))
+            if cert:
+                ssl_context.load_cert_chain(root/"client.pem",root/"client.key")
+            return httpx.AsyncClient(verify=ssl_context,trust_env=False,timeout=15,
+                base_url=f"https://127.0.0.1:{sock.getsockname()[1]}")
+        class Local:
+            calls=0
+            async def complete(self,target,messages,max_tokens):
+                self.calls+=1
+                test.assertEqual(target.digest,"a"*64)
+                test.assertIn("Supervised pinned source",messages[0]["content"])
+                return {"text":"Supervised result","usage":{"prompt_tokens":20,"completion_tokens":4}}
+        local=Local()
+        path="/v1/projects/"+project+"/tasks"
+        async with _serve(human,human_socket),_serve(service,worker_socket):
+            async with client(human_socket) as h,client(worker_socket,True) as w:
+                async def call(client,method,url,subject,status,body=None):
+                    result=await client.request(method,url,headers={"Authorization":"Bearer "+subject},
+                        **({} if body is None else {"json":body}))
+                    test.assertEqual(result.status_code,status)
+                    return result.json()
+                test.assertEqual((await h.get("/readyz")).json(),{"status":"ready"})
+                test.assertEqual((await w.get("/readyz")).json(),{"status":"ready"})
+                task=await call(h,"POST",path,"writer",201,{"target_agent":"agent","objective":"Summarize approved source",
+                    "request_key":"supervised-task","capabilities":["text.generate"],
+                    "context_refs":[{"context_id":context["context_id"],"version":1}],"max_tokens":32,"max_runtime_seconds":90})
+                item=path+"/"+task["task_id"]
+                decision={"approved":True,"expected_revision":1,"binding":task["binding"]}
+                await call(w,"POST",item+"/decision","worker",404,decision)
+                await call(h,"POST",item+"/decision","writer",404,decision)
+                await call(h,"POST",item+"/decision","reviewer",200,decision)
+                preview=await call(h,"POST",item+"/admission/preview","reviewer",200,{"worker":worker.user_id})
+                await call(h,"POST",item+"/admission/approve","reviewer",200,
+                    {"worker":worker.user_id,"binding":preview["binding"],"consent":True})
+                await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
+                claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
+                dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":claim["claim_id"]})
+                body={"claim_id":claim["claim_id"],"dispatch_binding":dispatch["dispatch_binding"]}
+                await call(h,"POST",item+"/dispatch/run","reviewer",404,body)
+                with patch("platform_core.postgres_local_dispatch.LiteLLMLocalClient",return_value=local):
+                    await call(w,"POST",item+"/dispatch/run","worker",404,body)
+                    test.assertEqual(local.calls,0)
+                    await call(h,"POST",item+"/dispatch/approve","reviewer",200,{**body,"consent":True})
+                    result=await call(w,"POST",item+"/dispatch/run","worker",200,body)
+                    test.assertEqual(result["result"],"Supervised result")
+                    await call(w,"POST",item+"/dispatch/run","worker",409,body)
+                    test.assertEqual(local.calls,1)
+                state=await call(h,"GET",item+"/execution","reviewer",200)
+                test.assertEqual(state["outcome"]["result"],"Supervised result")
+                await call(h,"GET",item,"worker",403)
+                registry.set_enabled(fingerprint,False)
+                test.assertEqual((await w.get("/readyz")).status_code,401)
+                await call(w,"GET",item,"worker",401)
+            async with client(worker_socket) as anonymous:
+                with test.assertRaises(httpx.HTTPError):
+                    await anonymous.get("/readyz")
+    print("Native supervised task: real TLS human approval, mTLS claim, consent-bound deterministic dispatch, durable result and replay denial verified")
