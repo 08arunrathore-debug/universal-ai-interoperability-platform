@@ -1,6 +1,5 @@
 """Explicit second stage of v19 promotion. No historical scope release."""
 from dataclasses import dataclass
-from datetime import datetime
 import hashlib
 
 from cryptography.exceptions import InvalidSignature
@@ -89,14 +88,16 @@ def _catalog(conn):
     # role, without granting access to the protected sidecar tables.
     row=conn.execute("""SELECT p.prosrc,p.prosecdef,p.proconfig,
         p.proowner=d.datdba
-        FROM pg_catalog.pg_proc p CROSS JOIN pg_catalog.pg_database d
-        WHERE p.oid='uai_recovery_fence.guard_historical()'::regprocedure
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+        CROSS JOIN pg_catalog.pg_database d
+        WHERE n.nspname='uai_recovery_fence' AND p.proname='guard_historical' AND p.pronargs=0
         AND d.datname=pg_catalog.current_database()""").fetchone()
     if not row or (row[0],row[1],list(row[2] or ()),row[3])!=(
             _GUARD,True,["search_path=pg_catalog"],True):
         raise RecoveryError("historical recovery guard drift")
     rows=conn.execute("""SELECT c.relname,t.tgname,t.tgtype,t.tgenabled,
-        t.tgfoid='uai_recovery_fence.guard_historical()'::regprocedure,
+        EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+            WHERE p.oid=t.tgfoid AND pn.nspname='uai_recovery_fence' AND p.proname='guard_historical' AND p.pronargs=0),
         t.tgqual IS NULL,t.tgnargs,c.relowner=d.datdba
         FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -143,6 +144,29 @@ def _owner_check(conn,policy,approval_digest):
               p.release_receipt,p.target.database,dict(p.profiles))]:
         raise RecoveryError("activation receipt mismatch")
     _check_receipt(conn,p,policy.prepared_approval)
+    # The receipt is owner-only. The only extra runtime authority is USAGE
+    # of this namespace and EXECUTE on the exact boolean function.
+    acl=conn.execute("""WITH objects AS (
+        SELECT 'schema' AS kind,n.nspowner AS owner,
+          coalesce(n.nspacl,pg_catalog.acldefault('n',n.nspowner)) AS acl
+          FROM pg_catalog.pg_namespace n WHERE n.nspname='uai_recovery_activation'
+        UNION ALL SELECT 'table',c.relowner,coalesce(c.relacl,pg_catalog.acldefault('r',c.relowner))
+          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='uai_recovery_activation' AND c.relkind IN ('r','p','v','m','f','S')
+        UNION ALL SELECT 'function',p.proowner,coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))
+          FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+          WHERE n.nspname='uai_recovery_activation')
+        SELECT o.kind,pg_catalog.pg_get_userbyid(a.grantee),a.privilege_type,a.is_grantable,
+          a.grantor=o.owner FROM objects o CROSS JOIN LATERAL pg_catalog.aclexplode(o.acl) a
+        WHERE a.grantee<>o.owner""").fetchall()
+    expected={(kind,role,priv,False,True) for _,role in p.profiles
+        for kind,priv in (("schema","USAGE"),("function","EXECUTE"))}
+    if set(acl)!=expected or conn.execute("""SELECT 1 FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) acl
+        WHERE n.nspname='uai_recovery_activation' AND a.attnum>0 AND acl.grantee<>c.relowner LIMIT 1""").fetchone():
+        raise RecoveryError("activation receipt ACL mismatch")
     # Exact direct CONNECT inventory: owner and approved roles only, never PUBLIC.
     rows=conn.execute("""SELECT pg_catalog.pg_get_userbyid(a.grantee),a.is_grantable
         FROM pg_catalog.pg_database d CROSS JOIN LATERAL pg_catalog.aclexplode(
