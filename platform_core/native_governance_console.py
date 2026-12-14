@@ -116,6 +116,7 @@ def _html(mode):
 class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_tenant: StrictStr
+    expected_project: StrictStr
     consent: StrictBool
 
     def check(self, actor):
@@ -153,6 +154,8 @@ class RevisionConfirmation(Confirmation):
 
 class LabelConfirmation(RevisionConfirmation):
     classification: StrictInt
+    expected_kind: StrictStr
+    expected_resource: StrictStr
 
 
 class DLPConfirmation(RevisionConfirmation):
@@ -214,9 +217,13 @@ def install_console(app, principal_for, invoke, factory, database, port, *, mode
         try:
             if body is not None:
                 body.check(actor)
+                if body.expected_project != project:
+                    raise AccessDenied("project review mismatch")
                 if mode == "identity":
                     kwargs.update(consent=True, expected_binding=body.checked_binding())
                 elif mode == "document":
+                    if (body.expected_kind, body.expected_resource) != args:
+                        raise AccessDenied("document review mismatch")
                     args += (body.classification,)
                     kwargs["expected_revision"] = body.revision()
                 else:
@@ -232,7 +239,7 @@ def install_console(app, principal_for, invoke, factory, database, port, *, mode
     def review(actor, project, current, proposed, confirmation, allowed):
         return {"tenant_id": actor.tenant_id, "project": project, "current": _wire(current),
                 "proposed": proposed, "can_confirm": allowed,
-                "confirmation": {"expected_tenant": actor.tenant_id, **confirmation} if allowed else None}
+                "confirmation": {"expected_tenant": actor.tenant_id, "expected_project": project, **confirmation} if allowed else None}
 
     route = api + "/projects/{project}"
     if mode == "identity":
@@ -252,7 +259,8 @@ def install_console(app, principal_for, invoke, factory, database, port, *, mode
         async def label_review(project: str, kind: str, ident: str, body: LabelDraft, authorization: list[str] | None = Header(default=None)):
             actor, result = await call(authorization, "preview_label", project, kind, ident, body.classification)
             return review(actor, project, result, {"kind": kind, "resource_id": ident, "classification": body.classification},
-                          {"classification": body.classification, "expected_revision": str(result["revision"])},
+                          {"classification": body.classification, "expected_revision": str(result["revision"]),
+                           "expected_kind": kind, "expected_resource": ident},
                           body.classification > result["classification"])
 
         @app.post(route + "/labels/{kind}/{ident}/confirm")
