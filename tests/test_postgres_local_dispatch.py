@@ -5,6 +5,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from platform_core.context_store import AccessDenied, Conflict, NotFound
+from platform_core.postgres_persistence import PersistenceError
 from platform_core.model_gateway import GatewayUnavailable
 from platform_core.postgres_local_dispatch import PostgresLocalDispatch
 from test_postgres_execution_attempts import AttemptFixture
@@ -130,3 +131,63 @@ class DispatchTests(AttemptFixture,unittest.TestCase):
         with self.assertRaises(Conflict):
             self.execute()
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_outcomes").fetchone()[0],0)
+
+
+class V19DispatchTests(DispatchTests):
+    def setUp(self):
+        super().setUp()
+        self.f.db.executescript("""
+            CREATE TABLE uai_persistence.execution_token_usage(
+                tenant_id,project_id,task_id,claim_id,attempt_id,outcome_binding,dispatch_binding,
+                model,model_digest,prompt_tokens,completion_tokens,usage_binding,
+                PRIMARY KEY(tenant_id,project_id,task_id));
+        """)
+        # The fixture emulates only SQL shape; real PG covers actual grants.
+        original=self.f.execute
+        def execute(sql,args=()):
+            if "pg_catalog.has_table_privilege" in sql:
+                return self.f.db.execute("SELECT 1,1")
+            return original(sql,args)
+        self.f.execute=execute
+        self.dispatch=PostgresLocalDispatch(self.database,client=self.client,accounting_version=19)
+
+    def test_exact_provider_report_persisted_once(self):
+        self.consent()
+        outcome=self.execute()
+        rows=self.f.db.execute("""SELECT tenant_id,project_id,task_id,claim_id,attempt_id,
+            outcome_binding,dispatch_binding,model,model_digest,prompt_tokens,completion_tokens
+            FROM uai_persistence.execution_token_usage""").fetchall()
+        self.assertEqual(rows,[("t","p",self.ident,self.claim["claim_id"],outcome["attempt_id"],
+            outcome["outcome_binding"],self.binding,"fixture:tag","a"*64,8,4)])
+        with self.assertRaises(Conflict):
+            self.execute()
+        self.assertEqual(len(self.client.calls),1)
+
+    def test_usage_insert_failure_rolls_back_terminal_outcome(self):
+        self.consent()
+        self.f.fail=("INSERT INTO uai_persistence.execution_token_usage","XX000")
+        with self.assertRaises(PersistenceError):
+            self.execute()
+        self.f.fail=None
+        for table in ("execution_outcomes","execution_token_usage"):
+            self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence."+table).fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],1)
+        with self.assertRaises(Conflict):
+            self.execute()
+        self.assertEqual(len(self.client.calls),1)
+        self.clock+=timedelta(seconds=100)
+        self.assertEqual(self.recover()["status"],"unknown")
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_token_usage").fetchone()[0],0)
+
+    def test_missing_ledger_privilege_blocks_before_inference(self):
+        self.consent()
+        original=self.f.execute
+        def execute(sql,args=()):
+            if "pg_catalog.has_table_privilege" in sql:
+                return self.f.db.execute("SELECT 0,1")
+            return original(sql,args)
+        self.f.execute=execute
+        with self.assertRaisesRegex(Conflict,"accounting unavailable"):
+            self.execute()
+        self.assertEqual(self.client.calls,[])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)
