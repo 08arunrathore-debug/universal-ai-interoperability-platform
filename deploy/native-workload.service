@@ -1,0 +1,37 @@
+# Illustrative unit; independent operator review and provisioning required.
+[Unit]
+Description=Unified AI private native workload knowledge listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uaip-workload
+Group=uaip-workload
+WorkingDirectory=/opt/uaip
+ExecStartPre=/opt/uaip/.venv/bin/python -m platform_core.native_workload_service check --config /var/lib/uaip-workload/service.json
+ExecStart=/opt/uaip/.venv/bin/python -m platform_core.native_workload_service serve --config /var/lib/uaip-workload/service.json
+Restart=no
+TimeoutStartSec=90s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/uaip-workload
+LimitNOFILE=1024
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

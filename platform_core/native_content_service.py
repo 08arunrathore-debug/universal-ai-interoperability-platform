@@ -70,13 +70,19 @@ class ServiceConfig:
     key:Path
     audit_path:Path
     monitor_interval:int
+    client_ca:Path | None=None
 
 
 def load_config(path):
+    return _load_config(path,workload=False)
+
+
+def _load_config(path,*,workload):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
-        if type(obj) is not dict or set(obj)!=_FIELDS or type(obj["version"]) is not int or obj["version"]!=1:
+        fields=_FIELDS | ({"client_ca"} if workload else set())
+        if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
             raise ValueError("unsupported configuration")
         if type(obj["port"]) is not int or not 1024<=obj["port"]<=65535:
             raise ValueError("unprivileged port required")
@@ -84,19 +90,23 @@ def load_config(path):
             raise ValueError("bounded health interval required")
         endpoint=NativeEndpoint(obj["host"],obj["db_port"])
         roles=obj["roles"]
-        if type(roles) is not dict or set(roles)!={"context","document"}:
-            raise ValueError("fixed content role inventory required")
+        profiles=("knowledge","promotion","ingest") if workload else ("context","document")
+        if type(roles) is not dict or set(roles)!=set(profiles):
+            raise ValueError("fixed service role inventory required")
         specs=[]
-        for name in ("context","document"):
+        for name in profiles:
             row=roles[name]
             if type(row) is not dict or set(row)!={"role","password_file"}:
                 raise ValueError("explicit role and secret file required")
             target=PostgresTarget(obj["database"],row["role"])
             specs.append((name,target,_private(row["password_file"])))
-        if specs[0][1].role==specs[1][1].role:
+        if len({item[1].role for item in specs})!=len(specs):
             raise ValueError("distinct roles required")
-        paths=tuple(_private(obj[name]) for name in ("db_ca","client_secret_file","certificate","key","audit_path"))
-        if len(set((source,*paths,*(item[2] for item in specs))))!=8:
+        names=("db_ca","client_secret_file","certificate","key","audit_path")
+        if workload:
+            names+=("client_ca",)
+        paths=tuple(_private(obj[name]) for name in names)
+        if len(set((source,*paths,*(item[2] for item in specs))))!=1+len(paths)+len(specs):
             raise ValueError("distinct private files required")
         for field in ("issuer","introspection_endpoint"):
             parts=urlsplit(obj[field])
@@ -114,8 +124,13 @@ def load_config(path):
             if ident in bindings:
                 raise ValueError("duplicate identity")
             bindings[ident]=Principal(row["tenant"],row["user"])
+        binding_type=NativeHumanBindings
+        if workload:
+            from .postgres_workload_api import NativeServiceBindings
+            binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
-            NativeHumanBindings(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"])
+            binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
+            paths[5] if workload else None)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 
@@ -135,15 +150,12 @@ def build_deployment(config):
             return psycopg.connect(host=config.endpoint.host,port=config.endpoint.port,
                 dbname=target.database,user=target.role,password=password,sslmode="verify-full",
                 sslrootcert=str(config.db_ca),gssencmode="disable",connect_timeout=5,
-                application_name="uaip-native-content",autocommit=True)
+                application_name="uaip-native-workload" if config.client_ca else "uaip-native-content",autocommit=True)
         databases[name]=PostgresDatabase(target,connect)
     return NativeDeployment(config.endpoint,databases)
 
 
-def prepare(config):
-    """Construct only the fixed native human content API with guarded roles."""
-    deployment=build_deployment(config)
-    deployment.verify_runtime()
+def _check_server_certificate(config):
     cert=x509.load_pem_x509_certificate(_read(config.certificate,1024*1024))
     now=datetime.now(timezone.utc)
     if not cert.not_valid_before_utc<=now<=cert.not_valid_after_utc:
@@ -152,6 +164,17 @@ def prepare(config):
     sans=cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     if ipaddress.ip_address("127.0.0.1") not in sans.get_values_for_type(x509.IPAddress):
         raise DeploymentError("loopback IP server certificate required")
+
+
+def prepare(config):
+    """Construct only the fixed native human content API with guarded roles."""
+    if (type(config) is not ServiceConfig or config.client_ca is not None
+            or type(config.bindings) is not NativeHumanBindings
+            or {item[0] for item in config.roles}!={"context","document"}):
+        raise DeploymentError("fixed human content configuration required")
+    deployment=build_deployment(config)
+    deployment.verify_runtime()
+    _check_server_certificate(config)
     audit=ContextStore(config.audit_path)
     app=create_postgres_app(deployment.runtime_database("context"),deployment.runtime_database("document"),
         config.bindings,config.verifier,audit_store=audit)
