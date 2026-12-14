@@ -24,6 +24,12 @@ def _capture_candidate_connection(conn, key, max_rows=100000):
         raise ValueError("32-byte verification key required")
     if type(max_rows) is not int or not 1 <= max_rows <= 1000000:
         raise ValueError("bounded row limit required")
+    _verify_candidate_schema(conn)
+    return _capture_rows(conn, 19, key, max_rows, _TABLES)
+
+
+def _verify_candidate_schema(conn):
+    """Check the exact staged migration history and relation inventory."""
     if tuple(m.version for m in _CHAIN) != tuple(range(1, 20)):
         raise RecoveryVerificationError("candidate migration chain changed")
     ledger = conn.execute("""SELECT version,digest FROM uai_persistence.schema_migrations
@@ -36,7 +42,6 @@ def _capture_candidate_connection(conn, key, max_rows=100000):
     expected = {(table.split(".")[1], "r") for table in _TABLES} | {(_SEQUENCE, "S")}
     if {tuple(row) for row in relations} != expected:
         raise RecoveryVerificationError("candidate relation inventory mismatch")
-    return _capture_rows(conn, 19, key, max_rows, _TABLES)
 
 
 def capture_candidate_manifest(database, *, key, max_rows=100000):
