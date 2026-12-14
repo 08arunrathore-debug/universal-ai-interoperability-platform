@@ -77,6 +77,22 @@ class PostgresPolicyExpansion:
         return min(self._policy._authorize(conn,proposer,project),
                    self._policy._authorize(conn,reviewer,project))
 
+    def current(self,actor,project):
+        return self._policy.get(actor,project)
+
+    def preview_proposal(self,actor,project,reviewer,classification,permissions,subject_types,*,expected_revision):
+        _identifier(reviewer,"reviewer")
+        _revision(expected_revision)
+        new=_validate(classification,permissions,subject_types)
+        with self._tx(read_only=True) as conn:
+            key=(actor.tenant_id,project)
+            clearance=self._actors(conn,actor,Principal(key[0],reviewer),project)
+            old=self._policy._load(conn,key)
+            if old["revision"]!=expected_revision:
+                raise Conflict("policy revision changed")
+            _expansion(old,new,clearance)
+            return {"current":old,"proposed":new,"proposer":actor.user_id,"reviewer":reviewer}
+
     def propose(self,actor,project,reviewer,classification,permissions,subject_types,*,expected_revision):
         _identifier(reviewer,"reviewer")
         _revision(expected_revision)
@@ -167,7 +183,7 @@ class ExpansionApproval(ExpansionReview):
     consent:StrictBool
 
 
-def create_postgres_policy_expansion_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_policy_expansion_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human expansion configuration required")
@@ -199,4 +215,7 @@ def create_postgres_policy_expansion_app(database,bindings,verifier,*,audit_stor
     async def approve(project:str,proposal:str,body:ExpansionApproval,authorization:list[str]|None=Header(default=None)):
         return await call(authorization,"policy.expand.approve","approve",project,proposal,**body.model_dump())
 
+    if browser_port is not None:
+        from .native_policy_console import install_console
+        install_console(app,principal_for,invoke,factory,database,browser_port,kind="policy-expansion")
     return app
