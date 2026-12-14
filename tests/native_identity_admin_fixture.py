@@ -14,6 +14,7 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.native_health_monitor import Target, probe
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_identity_admin_service import load_config, prepare
@@ -139,6 +140,8 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
                     test.assertEqual(response.status_code,status,response.text)
                     return response.json()
                 test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
+                sample=await probe(Target("identity-admin",listener.getsockname()[1],root/"ca.pem"))
+                test.assertEqual(sample.status,"ready")
                 body={"consent":True}
                 await call("POST",endpoint,"limited",403,body)
                 await call("POST",endpoint,"unmapped",403,body)
