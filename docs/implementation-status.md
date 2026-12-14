@@ -250,3 +250,5 @@ Native policy consoles (partial): [restrictive review and independent expansion 
 Native identity and document governance consoles (partial): [same-origin identity suspension, restrictive document classification and DLP enablement review and confirmation](phase3-native-governance-consoles.md). External directory revocation, full browser acceptance and production rollout remain open.
 
 Native browser administration acceptance (partial): [required Chromium DOM and network acceptance on disposable supervised PostgreSQL/TLS services](phase3-native-browser-acceptance.md) covers dashboard, project, membership, application, policy proposal/approval, identity, labels and DLP. CI evidence, cross-browser/accessibility, external IdP and production acceptance remain open.
+
+Native execution usage reporting (partial): [human-only read-only project output allowance and durable outcome aggregates](phase3-native-execution-usage.md), no new runtime privileges. Provider billing, prompt usage, reconciliation, and FinOps browser views remain open.
