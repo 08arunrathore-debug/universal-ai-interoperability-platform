@@ -6,14 +6,12 @@ The candidate can be rehearsed on isolated disposable databases.
 import hmac
 import re
 
-from .postgres_migrations import MIGRATIONS
+from .postgres_migrations import SUPPORTED_MIGRATIONS
 from .postgres_persistence import PostgresDatabase
 from .postgres_recovery_verification import (
     RecoveryManifest, RecoveryVerificationError, _capture_rows, _migration_tables,
 )
-from .postgres_token_accounting_candidate import CANDIDATE
-
-_CHAIN = (*MIGRATIONS, CANDIDATE)
+_CHAIN = SUPPORTED_MIGRATIONS
 _TABLES = tuple(_migration_tables(_CHAIN))
 _SEQUENCE = "audit_events_seq_seq"
 
