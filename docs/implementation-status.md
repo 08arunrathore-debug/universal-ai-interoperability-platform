@@ -228,3 +228,5 @@ Native project administration (partial): [dedicated operator-mapped human projec
 Native membership administration (partial): [separate human TLS listener, scoped role changes and revision-bound atomic audit](phase3-native-membership-administration.md). Policy management, identity deprovisioning, application lifecycle and native dashboard remain open.
 
 Native application administration (partial): [restricted human TLS inventory lifecycle, disabled-by-default registration, CAS status and bound private knowledge access](phase3-native-application-administration.md). Native connection activity, broader identity deprovisioning and production deployment remain open.
+
+Native identity deprovisioning (partial): [one-way tenant-wide suspension, atomic membership removal, restricted TLS listener and previously consented task fencing](phase3-native-identity-deprovisioning.md). External identity/certificate revocation, SCIM, recovery and production acceptance remain separate.
