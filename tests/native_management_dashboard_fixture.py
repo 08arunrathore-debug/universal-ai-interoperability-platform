@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from platform_core.native_health_monitor import Target, probe
+from native_browser_fixture import enabled as browser_enabled, verify_dashboard_browser
 from platform_core.context_store import Principal
 from platform_core.native_management_dashboard_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -121,6 +122,8 @@ async def verify_management_dashboard(test,database,dsn,roles,role_dsns):
                 test.assertEqual((await call("GET",path+"/policy","admin",200))["classification"],1)
                 test.assertFalse((await call("GET",path+"/dlp","admin",200))["personal_data"])
                 test.assertEqual((await call("GET",path+"/applications","foreign",200))["items"],[])
+                if browser_enabled():
+                    await verify_dashboard_browser(root,str(client.base_url).rstrip("/"),project,first["application_id"])
                 for method in ("POST","PUT","DELETE","PATCH"):
                     await call(method,path+"/policy","admin",405,{})
                 with database.transaction() as conn:
