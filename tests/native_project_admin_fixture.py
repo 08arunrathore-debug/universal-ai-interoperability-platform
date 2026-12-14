@@ -14,6 +14,7 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.native_health_monitor import Target, probe
 from platform_core.context_store import Principal
 from platform_core.native_project_admin_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -93,6 +94,8 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns):
                     test.assertEqual(result.status_code,status)
                     return result.json()
                 test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
+                sample=await probe(Target("project-admin",listener.getsockname()[1],root/"ca.pem"))
+                test.assertEqual(sample.status,"ready")
                 body={"project_id":"new-project","classification":1}
                 await call("POST",path,"limited",403,body)
                 await call("POST",path,"unmapped",403,body)

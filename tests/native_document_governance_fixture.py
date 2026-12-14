@@ -14,6 +14,7 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.native_health_monitor import Target, probe
 from platform_core.content_policy import ContentRejected
 from platform_core.context_store import AccessDenied, NotFound, Principal
 from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
@@ -151,6 +152,8 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                     test.assertEqual(response.status_code,status,response.text)
                     return response.json()
                 test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
+                health_sample=await probe(Target("document-governance",listener.getsockname()[1],root/"ca.pem"))
+                test.assertEqual(health_sample.status,"ready")
                 label=path+"/document-labels/context/"+cid
                 body={"classification":2,"expected_revision":0}
                 test.assertEqual((await call("GET",label,"admin",200))["revision"],0)

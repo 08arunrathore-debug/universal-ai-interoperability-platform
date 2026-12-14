@@ -15,6 +15,7 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
+from platform_core.native_health_monitor import Target, probe
 from platform_core.context_store import AccessDenied, Principal
 from platform_core.native_policy_expansion_service import load_config, prepare
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
@@ -114,6 +115,8 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
                     test.assertEqual(response.status_code,status,response.text)
                     return response.json()
                 test.assertEqual((await client.get("/readyz")).json(),{"status":"ready"})
+                sample=await probe(Target("policy-expansion",listener.getsockname()[1],root/"ca.pem"))
+                test.assertEqual(sample.status,"ready")
                 body=proposed|{"reviewer":reviewer.user_id}
                 await call("POST",path,"limited",403,body)
                 await call("POST",path,"unmapped",403,body)

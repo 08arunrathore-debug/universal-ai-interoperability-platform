@@ -16,8 +16,17 @@ import httpx
 
 from .native_content_service import _private, _read, _pairs
 
-SERVICES=("content","workload","task-human","task-worker","action-human",
-          "action-worker","outbox","mcp-human","mcp-worker")
+LEGACY_SERVICES=("content","workload","task-human","task-worker","action-human",
+                 "action-worker","outbox","mcp-human","mcp-worker")
+ADMIN_SERVICES=("project-admin","membership-admin","application-admin","identity-admin",
+                "policy-admin","policy-expansion","document-governance","management-dashboard")
+SERVICES=LEGACY_SERVICES+ADMIN_SERVICES
+
+
+def _inventory(version):
+    if type(version) is not int or version not in (1,2):
+        raise MonitorError("unsupported monitoring inventory version")
+    return LEGACY_SERVICES if version==1 else SERVICES
 WORKLOADS=frozenset(("workload","task-worker","action-worker","outbox","mcp-worker"))
 _STATUSES=frozenset(("ready","not-ready","denied","unreachable","invalid"))
 
@@ -41,6 +50,7 @@ class Config:
     state:Path
     threshold:int
     binding:str
+    version:int=2
 
 
 @dataclass(frozen=True)
@@ -53,20 +63,22 @@ def load_config(path):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
-        if type(obj) is not dict or set(obj)!={"version","state","failure_threshold","services"} or type(obj["version"]) is not int or obj["version"]!=1:
+        if type(obj) is not dict or set(obj)!={"version","state","failure_threshold","services"}:
             raise ValueError("exact monitor configuration required")
+        version=obj["version"]
+        inventory=_inventory(version)
         threshold=obj["failure_threshold"]
         if type(threshold) is not int or not 1<=threshold<=5:
             raise ValueError("bounded threshold required")
         state=_private(obj["state"])
         rows=obj["services"]
-        if type(rows) is not dict or set(rows)!=set(SERVICES):
+        if type(rows) is not dict or set(rows)!=set(inventory):
             raise ValueError("complete fixed service inventory required")
         targets=[]
         exclusive={source,state}
         cas=set()
         ports=set()
-        for name in SERVICES:
+        for name in inventory:
             row=rows[name]
             expected={"port","ca"} | ({"certificate","key"} if name in WORKLOADS else set())
             if type(row) is not dict or set(row)!=expected:
@@ -88,7 +100,7 @@ def load_config(path):
             targets.append(Target(name,port,ca,cert,key))
         # Pin the monitoring inventory and threshold, not secret bytes.
         binding=hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-        return Config(tuple(targets),state,threshold,binding)
+        return Config(tuple(targets),state,threshold,binding,version)
     except Exception:
         raise MonitorError("invalid private monitoring configuration") from None
 
@@ -170,14 +182,15 @@ def _open_state(config):
 
 
 def _record(db,config,samples):
-    if set(samples)!=set(SERVICES):
+    inventory=_inventory(config.version)
+    if set(samples)!=set(inventory):
         raise MonitorError("incomplete health sampling")
     alerts=[]
     metrics={}
     now=int(time.time())
     with db:
         db.execute("BEGIN IMMEDIATE")
-        for name in SERVICES:
+        for name in inventory:
             sample=samples[name]
             if type(sample) is not Sample or sample.status not in _STATUSES or type(sample.latency_ms) is not int or sample.latency_ms<0:
                 raise MonitorError("invalid health sample")
@@ -198,16 +211,20 @@ def _record(db,config,samples):
             metrics[name]={"status":sample.status,"latency_ms":sample.latency_ms,
                 "samples":count,"successful_samples":successes,"consecutive_failures":streak,
                 "alert_active":bool(alert)}
-    return {"checked_at":now,"all_ready":all(v["status"]=="ready" for v in metrics.values()),
+    return {"inventory_version":config.version,"monitored_services":len(inventory),
+            "complete_inventory":config.version==2,"checked_at":now,"all_ready":all(v["status"]=="ready" for v in metrics.values()),
             "services":metrics,"transitions":alerts}
 
 
 async def run_cycle(config):
-    if type(config) is not Config or tuple(t.name for t in config.targets)!=SERVICES:
+    if type(config) is not Config:
+        raise MonitorError("complete fixed monitoring inventory required")
+    inventory=_inventory(config.version)
+    if tuple(t.name for t in config.targets)!=inventory:
         raise MonitorError("complete fixed monitoring inventory required")
     with _exclusive_state(config.state),closing(_open_state(config)) as db:
         results=await asyncio.gather(*(probe(target) for target in config.targets))
-        return _record(db,config,dict(zip(SERVICES,results,strict=True)))
+        return _record(db,config,dict(zip(inventory,results,strict=True)))
 
 
 def main(argv=None):

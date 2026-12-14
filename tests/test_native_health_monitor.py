@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from platform_core.native_health_monitor import (
-    SERVICES, WORKLOADS, MonitorError, Sample, load_config, run_cycle)
+    SERVICES, LEGACY_SERVICES, ADMIN_SERVICES, WORKLOADS, MonitorError, Sample, load_config, run_cycle)
 
 
 class NativeMonitorTests(unittest.IsolatedAsyncioTestCase):
@@ -15,7 +15,7 @@ class NativeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temp.cleanup)
         self.root=Path(temp.name)
         ca=self.file("ca")
-        self.obj={"version":1,"state":self.file("state",""),"failure_threshold":2,"services":{}}
+        self.obj={"version":2,"state":self.file("state",""),"failure_threshold":2,"services":{}}
         for index,name in enumerate(SERVICES):
             row={"port":8800+index,"ca":ca}
             if name in WORKLOADS:
@@ -32,7 +32,15 @@ class NativeMonitorTests(unittest.IsolatedAsyncioTestCase):
         return load_config(self.file("monitor.json",json.dumps(self.obj)))
 
     def test_exact_inventory_and_private_files(self):
-        self.assertEqual(len(self.config().targets),9)
+        self.assertEqual(len(self.config().targets),17)
+        self.assertEqual(set(ADMIN_SERVICES),set(SERVICES)-set(LEGACY_SERVICES))
+        self.assertFalse(set(ADMIN_SERVICES)&WORKLOADS)
+        admin=self.obj["services"].pop("identity-admin")
+        with self.assertRaises(MonitorError): self.config()
+        self.obj["services"]["identity-admin"]=admin
+        admin["certificate"]=self.file("unexpected.pem")
+        with self.assertRaises(MonitorError): self.config()
+        del admin["certificate"]
         self.obj["failure_threshold"]=True
         with self.assertRaises(MonitorError): self.config()
         self.obj["failure_threshold"]=2
@@ -56,6 +64,10 @@ class NativeMonitorTests(unittest.IsolatedAsyncioTestCase):
         with patch("platform_core.native_health_monitor.probe",side_effect=fake):
             one=await run_cycle(config)
             self.assertFalse(one["all_ready"])
+            self.assertEqual(one["inventory_version"],2)
+            self.assertEqual(one["monitored_services"],17)
+            self.assertTrue(one["complete_inventory"])
+            self.assertEqual(set(one["services"]),set(SERVICES))
             self.assertEqual(one["transitions"],[])
             two=await run_cycle(self.config())
             self.assertEqual(two["transitions"],[{"service":"outbox","transition":"failure"}])
@@ -73,3 +85,43 @@ class NativeMonitorTests(unittest.IsolatedAsyncioTestCase):
             self.obj["failure_threshold"]=3
             with self.assertRaises(MonitorError):
                 await run_cycle(self.config())
+
+    async def test_new_admin_alerts_and_legacy_binding(self):
+        all_rows=dict(self.obj["services"])
+        self.obj["version"]=1
+        self.obj["services"]={k:v for k,v in all_rows.items() if k in LEGACY_SERVICES}
+        legacy=self.config()
+        self.assertEqual(len(legacy.targets),9)
+        async def healthy(target):
+            return Sample("ready",1)
+        with patch("platform_core.native_health_monitor.probe",side_effect=healthy):
+            result=await run_cycle(legacy)
+            self.assertTrue(result["all_ready"])
+            self.assertFalse(result["complete_inventory"])
+            self.assertEqual(result["inventory_version"],1)
+            self.assertEqual(result["monitored_services"],9)
+            self.assertEqual(set(result["services"]),set(LEGACY_SERVICES))
+            self.obj["version"]=2
+            self.obj["services"]=all_rows
+            with self.assertRaises(MonitorError):
+                await run_cycle(self.config())
+        self.obj["state"]=self.file("expanded-state","")
+        self.obj["failure_threshold"]=1
+        async def failing(target):
+            return Sample("not-ready" if target.name in ADMIN_SERVICES else "ready",3)
+        with patch("platform_core.native_health_monitor.probe",side_effect=failing):
+            result=await run_cycle(self.config())
+            self.assertFalse(result["all_ready"])
+            self.assertEqual({t["service"] for t in result["transitions"]},set(ADMIN_SERVICES))
+            self.assertTrue(all(result["services"][n]["alert_active"] for n in ADMIN_SERVICES))
+        with patch("platform_core.native_health_monitor.probe",side_effect=healthy):
+            result=await run_cycle(self.config())
+            self.assertTrue(result["all_ready"])
+            self.assertEqual({t["service"] for t in result["transitions"] if t["transition"]=="recovery"},set(ADMIN_SERVICES))
+            self.assertTrue(all(result["services"][n]["samples"]==2 for n in ADMIN_SERVICES))
+
+    def test_invalid_inventory_version(self):
+        for version in (True,0,3,"2"):
+            self.obj["version"]=version
+            with self.assertRaises(MonitorError):
+                self.config()
