@@ -1,0 +1,127 @@
+"""CI-only physical archive rehearsal, never a live migration or restore API."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import psycopg
+from psycopg.conninfo import make_conninfo
+
+from platform_core.model_gateway import LocalModelTarget
+from platform_core.postgres_backup import (
+    _check_isolated_connection, _keys, _open_archive, _private_file, _seal, restore,
+)
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, SchemaMigrator
+from platform_core.postgres_recovery_verification import RecoveryVerificationError, capture_manifest
+from platform_core.postgres_token_accounting_candidate import CANDIDATE, insert_usage, usage_record
+from platform_core.postgres_v19_recovery_candidate import capture_candidate_manifest, verify_candidate_manifest
+from platform_core.recovery import RecoveryError
+
+
+class _Tools:
+    def dump(self, target, archive, version):
+        if version not in (18, 19):
+            raise AssertionError("unexpected rehearsal version")
+        with archive.open("wb") as output:
+            subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
+                "--no-password", "--username="+target.role, "--dbname="+target.database,
+                "--format=custom", "--schema=uai_persistence", "--extension=vector",
+                "--no-owner", "--no-privileges", "--no-tablespaces"],
+                stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+
+    def restore(self, target, archive):
+        with archive.open("rb") as source:
+            subprocess.run(["docker", "exec", "-i", "uai-postgres-ci", "pg_restore",
+                "--no-password", "--username="+target.role, "--dbname="+target.database,
+                "--single-transaction", "--exit-on-error", "--no-owner", "--no-privileges",
+                "--no-tablespaces"], stdin=source, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=True, timeout=60)
+
+
+def verify_v19_archive_rehearsal(test, database, dsn):
+    test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
+    test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+    names = ("uai_ci_v19_source", "uai_ci_v19_restore")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for name in names:
+            conn.execute(psycopg.sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(psycopg.sql.Identifier(name)))
+            conn.execute(psycopg.sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(psycopg.sql.Identifier(name)))
+    def clone(name):
+        return PostgresDatabase(PostgresTarget(name, database.target.role),
+            lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
+    source, target = map(clone, names)
+    tools = _Tools()
+    key = os.urandom(32)
+    encryption, manifest_key = _keys(key)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        archive = _private_file(root/"original")
+        tools.dump(database.target, archive, 18)
+        tools.restore(source.target, archive)
+        with source.transaction() as conn:
+            test.assertEqual(SchemaMigrator._ledger(conn), 18)
+            _check_isolated_connection(conn, conn.info.server_version//10000, require_empty=False)
+            rows = conn.execute("""SELECT o.tenant_id,o.project_id,o.task_id,o.claim_id,o.attempt_id,
+                    o.outcome_binding,c.dispatch_binding,a.tokens
+                FROM uai_persistence.execution_outcomes o
+                JOIN uai_persistence.local_dispatch_consents c USING(tenant_id,project_id,task_id,claim_id)
+                JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
+                WHERE o.tenant_id='t' AND o.project_id='native-task-api'
+                    AND o.status='completed' AND o.reported_tokens=4""").fetchall()
+            test.assertEqual(len(rows), 1)
+            tenant, project, task, claim, attempt, outcome, dispatch, reserved = rows[0]
+            for statement in CANDIDATE.statements:
+                conn.execute(statement)
+            # An unregistered candidate relation must not be omitted by a v18 manifest.
+            from platform_core.postgres_recovery_verification import _capture_connection
+            with test.assertRaises(RecoveryVerificationError):
+                _capture_connection(conn, 18, manifest_key, 100000)
+            conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
+                         (19, CANDIDATE.digest))
+            record = usage_record(tenant_id=tenant, project_id=project, task_id=task,
+                claim_id=claim, attempt_id=attempt, outcome_binding=outcome,
+                dispatch_binding=dispatch, target=LocalModelTarget("fixture:tag","a"*64,64),
+                prompt_tokens=20, completion_tokens=4, reserved_tokens=reserved)
+            insert_usage(conn, record)
+        expected = capture_candidate_manifest(source, key=manifest_key)
+        test.assertEqual(expected.version, 19)
+        with test.assertRaises(RecoveryVerificationError):
+            capture_manifest(source, expected_version=18, key=manifest_key)
+        candidate = _private_file(root/"candidate")
+        sealed = _private_file(root/"sealed")
+        tools.dump(source.target, candidate, 19)
+        test.assertEqual(verify_candidate_manifest(source, expected, key=manifest_key), expected)
+        _seal(candidate, sealed, {"source":source.target.database, "version":19,
+            "major":expected.server_major,"digest":expected.digest}, encryption)
+        # Existing production restore must reject the candidate before invoking pg_restore.
+        with test.assertRaisesRegex(RecoveryError, "unsupported backup schema version"):
+            restore(target, sealed, key, tools=tools, isolated=True)
+        with target.transaction(read_only=True) as conn:
+            _check_isolated_connection(conn, expected.server_major, require_empty=True)
+        plain = _private_file(root/"plain")
+        decoded = _private_file(root/"decoded")
+        metadata = _open_archive(sealed, plain, decoded, encryption)
+        test.assertEqual(metadata["version"], 19)
+        test.assertEqual(metadata["digest"], expected.digest)
+        tools.restore(target.target, decoded)
+        test.assertEqual(verify_candidate_manifest(target, expected, key=manifest_key), expected)
+        with target.transaction(read_only=True) as conn:
+            test.assertEqual(conn.execute("""SELECT prompt_tokens,completion_tokens,usage_binding
+                FROM uai_persistence.execution_token_usage""").fetchone(),
+                (20,4,record["usage_binding"]))
+            test.assertFalse(conn.execute("""SELECT pg_catalog.has_database_privilege(
+                'uai_ci_dispatch',current_database(),'CONNECT')""").fetchone()[0])
+        # A restored accounting row must not be silently omitted or modified.
+        for statement in ("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21",
+                          "DELETE FROM uai_persistence.execution_token_usage"):
+            with target.transaction() as conn:
+                conn.execute(statement)
+            with test.assertRaisesRegex(RecoveryVerificationError, "candidate manifest mismatch"):
+                verify_candidate_manifest(target, expected, key=manifest_key)
+        with target.transaction() as conn:
+            conn.execute("CREATE TABLE uai_persistence.unexpected_candidate_relation(id integer)")
+        with test.assertRaisesRegex(RecoveryVerificationError, "relation inventory mismatch"):
+            capture_candidate_manifest(target, key=manifest_key)
+    # Both clones remain owner-only in the disposable container; no release.
+    test.assertEqual(SchemaMigrator(database).status()["version"], 18)
+    print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")
