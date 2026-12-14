@@ -13,8 +13,8 @@ from platform_core.postgres_v19_promotion import PromotionPolicy, promotion_payl
 from platform_core.recovery import RecoveryError
 
 
-def signed_policy(target,endpoint,manifest,receipt,profiles,now):
-    operator,reviewer=Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate()
+def signed_policy(target,endpoint,manifest,receipt,profiles,now,*,keys=None):
+    operator,reviewer=keys if keys is not None else (Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate())
     policy=PromotionPolicy(target,endpoint,manifest,receipt,"c"*64,profiles,
         "operator",operator.public_key().public_bytes_raw(),
         "reviewer",reviewer.public_key().public_bytes_raw(),

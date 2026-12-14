@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from psycopg.conninfo import conninfo_to_dict
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from platform_core.native_deployment import NativeEndpoint
 from platform_core.postgres_runtime_role import ContextRuntimeRole, LocalDispatchRuntimeRole
@@ -14,14 +15,15 @@ from platform_core.recovery import RecoveryError
 from test_postgres_v19_promotion import signed_policy
 
 
-def verify_promotion(test,database,dsn,report,key,tools,root):
+def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
     test.assertEqual(database.target.database,"uai_ci_v19_fenced")
     params=conninfo_to_dict(dsn)
     test.assertEqual(params["sslmode"],"verify-full")
     endpoint=NativeEndpoint(params["host"],int(params["port"]))
     now=datetime.now(timezone.utc)
+    keys=(Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate())
     policy,approvals=signed_policy(database.target,endpoint,report["manifest"],
-        report["receipt"],(("context","uai_ci_context"),("dispatch","uai_ci_dispatch")),now)
+        report["receipt"],(("context","uai_ci_context"),("dispatch","uai_ci_dispatch")),now,keys=keys)
 
     def prepare(policy=policy,approvals=approvals,key=key):
         return prepare_runtime_grants(database,policy,approvals,key,now=now,
@@ -69,4 +71,6 @@ def verify_promotion(test,database,dsn,report,key,tools,root):
         prepare()
     with test.assertRaisesRegex(RecoveryError,"prepared promotion cannot be archived"):
         _backup_candidate(database,root/"prepared-v19.enc",key,tools=tools,writers_fenced=True)
+    from native_v19_connect_rehearsal import verify_connect
+    verify_connect(test,database,role_dsns,policy,approvals,result,keys,key,now)
     print("Native v19 signed promotion: atomic grant preparation, rollback, one-use receipt, historical fences and owner-only CONNECT verified")

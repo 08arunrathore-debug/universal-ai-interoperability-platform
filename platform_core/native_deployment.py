@@ -82,11 +82,13 @@ class NativeEndpoint:
 
 class _VerifiedRuntimeDatabase(PostgresDatabase):
     """Use the reviewed endpoint on every actual application transaction."""
-    def __init__(self,database,endpoint,schema_version=18):
+    def __init__(self,database,endpoint,schema_version=18,*,profile=None,recovery_activation=None):
         self.target=database.target
         self._base=database
         self._endpoint=endpoint
         self._schema_version=schema_version
+        self._profile=profile
+        self._recovery_activation=recovery_activation
 
     @contextmanager
     def transaction(self,*,read_only=False,migration=False):
@@ -99,7 +101,10 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
                 raise DeploymentError("offline recovery hold")
             if self._schema_version==19:
-                if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()!=(None,):
+                if self._recovery_activation is not None:
+                    from .postgres_v19_runtime_activation import verify_recovered_runtime
+                    verify_recovered_runtime(conn,self._profile,self.target.role,self._recovery_activation)
+                elif conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()!=(None,):
                     raise DeploymentError("v19 recovery activation not authorized")
                 if conn.execute("SELECT pg_catalog.to_regclass(%s)",
                         ("uai_persistence.execution_token_usage",)).fetchone() in (None,(None,)):
@@ -109,7 +114,7 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
 
 class NativeDeployment:
     """Fixed role inventory for one listener; no owner credentials retained."""
-    def __init__(self,endpoint,databases,*,schema_version=18):
+    def __init__(self,endpoint,databases,*,schema_version=18,recovery_activation=None):
         if (type(endpoint) is not NativeEndpoint or type(databases) is not dict or not databases
                 or not set(databases)<=set(_PROFILES)
                 or any(not isinstance(db,PostgresDatabase) for db in databases.values())
@@ -118,9 +123,13 @@ class NativeDeployment:
             raise ValueError("distinct native runtime targets and explicit endpoint required")
         if type(schema_version) is not int or schema_version not in (18,19):
             raise ValueError("reviewed native schema version required")
+        if recovery_activation is not None and (schema_version!=19 or not isinstance(recovery_activation,str)
+                or not re.fullmatch(r"[a-f0-9]{64}",recovery_activation)):
+            raise ValueError("explicit v19 activation digest required")
+        self.recovery_activation=recovery_activation
         self.endpoint=endpoint
         self.schema_version=schema_version
-        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint,schema_version)
+        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint,schema_version,profile=name,recovery_activation=recovery_activation)
                                          for name,db in databases.items()})
 
     def runtime_database(self,profile):
@@ -154,9 +163,15 @@ class NativeDeployment:
                 if not fence:
                     raise DeploymentError("recovery inventory unavailable")
                 if self.schema_version==19 and (quarantined or fence[0] is not None):
-                    raise DeploymentError("v19 recovery activation not authorized")
+                    if self.recovery_activation is None:
+                        raise DeploymentError("v19 recovery activation not authorized")
+                    from .postgres_v19_runtime_activation import verify_recovered_owner
+                    verify_recovered_owner(conn,self.recovery_activation,
+                        {name:db.target.role for name,db in self.databases.items()})
+                elif self.recovery_activation is not None:
+                    raise DeploymentError("recovered target required")
                 for name,db in self.databases.items():
-                    if quarantined or fence[0] is not None:
+                    if self.schema_version==18 and (quarantined or fence[0] is not None):
                         from .postgres_recovery_release import _verify_release_gate
                         _verify_release_gate(conn,db.target.role)
                     profile=_PROFILES[name](owner,db.target.role)
@@ -173,7 +188,8 @@ class NativeDeployment:
         for name,db in self.databases.items():
             profile=_PROFILES[name](db,db.target.role,runtime_only=True)
             if self.schema_version==19:
-                profile.verify_runtime(connection_check=self.endpoint.check,schema_version=19)
+                profile.verify_runtime(connection_check=self.endpoint.check,schema_version=19,
+                    recovery_activation=self.recovery_activation,profile_name=name)
             else:
                 profile.verify_runtime(connection_check=self.endpoint.check)
         return {"verified":True,"profiles":sorted(self.databases)}

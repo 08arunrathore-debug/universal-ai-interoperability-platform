@@ -175,7 +175,7 @@ class ContextRuntimeRole:
                 missing.append(("SEQUENCE", resource, privilege))
         return missing
 
-    def verify_runtime(self, *, connection_check=None, schema_version=18):
+    def verify_runtime(self, *, connection_check=None, schema_version=18, recovery_activation=None, profile_name=None):
         """Inspect explicitly selected v18/v19 runtime grants without owner credentials or ledger reads.
 
         The separate owner preflight checks migration digests and recovery release.
@@ -194,7 +194,12 @@ class ContextRuntimeRole:
                     raise RuntimeRoleError("offline recovery hold")
                 if connection_check is not None:
                     connection_check(conn)
-                if schema_version==19 and conn.execute(
+                if recovery_activation is not None:
+                    if schema_version!=19:
+                        raise RuntimeRoleError("recovered runtime requires v19")
+                    from .postgres_v19_runtime_activation import verify_recovered_runtime
+                    verify_recovered_runtime(conn,profile_name,self.role,recovery_activation)
+                elif schema_version==19 and conn.execute(
                         "SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_fence",)).fetchone()!=(None,):
                     raise RuntimeRoleError("v19 recovery activation not authorized")
                 if self._inspect(conn,version=schema_version):
