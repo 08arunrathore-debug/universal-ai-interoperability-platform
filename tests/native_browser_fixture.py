@@ -240,7 +240,7 @@ async def verify_dashboard_browser(root, origin, project, application):
             raise AssertionError("Read-only dashboard exposes confirmation control")
 
 
-async def verify_finops_browser(root, origin, project):
+async def verify_finops_browser(root, origin, project, *, schema_version=18):
     async with browser(root, origin, "/finops") as ui:
         await ui.fill("project", project)
         await ui.fill("token", "reviewer-limited")
@@ -262,11 +262,21 @@ async def verify_finops_browser(root, origin, project):
             ["admitted","0","0"],["claimed","0","0"],["started","0","0"],
             ["completed","1","32"],["unknown","0","0"]]:
             raise AssertionError("FinOps execution state counters differ")
+        if schema_version==19:
+            if await ui.evaluate("Array.from(document.querySelectorAll('#provider-totals dd'),e=>e.textContent)") != [
+                    "1 / 1","0","20","4","0"]:
+                raise AssertionError("FinOps provider coverage totals differ")
+            if await ui.evaluate("Array.from(document.querySelectorAll('#models tbody tr'),r=>Array.from(r.cells,c=>c.textContent))") != [
+                    ["fixture:tag","a"*64,"1","20","4","32"]]:
+                raise AssertionError("FinOps model usage row differs")
         await ui.wait("!document.getElementById('token').value&&localStorage.length===0&&"
                       "sessionStorage.length===0&&document.cookie===''", "credentials stay in memory")
         await ui.fill("project", "unavailable")
         await ui.wait("document.getElementById('totals').textContent===''&&"
                       "document.getElementById('states').textContent===''", "project edit clears prior data")
+        if schema_version==19:
+            await ui.wait("document.getElementById('provider-totals').textContent===''&&"
+                          "document.getElementById('models').textContent===''", "project edit clears model report")
         await ui.click("review")
         await ui.wait("!document.getElementById('review').disabled&&"
                       "document.getElementById('message').textContent.includes('not authorized')",
@@ -278,6 +288,9 @@ async def verify_finops_browser(root, origin, project):
         await ui.click("disconnect")
         await ui.wait("document.getElementById('totals').textContent===''&&"
                       "document.getElementById('states').textContent===''", "disconnect clears report")
+        if schema_version==19:
+            await ui.wait("document.getElementById('provider-totals').textContent===''&&"
+                          "document.getElementById('models').textContent===''", "disconnect clears model report")
         await ui.click("review")
         await ui.wait("document.getElementById('message').textContent.includes('Supply a token')",
                       "disconnect clears in-memory token")
