@@ -26,7 +26,7 @@ from platform_core.workload_identity import WorkloadRegistry
 
 
 async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker,*,schema_version=18,recovery_activation=None):
-    project="native-supervised-task"
+    project="native-supervised-task" if recovery_activation is None else "v19-recovered-supervised-task"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         for actor in (writer,reviewer,worker):
