@@ -66,3 +66,16 @@ class TaskServiceTests(unittest.TestCase):
         del self.obj["roles"]["attempt"]
         with self.assertRaises(DeploymentError):
             load_config(self.config(),worker=False)
+
+    def test_explicit_accounting_schema_version(self):
+        self.assertEqual(load_config(self.config(),worker=False).schema_version,18)
+        for invalid in (True,False,17,20,"19",None):
+            self.obj["schema_version"]=invalid
+            with self.subTest(version=invalid), self.assertRaises(DeploymentError):
+                load_config(self.config(),worker=False)
+        self.obj["schema_version"]=19
+        self.assertEqual(load_config(self.config(),worker=False).schema_version,19)
+        self.obj["client_ca"]=self.file("client-ca")
+        self.assertEqual(load_config(self.config(),worker=True).schema_version,19)
+        with self.assertRaises(DeploymentError):
+            workload_config(self.config())
