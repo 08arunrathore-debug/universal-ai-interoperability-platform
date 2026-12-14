@@ -75,3 +75,15 @@ class ContentServiceTests(unittest.TestCase):
     def test_duplicate_json_fields_rejected(self):
         with self.assertRaises(DeploymentError):
             load_config(self.file("config",'{"version":1,"version":1}'))
+
+    def test_explicit_native_schema_version(self):
+        self.assertEqual(self.load().schema_version,18)
+        self.obj["schema_version"]=19
+        config=self.load()
+        self.assertEqual(config.schema_version,19)
+        with patch.dict(os.environ,{},clear=True):
+            self.assertEqual(build_deployment(config).schema_version,19)
+        for invalid in (True,False,17,20,"19",None):
+            self.obj["schema_version"]=invalid
+            with self.subTest(version=invalid), self.assertRaises(DeploymentError):
+                self.load()
