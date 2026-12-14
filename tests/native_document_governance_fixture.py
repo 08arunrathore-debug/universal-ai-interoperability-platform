@@ -65,9 +65,9 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
     # Clearly synthetic payment-card test vector; no real personal data.
     sample="Test card 4111 1111 1111 1111"
     old_artifact=artifacts.publish(actor,project,"DLP fixture",sample.encode())
-    historical=contexts.publish(actor,project,"Historical fixture",sample)
-    repaired=contexts.publish(actor,project,"Clean fixture","Safe revision")
-    contexts.publish(actor,project,"Clean fixture",sample,context_id=repaired["context_id"],expected_version=1)
+    historical=contexts.publish(actor,project,"Governance historical fixture",sample)
+    repaired=contexts.publish(actor,project,"Governance clean fixture","Safe revision")
+    contexts.publish(actor,project,"Governance clean fixture",sample,context_id=repaired["context_id"],expected_version=1)
     admin_ns=KnowledgeNamespaceAdmin(database)
     namespace=admin_ns.provision(tenant,project,classification="internal")
     admin_ns.set_grant(tenant,project,namespace,actor.user_id,"writer",expected_revision=0)
@@ -201,9 +201,9 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
                         contexts.get(actor,project,ident)
                 test.assertEqual(contexts.get(actor,project,repaired["context_id"],version=1),repaired)
                 for items in (contexts.list_latest(actor,project),
-                              contexts.search(actor,project,"fixture"),
+                              contexts.search(actor,project,"Governance"),
                               contexts.list_latest_page(actor,project)["items"],
-                              contexts.search_page(actor,project,"fixture")["items"]):
+                              contexts.search_page(actor,project,"Governance")["items"]):
                     ids={x["context_id"] for x in items}
                     test.assertNotIn(historical["context_id"],ids)
                     test.assertNotIn(repaired["context_id"],ids)
