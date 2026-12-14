@@ -135,8 +135,8 @@ def _freeze_scope(conn,scope,manifest):
         (*scope,_DENY,_SUBJECTS))
     conn.execute("""INSERT INTO uai_persistence.audit_events
         (event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
-        VALUES (%s,%s,%s,%s,%s,%s,18,'success',pg_catalog.clock_timestamp()::text)""",
-        (str(uuid4()),*scope,_ACTOR,_OPERATION,manifest.platform.digest))
+        VALUES (%s,%s,%s,%s,%s,%s,%s,'success',pg_catalog.clock_timestamp()::text)""",
+        (str(uuid4()),*scope,_ACTOR,_OPERATION,manifest.platform.digest,manifest.platform.version))
     conn.execute("INSERT INTO uai_recovery_fence.historical_projects VALUES (%s,%s)",scope)
     return cancelled,removed,disabled
 
@@ -158,6 +158,11 @@ def _freeze_all(conn,manifest,max_rows):
 def _verify_complete(conn,max_rows):
     _verify_fence(conn)
     count=_verify_release_gate(conn)
+    _verify_all_scopes_fenced(conn,max_rows)
+    return count
+
+
+def _verify_all_scopes_fenced(conn,max_rows):
     if _fresh_projects(conn,max_rows):
         raise RecoveryError("restored project remains outside permanent fence")
     # Also reject historical inventory entries without a corresponding project.
@@ -165,7 +170,6 @@ def _verify_complete(conn,max_rows):
         WHERE NOT EXISTS (SELECT 1 FROM uai_persistence.projects p
         WHERE (p.tenant_id,p.project_id)=(h.tenant_id,h.project_id)) LIMIT 1""").fetchone():
         raise RecoveryError("historical project inventory mismatch")
-    return count
 
 
 def release_held(restored,reference,manifest,backup_key,evidence,*,source_database,

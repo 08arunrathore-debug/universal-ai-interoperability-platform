@@ -66,9 +66,15 @@ def _fence_digest_connection(conn, *, key, held=False, max_rows=100000):
     elif _hold_present(conn):
         raise RecoveryError("held restore cannot be backed up as a released source")
     _verify_release_gate(conn)
+    return _hash_fence_inventory(conn, key=key, max_rows=max_rows,
+                                 domain=b"uai-pg-fence-manifest-v2\0")
+
+
+def _hash_fence_inventory(conn, *, key, max_rows, domain):
+    """Hash reviewed sidecar rows, catalog definitions and audit sequence state."""
     if type(max_rows) is not int or not 1<=max_rows<=1000000:
         raise ValueError("bounded row limit required")
-    digest=hmac.new(key,b"uai-pg-fence-manifest-v2\0",hashlib.sha256)
+    digest=hmac.new(key,domain,hashlib.sha256)
     # Exact owner-only sidecar rows, including immutable receipt and scope keys.
     remaining=max_rows
     for table in ("historical_projects","release_receipt"):

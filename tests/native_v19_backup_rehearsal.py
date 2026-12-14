@@ -43,7 +43,7 @@ class _Tools:
 def verify_v19_archive_rehearsal(test, database, dsn):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
-    names = ("uai_ci_v19_source", "uai_ci_v19_restore")
+    names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -51,7 +51,15 @@ def verify_v19_archive_rehearsal(test, database, dsn):
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
-    source, target = map(clone, names)
+    source, target, reference = map(clone, names)
+    test.assertEqual(SchemaMigrator(reference).migrate(expected_version=0, execute=True)["version"],18)
+    with reference.transaction() as conn:
+        for statement in CANDIDATE.statements:
+            conn.execute(statement)
+        conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
+                     (19,CANDIDATE.digest))
+    from platform_core.postgres_v19_held_candidate import _candidate_reference
+    reference_snapshot = _candidate_reference(reference)
     tools = _Tools()
     key = os.urandom(32)
     encryption, manifest_key = _keys(key)
@@ -122,7 +130,8 @@ def verify_v19_archive_rehearsal(test, database, dsn):
             test.assertFalse(conn.execute("""SELECT pg_catalog.has_database_privilege(
                 'uai_ci_dispatch',current_database(),'CONNECT')""").fetchone()[0])
         from native_v19_fence_rehearsal import verify_candidate_fence_rehearsal
-        verify_candidate_fence_rehearsal(test, target, expected, manifest_key, record)
+        verify_candidate_fence_rehearsal(test, target, expected, manifest_key, record,
+                                        reference_snapshot, source.target.database)
         # A restored accounting row must not be silently omitted or modified.
         for statement in ("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21",
                           "DELETE FROM uai_persistence.execution_token_usage"):
