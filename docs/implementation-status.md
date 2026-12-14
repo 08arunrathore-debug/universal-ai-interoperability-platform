@@ -256,3 +256,5 @@ Native execution usage reporting (partial): [human-only read-only project output
 Native FinOps dashboard (partial): [read-only browser output-allowance and execution-state reporting on the existing human task listener](phase3-native-finops-dashboard.md), preserving management dashboard privileges. Actual billed costs, prompt usage and provider reconciliation remain open.
 
 Native persistent token accounting (staged, inactive): [v19 candidate append-only ledger and disposable PostgreSQL rollback rehearsal](phase3-native-token-accounting-candidate.md). Active v18 schema and runtime unchanged; migration registration, role/recovery inventory upgrades, atomic dispatch wiring and usage reporting remain required.
+
+Native v19 runtime role inventory (staged): [candidate token ledger permissions and rollback-only privilege rehearsal](phase3-native-v19-role-inventory.md). Existing v18 grants and deployment gates unchanged; recovery inventory, migration activation and transactional dispatch integration remain pending.
