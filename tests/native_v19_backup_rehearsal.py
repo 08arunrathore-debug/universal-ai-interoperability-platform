@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 
 import psycopg
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from platform_core.model_gateway import LocalModelTarget
@@ -13,6 +14,7 @@ from platform_core.postgres_backup import (
 )
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, SchemaMigrator
 from platform_core.postgres_recovery_verification import RecoveryVerificationError, capture_manifest
+from platform_core.postgres_recovery_reconciliation import _SCHEMA, _bounded, _schema_fingerprint
 from platform_core.postgres_token_accounting_candidate import CANDIDATE, insert_usage, usage_record
 from platform_core.postgres_v19_recovery_candidate import capture_candidate_manifest, verify_candidate_manifest
 from platform_core.recovery import RecoveryError
@@ -44,8 +46,8 @@ def verify_v19_archive_rehearsal(test, database, dsn):
     names = ("uai_ci_v19_source", "uai_ci_v19_restore")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
-            conn.execute(psycopg.sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(psycopg.sql.Identifier(name)))
-            conn.execute(psycopg.sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(psycopg.sql.Identifier(name)))
+            conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
+            conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name)))
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
@@ -83,6 +85,11 @@ def verify_v19_archive_rehearsal(test, database, dsn):
                 dispatch_binding=dispatch, target=LocalModelTarget("fixture:tag","a"*64,64),
                 prompt_tokens=20, completion_tokens=4, reserved_tokens=reserved)
             insert_usage(conn, record)
+        def schema_snapshot(db):
+            with db.transaction(read_only=True) as conn:
+                return {name:_schema_fingerprint(name,_bounded(conn,query))
+                        for name,query in _SCHEMA.items()}
+        expected_schema = schema_snapshot(source)
         expected = capture_candidate_manifest(source, key=manifest_key)
         test.assertEqual(expected.version, 19)
         with test.assertRaises(RecoveryVerificationError):
@@ -105,6 +112,9 @@ def verify_v19_archive_rehearsal(test, database, dsn):
         test.assertEqual(metadata["digest"], expected.digest)
         tools.restore(target.target, decoded)
         test.assertEqual(verify_candidate_manifest(target, expected, key=manifest_key), expected)
+        test.assertEqual(schema_snapshot(target), expected_schema)
+        with test.assertRaisesRegex(RecoveryVerificationError, "candidate manifest mismatch"):
+            verify_candidate_manifest(target, expected, key=b"x"*32)
         with target.transaction(read_only=True) as conn:
             test.assertEqual(conn.execute("""SELECT prompt_tokens,completion_tokens,usage_binding
                 FROM uai_persistence.execution_token_usage""").fetchone(),
