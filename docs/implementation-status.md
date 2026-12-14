@@ -238,3 +238,5 @@ Native reviewed policy expansion (partial): [separate two-person revision-bound 
 Native document governance (partial): [revision-bound restrictive context/artifact/handoff labels and personal-data DLP enablement](phase3-native-document-governance.md). Historical DLP remediation, uniform read enforcement, reviewed reductions and production acceptance remain open.
 
 Native historical DLP (partial): [current-policy context and native/unified knowledge retrieval, browse/search and history filtering](phase3-native-historical-dlp.md). Historical content is preserved; full corpus remediation, broader detection and remaining cross-service surfaces are separate.
+
+Native management dashboard (partial): [read-only private TLS browser inventory and governance visibility](phase3-native-management-dashboard.md). Mutation review, task/action/knowledge views, browser acceptance and operational monitoring remain open.
