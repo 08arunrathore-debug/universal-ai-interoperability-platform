@@ -113,7 +113,7 @@ class CreateProject(BaseModel):
     classification:StrictInt
 
 
-def create_postgres_project_admin_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_project_admin_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human administration configuration required")
@@ -146,4 +146,7 @@ def create_postgres_project_admin_app(database,bindings,verifier,*,audit_store,a
     async def create(body:CreateProject,authorization:list[str]|None=Header(default=None)):
         return await call(authorization,"create_project",body.project_id,body.classification)
 
+    if browser_port is not None:
+        from .native_project_membership_console import install_console
+        install_console(app,principal_for,invoke,factory,database,browser_port,kind="project")
     return app

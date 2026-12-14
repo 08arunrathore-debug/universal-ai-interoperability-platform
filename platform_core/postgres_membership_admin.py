@@ -115,7 +115,7 @@ class MembershipChange(BaseModel):
     expected_revision:StrictInt
 
 
-def create_postgres_membership_admin_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_membership_admin_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human membership administration configuration required")
@@ -149,4 +149,7 @@ def create_postgres_membership_admin_app(database,bindings,verifier,*,audit_stor
         return await call(authorization,"set_membership",project,user,body.role,
             expected_role=body.expected_role,expected_revision=body.expected_revision)
 
+    if browser_port is not None:
+        from .native_project_membership_console import install_console
+        install_console(app,principal_for,invoke,factory,database,browser_port,kind="membership")
     return app

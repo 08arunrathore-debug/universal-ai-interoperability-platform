@@ -242,3 +242,5 @@ Native historical DLP (partial): [current-policy context and native/unified know
 Native management dashboard (partial): [read-only private TLS browser inventory and governance visibility](phase3-native-management-dashboard.md). Mutation review, task/action/knowledge views, browser acceptance and operational monitoring remain open.
 
 Native application console (partial dashboard mutations): [dedicated same-origin application lifecycle review and confirmation](phase3-native-application-console.md). Other administrative and independently approved mutation workflows remain separate.
+
+Native project and membership consoles (partial): [separate browser review and confirmation on existing restricted listeners](phase3-native-project-membership-consoles.md). Policy review and full browser acceptance remain open.
