@@ -4,6 +4,9 @@ An explicit tenant operator may suspend an existing principal. No restore,
 token issuance, directory federation or claim/outcome mutation is provided.
 """
 from datetime import datetime, timezone
+import hashlib
+import json
+import hmac
 from uuid import uuid4
 
 from fastapi import Header, HTTPException
@@ -50,26 +53,54 @@ class PostgresIdentityAdministration:
             self._target(conn,actor,project,user)
             return self._state(conn,actor.tenant_id,user)
 
-    def suspend(self,actor,project,user,*,consent):
+    @staticmethod
+    def _memberships(conn,tenant,user):
+        rows=conn.execute("""SELECT project_id,role FROM uai_persistence.memberships
+            WHERE tenant_id=%s AND user_id=%s ORDER BY project_id LIMIT %s""",
+            (tenant,user,_MAX_PROJECTS+1)).fetchall()
+        if len(rows)>_MAX_PROJECTS:
+            raise Conflict("membership inventory exceeds reviewed bound")
+        return rows
+
+    @staticmethod
+    def _binding(actor,project,user,subject,rows):
+        data=json.dumps([actor.tenant_id,actor.user_id,project,user,list(subject),[list(row) for row in rows]],
+                        ensure_ascii=True,separators=(",",":"))
+        return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+    def preview_suspension(self,actor,project,user):
+        _identifier(user,"user_id")
+        with self._tx(read_only=True) as conn:
+            subject=self._target(conn,actor,project,user)
+            state=self._state(conn,actor.tenant_id,user)
+            rows=self._memberships(conn,actor.tenant_id,user)
+            if state["suspended"] and rows:
+                raise Conflict("existing suspension needs operator reconciliation")
+            return state | {"subject_type":subject[1],"clearance":subject[0],
+                            "membership_count":len(rows),
+                            "binding":self._binding(actor,project,user,subject,rows)}
+
+    def suspend(self,actor,project,user,*,consent,expected_binding=None):
         _identifier(user,"user_id")
         if consent is not True:
             raise ValueError("explicit tenant-wide suspension consent required")
         with self._tx(read_only=False) as conn:
-            self._target(conn,actor,project,user)
+            subject=self._target(conn,actor,project,user)
             tenant=actor.tenant_id
             state=self._state(conn,tenant,user)
             if state["suspended"]:
+                if expected_binding is not None:
+                    raise Conflict("identity already suspended; review current state")
                 # Never silently claim memberships were removed for a legacy
                 # suspension; a separate reviewed repair is required.
                 if conn.execute("""SELECT 1 FROM uai_persistence.memberships
                     WHERE tenant_id=%s AND user_id=%s LIMIT 1""",(tenant,user)).fetchone():
                     raise Conflict("existing suspension needs operator reconciliation")
                 return state
-            rows=conn.execute("""SELECT project_id FROM uai_persistence.memberships
-                WHERE tenant_id=%s AND user_id=%s ORDER BY project_id LIMIT %s""",
-                (tenant,user,_MAX_PROJECTS+1)).fetchall()
-            if len(rows)>_MAX_PROJECTS:
-                raise Conflict("membership inventory exceeds reviewed bound")
+            rows=self._memberships(conn,tenant,user)
+            if expected_binding is not None and (not isinstance(expected_binding,str) or
+                    not hmac.compare_digest(expected_binding,self._binding(actor,project,user,subject,rows))):
+                raise Conflict("identity review changed")
             event=str(uuid4())
             now=datetime.now(timezone.utc).isoformat()
             conn.execute("""INSERT INTO uai_persistence.principal_suspensions
@@ -94,7 +125,7 @@ class SuspendPrincipal(BaseModel):
     consent:StrictBool
 
 
-def create_postgres_identity_admin_app(database,bindings,verifier,*,audit_store,administrators):
+def create_postgres_identity_admin_app(database,bindings,verifier,*,audit_store,administrators,browser_port=None):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit human identity administration configuration required")
@@ -122,4 +153,7 @@ def create_postgres_identity_admin_app(database,bindings,verifier,*,audit_store,
     async def suspend(project:str,user:str,body:SuspendPrincipal,authorization:list[str]|None=Header(default=None)):
         return await call(authorization,"suspend",project,user,consent=body.consent)
 
+    if browser_port is not None:
+        from .native_governance_console import install_console
+        install_console(app,principal_for,invoke,factory,database,browser_port,mode="identity")
     return app
