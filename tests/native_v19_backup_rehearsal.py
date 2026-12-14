@@ -15,7 +15,7 @@ from platform_core.postgres_backup import (
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, SchemaMigrator
 from platform_core.postgres_recovery_verification import RecoveryVerificationError, capture_manifest
 from platform_core.postgres_recovery_reconciliation import _SCHEMA, _bounded, _schema_fingerprint
-from platform_core.postgres_token_accounting_candidate import CANDIDATE, insert_usage, usage_record
+from platform_core.postgres_token_accounting_candidate import insert_usage, usage_record
 from platform_core.postgres_v19_recovery_candidate import capture_candidate_manifest, verify_candidate_manifest
 from platform_core.recovery import RecoveryError
 
@@ -61,12 +61,23 @@ def verify_v19_archive_rehearsal(test, database, dsn):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
     source, target, reference, fenced, failed = map(clone, names)
-    test.assertEqual(SchemaMigrator(reference).migrate(expected_version=0, execute=True)["version"],18)
+    from platform_core.postgres_persistence import MigrationConflict
+    ref_migrator = SchemaMigrator(reference,target_version=19)
+    # No changes are allowed when CONNECT is not owner-only, even on an empty DB.
     with reference.transaction() as conn:
-        for statement in CANDIDATE.statements:
-            conn.execute(statement)
-        conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
-                     (19,CANDIDATE.digest))
+        conn.execute("GRANT CONNECT ON DATABASE uai_ci_v19_reference TO PUBLIC")
+    with test.assertRaisesRegex(MigrationConflict,"isolated owner-only"):
+        ref_migrator.migrate(expected_version=0,execute=True)
+    with reference.transaction() as conn:
+        conn.execute("REVOKE CONNECT ON DATABASE uai_ci_v19_reference FROM PUBLIC")
+        conn.execute("CREATE SCHEMA uai_recovery_hold")
+        conn.execute("REVOKE ALL ON SCHEMA uai_recovery_hold FROM PUBLIC")
+    with test.assertRaisesRegex(MigrationConflict,"recovery sidecars"):
+        ref_migrator.migrate(expected_version=0,execute=True)
+    test.assertEqual(ref_migrator.status()["version"],0)
+    with reference.transaction() as conn:
+        conn.execute("DROP SCHEMA uai_recovery_hold RESTRICT")
+    test.assertEqual(ref_migrator.migrate(expected_version=0,execute=True)["version"],19)
     from platform_core.postgres_v19_held_candidate import _candidate_reference
     reference_snapshot = _candidate_reference(reference)
     tools = _Tools()
@@ -77,8 +88,26 @@ def verify_v19_archive_rehearsal(test, database, dsn):
         archive = _private_file(root/"original")
         tools.dump(database.target, archive, 18)
         tools.restore(source.target, archive)
+        from platform_core.postgres_persistence import MigrationConflict
+        baseline = capture_manifest(source,expected_version=18,key=manifest_key)
+        migrator = SchemaMigrator(source,target_version=19)
+        test.assertEqual(migrator.migrate(expected_version=18),
+            {"version":18,"target_version":19,"pending":[19],"executed":False})
+        # A fault after real bundled DDL must roll back the whole migration.
+        class RollbackUpgrade(Exception):
+            pass
+        with test.assertRaises(RollbackUpgrade):
+            with source.transaction(migration=True) as conn:
+                test.assertEqual(migrator._apply(conn,18),18)
+                test.assertEqual(SchemaMigrator._ledger(conn,target_version=19),19)
+                raise RollbackUpgrade()
+        test.assertEqual(capture_manifest(source,expected_version=18,key=manifest_key),baseline)
+        test.assertEqual(migrator.migrate(expected_version=18,execute=True)["applied"],[19])
+        test.assertEqual(migrator.status(),{"version":19,"target_version":19,"pending":[]})
+        with test.assertRaises(MigrationConflict):
+            SchemaMigrator(source).status()
         with source.transaction() as conn:
-            test.assertEqual(SchemaMigrator._ledger(conn), 18)
+            test.assertEqual(SchemaMigrator._ledger(conn,target_version=19),19)
             _check_isolated_connection(conn, conn.info.server_version//10000, require_empty=False)
             rows = conn.execute("""SELECT o.tenant_id,o.project_id,o.task_id,o.claim_id,o.attempt_id,
                     o.outcome_binding,c.dispatch_binding,a.tokens
@@ -89,14 +118,7 @@ def verify_v19_archive_rehearsal(test, database, dsn):
                     AND o.status='completed' AND o.reported_tokens=4""").fetchall()
             test.assertEqual(len(rows), 1)
             tenant, project, task, claim, attempt, outcome, dispatch, reserved = rows[0]
-            for statement in CANDIDATE.statements:
-                conn.execute(statement)
-            # An unregistered candidate relation must not be omitted by a v18 manifest.
-            from platform_core.postgres_recovery_verification import _capture_connection
-            with test.assertRaises(RecoveryVerificationError):
-                _capture_connection(conn, 18, manifest_key, 100000)
-            conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
-                         (19, CANDIDATE.digest))
+            test.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.execution_token_usage").fetchone(),(0,))
             record = usage_record(tenant_id=tenant, project_id=project, task_id=task,
                 claim_id=claim, attempt_id=attempt, outcome_binding=outcome,
                 dispatch_binding=dispatch, target=LocalModelTarget("fixture:tag","a"*64,64),

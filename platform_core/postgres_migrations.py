@@ -634,3 +634,34 @@ MIGRATIONS = (
         )""",
     )),
 )
+
+# Explicit isolated v19 target. The default native chain remains v18 until
+# coordinated runtime and deployment activation has been reviewed.
+MIGRATION_19 = Migration(19, (
+    """ALTER TABLE uai_persistence.execution_outcomes ADD CONSTRAINT execution_usage_outcome_ref
+        UNIQUE(tenant_id,project_id,task_id,claim_id,attempt_id,status,reported_tokens,outcome_binding)""",
+    """ALTER TABLE uai_persistence.local_dispatch_consents ADD CONSTRAINT execution_usage_consent_ref
+        UNIQUE(tenant_id,project_id,task_id,claim_id,dispatch_binding)""",
+    """CREATE TABLE uai_persistence.execution_token_usage (
+        tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+        task_id TEXT COLLATE "C" NOT NULL, claim_id TEXT COLLATE "C" NOT NULL,
+        attempt_id TEXT COLLATE "C" NOT NULL, outcome_binding TEXT COLLATE "C" NOT NULL CHECK(outcome_binding ~ '^sha256:[a-f0-9]{64}$'),
+        dispatch_binding TEXT COLLATE "C" NOT NULL CHECK(dispatch_binding ~ '^sha256:[a-f0-9]{64}$'),
+        status TEXT COLLATE "C" NOT NULL DEFAULT 'completed' CHECK(status='completed'),
+        model TEXT NOT NULL CHECK(octet_length(model) BETWEEN 3 AND 129),
+        model_digest TEXT NOT NULL CHECK(model_digest ~ '^[a-f0-9]{64}$'),
+        prompt_tokens INTEGER NOT NULL CHECK(prompt_tokens BETWEEN 0 AND 1000000000),
+        completion_tokens INTEGER NOT NULL CHECK(completion_tokens BETWEEN 0 AND 4096),
+        source TEXT NOT NULL DEFAULT 'local_provider_report' CHECK(source='local_provider_report'),
+        usage_binding TEXT NOT NULL CHECK(usage_binding ~ '^[a-f0-9]{64}$'),
+        PRIMARY KEY(tenant_id,project_id,task_id),
+        FOREIGN KEY(tenant_id,project_id,task_id,claim_id,attempt_id,status,completion_tokens,outcome_binding)
+            REFERENCES uai_persistence.execution_outcomes
+            (tenant_id,project_id,task_id,claim_id,attempt_id,status,reported_tokens,outcome_binding),
+        FOREIGN KEY(tenant_id,project_id,task_id,claim_id,dispatch_binding)
+            REFERENCES uai_persistence.local_dispatch_consents
+            (tenant_id,project_id,task_id,claim_id,dispatch_binding)
+    )""",
+))
+
+SUPPORTED_MIGRATIONS = (*MIGRATIONS, MIGRATION_19)

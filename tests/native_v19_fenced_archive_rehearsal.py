@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import psycopg
 
 from platform_core.postgres_backup import _check_isolated_connection
+from platform_core.postgres_persistence import MigrationConflict, SchemaMigrator
 from platform_core.postgres_fence_backup import _verify_hold, _hold_present, restore_fenced
 from platform_core.postgres_recovery_quarantine import _quarantine
 from platform_core.postgres_recovery_release import ReleaseEvidence
@@ -31,6 +32,9 @@ def verify_fenced_archive(test, source, target, failed, reference, tools, key, m
         # This project is not historical on the source but must become so
         # when the archive is restored and independently released.
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t','v19-after-release')")
+    # A fenced database cannot be sent through the generic upgrade path.
+    with test.assertRaisesRegex(MigrationConflict,"recovery sidecars"):
+        SchemaMigrator(source,target_version=19).migrate(expected_version=19,execute=True)
     sealed = root/"fenced-v19.enc"
     expected = _backup_candidate(source,sealed,key,tools=tools,writers_fenced=True)
     with test.assertRaisesRegex(RecoveryError,"unsupported PostgreSQL backup format"):
