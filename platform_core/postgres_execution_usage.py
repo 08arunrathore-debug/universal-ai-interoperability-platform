@@ -139,13 +139,12 @@ class PostgresExecutionUsage:
                     SUM(u.prompt_tokens), SUM(u.completion_tokens),
                     COALESCE(SUM(a.tokens),0),
                     SUM(CASE WHEN a.task_id IS NULL OR o.task_id IS NULL OR x.task_id IS NULL
-                        OR c.task_id IS NULL OR u.source<>'local_provider_report'
+                        OR u.source<>'local_provider_report'
                         OR u.status<>'completed' OR o.status<>'completed'
                         OR u.completion_tokens<>o.reported_tokens
                         OR u.outcome_binding<>o.outcome_binding
                         OR u.claim_id<>o.claim_id OR u.attempt_id<>o.attempt_id
                         OR u.attempt_id<>x.attempt_id OR u.claim_id<>x.claim_id
-                        OR u.claim_id<>c.claim_id OR u.dispatch_binding<>c.dispatch_binding
                         OR u.completion_tokens>a.tokens
                         THEN 1 ELSE 0 END)
                     FROM uai_persistence.execution_token_usage u
@@ -154,8 +153,6 @@ class PostgresExecutionUsage:
                     LEFT JOIN uai_persistence.execution_outcomes o
                         USING(tenant_id,project_id,task_id)
                     LEFT JOIN uai_persistence.execution_attempts x
-                        USING(tenant_id,project_id,task_id)
-                    LEFT JOIN uai_persistence.local_dispatch_consents c
                         USING(tenant_id,project_id,task_id)
                     WHERE u.tenant_id=%s AND u.project_id=%s
                     GROUP BY u.model,u.model_digest
