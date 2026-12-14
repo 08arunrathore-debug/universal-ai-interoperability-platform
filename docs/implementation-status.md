@@ -246,3 +246,5 @@ Native application console (partial dashboard mutations): [dedicated same-origin
 Native project and membership consoles (partial): [separate browser review and confirmation on existing restricted listeners](phase3-native-project-membership-consoles.md). Policy review and full browser acceptance remain open.
 
 Native policy consoles (partial): [restrictive review and independent expansion proposal/approval browser workflows](phase3-native-policy-consoles.md). Full proposal persistence, browser acceptance and further governance consoles remain open.
+
+Native identity and document governance consoles (partial): [same-origin identity suspension, restrictive document classification and DLP enablement review and confirmation](phase3-native-governance-consoles.md). External directory revocation, full browser acceptance and production rollout remain open.
