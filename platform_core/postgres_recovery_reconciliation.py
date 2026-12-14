@@ -159,32 +159,37 @@ def _snapshot(database, *, reference):
         _check_isolated_connection(conn,major,require_empty=False)
         if SchemaMigrator._ledger(conn)!=18:
             raise RecoveryError("version-18 reference and restored database required")
-        conn.execute("SET LOCAL row_security = off")
-        if reference:
-            if conn.execute("SELECT 1 FROM uai_persistence.projects LIMIT 1").fetchone():
-                raise RecoveryError("reference must be independently migrated and empty")
-        else:
-            _verify_fence(conn)
-        schema={name:_schema_fingerprint(name,_bounded(conn,sql)) for name,sql in _SCHEMA.items()}
-        acl=_bounded(conn,_ACL)
-        # Never expose raw catalog definitions or role names in the report.
-        privileges={kind:_fingerprint([r for r in acl if r[0]==kind])
-                    for kind in ("schema","relation","column","routine","type","database","default")}
-        nonowner_grants=sum(1 for r in acl if r[3].startswith("role:") or r[4].startswith("role:") or not r[2])
-        config=conn.execute("""SELECT s.seqincrement,s.seqmax,s.seqmin,s.seqcycle
-            FROM pg_catalog.pg_sequence s WHERE s.seqrelid=
-            'uai_persistence.audit_events_seq_seq'::regclass""").fetchone()
-        last,called=conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone()
-        greatest=conn.execute("SELECT coalesce(max(seq),0) FROM uai_persistence.audit_events").fetchone()[0]
-        if (not config or config[0]!=1 or config[2]!=1 or config[3]
-                or type(last) is not int or type(called) is not bool or type(greatest) is not int):
-            raise RecoveryError("unsupported audit sequence configuration")
-        next_value=last+int(called)
-        sequence_safe=1<=next_value<=config[1] and next_value>greatest
-        return {"major":major,"schema":schema,"privileges":privileges,
-                "nonowner_grants":nonowner_grants,"sequence_safe":sequence_safe,
-                "sequence_next":next_value,"sequence_minimum":greatest+1,
-                "sequence_exhausted":greatest>=config[1] or next_value>config[1]}
+        return _snapshot_connection(conn, reference=reference, major=major)
+
+
+def _snapshot_connection(conn, *, reference, major):
+    """Compare catalog inventory after the caller verifies the schema version."""
+    conn.execute("SET LOCAL row_security = off")
+    if reference:
+        if conn.execute("SELECT 1 FROM uai_persistence.projects LIMIT 1").fetchone():
+            raise RecoveryError("reference must be independently migrated and empty")
+    else:
+        _verify_fence(conn)
+    schema={name:_schema_fingerprint(name,_bounded(conn,sql)) for name,sql in _SCHEMA.items()}
+    acl=_bounded(conn,_ACL)
+    # Never expose raw catalog definitions or role names in the report.
+    privileges={kind:_fingerprint([r for r in acl if r[0]==kind])
+                for kind in ("schema","relation","column","routine","type","database","default")}
+    nonowner_grants=sum(1 for r in acl if r[3].startswith("role:") or r[4].startswith("role:") or not r[2])
+    config=conn.execute("""SELECT s.seqincrement,s.seqmax,s.seqmin,s.seqcycle
+        FROM pg_catalog.pg_sequence s WHERE s.seqrelid=
+        'uai_persistence.audit_events_seq_seq'::regclass""").fetchone()
+    last,called=conn.execute("SELECT last_value,is_called FROM uai_persistence.audit_events_seq_seq").fetchone()
+    greatest=conn.execute("SELECT coalesce(max(seq),0) FROM uai_persistence.audit_events").fetchone()[0]
+    if (not config or config[0]!=1 or config[2]!=1 or config[3]
+            or type(last) is not int or type(called) is not bool or type(greatest) is not int):
+        raise RecoveryError("unsupported audit sequence configuration")
+    next_value=last+int(called)
+    sequence_safe=1<=next_value<=config[1] and next_value>greatest
+    return {"major":major,"schema":schema,"privileges":privileges,
+            "nonowner_grants":nonowner_grants,"sequence_safe":sequence_safe,
+            "sequence_next":next_value,"sequence_minimum":greatest+1,
+            "sequence_exhausted":greatest>=config[1] or next_value>config[1]}
 
 
 def reconcile(restored, reference, *, isolated=False):
