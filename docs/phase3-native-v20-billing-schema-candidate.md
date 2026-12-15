@@ -182,3 +182,36 @@ archive/restore acceptance, comprehensive schema and ACL verification,
 dedicated APIs and runtime activation remain separate requirements.
 Do not automatically retry an uncertain commit; keep the target offline
 and inspect the ledger, receipt and manifest.
+
+## Authenticated physical offline v20 archive
+
+The distinct UAIPPG06 archive format uses a domain-separated AES-GCM
+key. The backup helper requires the original independently pinned
+upgrade policy and manifest key, a committed owner-only TLS target,
+explicit writer fencing and no recovery sidecars. It revalidates both
+historical commit signatures, the canonical receipt, the copied manifest,
+the full v20 logical inventory, bounded catalog fingerprints and the
+safe next audit sequence value before and after a fixed physical dump.
+
+Restore authenticates the complete archive before invoking pg_restore,
+requires a distinct empty owner-only database on the same PostgreSQL
+major, and compares the restored logical manifest, receipt, catalog and
+sequence to the authenticated metadata. The archived receipt remains
+historical evidence of the original target only. Dump/restore omit
+ownership and grants; the target is checked for owner-only candidate
+relations, unexpected role grants and public data privileges. Source v19
+runtime object grants may remain inert behind revoked CONNECT; they
+are not transferred. The ordinary legacy restore API rejects this
+distinct format.
+
+Disposable PostgreSQL tests exercise encrypted physical round-trip,
+wrong keys, ciphertext tampering, non-overwrite and repeat-restore
+denial, exact billing receipt and invoice/evidence counts, and absence
+of runtime access. The original approval and manifest key are required
+out of band; no raw evidence keys or approval private keys are stored
+in archive metadata. This is offline preservation, not release or
+activation. The catalog comparison detects source-to-restore drift;
+an independent clean v20 reference and full privilege/recovery
+reconciliation remain future acceptance gates. Privileged/inherited
+access must be independently fenced. A failed restore may leave an
+unverified committed target; keep it isolated and do not auto-retry.
