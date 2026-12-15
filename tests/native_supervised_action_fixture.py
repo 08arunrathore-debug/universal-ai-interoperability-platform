@@ -15,21 +15,35 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from vault_live_fixture import temporary_vault
-from platform_core.context_store import ContextStore
+from platform_core.context_store import ContextStore, Conflict
+from platform_core.postgres_persistence import PersistenceError
 from platform_core.native_action_service import load_config, load_broker_config, prepare
 from platform_core.postgres_credential_broker import ConnectorCredentialAdmin, _connector
 from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,worker,*,schema_version=18):
-    project="native-supervised-action"
+async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,worker,*,schema_version=18,recovery_activation=None):
+    project="native-supervised-action" if recovery_activation is None else "v19-recovered-supervised-action"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         for actor in (writer,reviewer,worker):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",(project,actor.user_id))
     async with temporary_vault(test,token_ttl="60s",token_max_ttl="120s",secret_id_ttl="180s") as (_,role,session,provider):
-        admin=ConnectorCredentialAdmin(database,{"vault":provider},schema_version=19 if schema_version==19 else None)
+        admin=ConnectorCredentialAdmin(database,{"vault":provider},schema_version=19 if schema_version==19 else None,
+            recovery_activation=recovery_activation)
+        if recovery_activation is not None:
+            for invalid in (None,"0"*64):
+                with test.assertRaises(PersistenceError):
+                    ConnectorCredentialAdmin(database,{"vault":provider},schema_version=19,
+                        recovery_activation=invalid).provision("t",project,"forbidden","github.create",
+                            "github","owner/repo","vault","uaip/github",material_version=1)
+            with test.assertRaises(PersistenceError):
+                admin.provision("t","v19-after-release","forbidden","github.create",
+                    "github","owner/repo","vault","uaip/github",material_version=1)
+            with test.assertRaises(PersistenceError):
+                admin.rotate("t","v19-after-release","github",reference="uaip/github",
+                    material_version=1,enabled=False,expected_revision=1)
         descriptor=admin.provision("t",project,"github","github.create","github","owner/repo",
             "vault","uaip/github",material_version=1)
         params=conninfo_to_dict(dsn)
@@ -61,6 +75,8 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
                         for subject,actor in actors.items()],"certificate":str(root/"server.pem"),
                     "key":str(root/"server.key"),"audit_path":audit if service else private("human.sqlite",""),
                     "monitor_interval":30}
+                if recovery_activation is not None:
+                    obj["recovery_activation"]=recovery_activation
                 broker={"version":1,"prefix":"uaip","bindings":[{"tenant":"t","project":project,
                     "kind":"github.create",**{key:descriptor[key] for key in ("binding_id","connector","destination","config_digest")}}]}
                 if service:
@@ -137,4 +153,15 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
                         await anonymous.get("/readyz")
             with database.transaction(read_only=True) as conn:
                 test.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.connector_credential_uses WHERE tenant_id='t' AND project_id=%s",(project,)).fetchone()[0],1)
+        if recovery_activation is not None:
+            rotated=admin.rotate("t",project,"github",reference="uaip/github",material_version=2,
+                enabled=True,expected_revision=1)
+            test.assertEqual(rotated["revision"],2)
+            test.assertNotEqual(rotated["config_digest"],descriptor["config_digest"])
+            with test.assertRaises(Conflict):
+                admin.rotate("t",project,"github",reference="uaip/github",material_version=2,
+                    enabled=True,expected_revision=1)
+            disabled=admin.rotate("t",project,"github",reference="uaip/github",material_version=2,
+                enabled=False,expected_revision=2)
+            test.assertEqual((disabled["revision"],disabled["enabled"]),(3,0))
     print("Native supervised action: real TLS, PostgreSQL, Vault AppRole/KV, independent approval, mock fixed connector and replay denial verified")

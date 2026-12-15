@@ -10,7 +10,7 @@ def validate_recovery_activation(schema_version,digest):
         raise ValueError("explicit v19 recovery activation digest required")
 
 
-def verify_v19_owner_scope(conn,tenant,project,digest):
+def verify_v19_owner_activation(conn,digest):
     from .postgres_v19_recovery_candidate import _verify_candidate_schema
     _verify_candidate_schema(conn)
     conn.execute("SET LOCAL row_security = off")
@@ -38,6 +38,18 @@ def verify_v19_owner_scope(conn,tenant,project,digest):
         verify_recovered_owner(conn,digest,{})
     except RecoveryError:
         raise PersistenceError("recovered owner activation verification failed") from None
+
+
+
+def verify_v19_project_scope(conn,tenant,project,digest):
+    """After owner activation verification, reject every historical scope."""
+    if digest is None:
+        return
     if conn.execute("""SELECT 1 FROM uai_recovery_fence.historical_projects
         WHERE tenant_id=%s AND project_id=%s""",(tenant,project)).fetchone():
         raise PersistenceError("historical project permanently fenced")
+
+
+def verify_v19_owner_scope(conn,tenant,project,digest):
+    verify_v19_owner_activation(conn,digest)
+    verify_v19_project_scope(conn,tenant,project,digest)

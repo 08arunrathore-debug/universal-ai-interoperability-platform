@@ -112,9 +112,12 @@ def _audit_org(conn,row,operation,ident,revision):
 
 class OrganizationKnowledgeAdmin:
     """Owner-only operator interface. Independent consent established outside API."""
-    def __init__(self,database,*,schema_version=None):
+    def __init__(self,database,*,schema_version=None,recovery_activation=None):
         if schema_version is not None and (type(schema_version) is not int or schema_version!=19):
             raise ValueError("explicit reviewed v19 admin schema required")
+        from .postgres_v19_fresh_scope import validate_recovery_activation
+        validate_recovery_activation(schema_version,recovery_activation)
+        self._recovery_activation=recovery_activation
         self._schema_version=schema_version
         self._tx=PostgresKnowledgeStore(database)._transaction
 
@@ -123,18 +126,15 @@ class OrganizationKnowledgeAdmin:
         _identifier(tenant,"tenant")
         with self._tx(read_only=read_only) as conn:
             if self._schema_version==19:
-                from .postgres_v19_recovery_candidate import _verify_candidate_schema
-                _verify_candidate_schema(conn)
-                conn.execute("SET LOCAL row_security = off")
-                for sidecar in ("uai_recovery_hold","uai_recovery_fence"):
-                    if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(sidecar,)).fetchone()!=(None,):
-                        raise PersistenceError("v19 recovery activation not authorized")
-                if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
-                        ("recovery.quarantined",)).fetchone():
-                    raise PersistenceError("v19 recovery activation not authorized")
+                from .postgres_v19_fresh_scope import verify_v19_owner_activation
+                verify_v19_owner_activation(conn,self._recovery_activation)
             elif SchemaMigrator._ledger(conn) not in (7,8,9,10,11,12,13,14,15,16,17,18):
                 raise PersistenceError("version-7 through version-18 schema required")
             yield conn
+
+    def _fresh(self,conn,tenant,project):
+        from .postgres_v19_fresh_scope import verify_v19_project_scope
+        verify_v19_project_scope(conn,tenant,project,self._recovery_activation)
 
     def provision(self,tenant,project,namespace,curator,title,*,classification,consent):
         if consent is not True or not isinstance(classification,str) or classification not in _LEVELS:
@@ -147,6 +147,7 @@ class OrganizationKnowledgeAdmin:
         row=dict(tenant_id=tenant,project_id=project,collection_id=str(uuid4()),namespace_id=namespace,
                  curator=curator,title=title,classification=_LEVELS[classification])
         with self._transaction(tenant) as conn:
+            self._fresh(conn,tenant,project)
             _curator(conn,row)
             conn.execute("""INSERT INTO uai_persistence.organization_collections
                 (tenant_id,project_id,collection_id,namespace_id,curator,title,classification,enabled,revision)
@@ -162,6 +163,8 @@ class OrganizationKnowledgeAdmin:
             raise ValueError("explicit receiving consent required")
         with self._transaction(tenant) as conn:
             row=_collection(conn,tenant,collection)
+            self._fresh(conn,tenant,row["project_id"])
+            self._fresh(conn,tenant,recipient_project)
             key=_key(row)
             if enabled:
                 _curator(conn,row)
@@ -189,6 +192,7 @@ class OrganizationKnowledgeAdmin:
         _version(version)
         with self._transaction(tenant,read_only=True) as conn:
             row=_collection(conn,tenant,collection)
+            self._fresh(conn,tenant,row["project_id"])
             item,binding=_source(conn,row,ident,version)
             result={"title":item["title"],"content":item["content"],"binding":binding,"source_version":version}
         return result
@@ -200,6 +204,7 @@ class OrganizationKnowledgeAdmin:
             raise ValueError("explicit exact-revision export required")
         with self._transaction(tenant) as conn:
             row=_collection(conn,tenant,collection)
+            self._fresh(conn,tenant,row["project_id"])
             _,actual=_source(conn,row,ident,version)
             if actual!=binding:
                 raise Conflict("source binding changed")
@@ -219,6 +224,7 @@ class OrganizationKnowledgeAdmin:
             _identifier(export_id,"export_id")
         with self._transaction(tenant) as conn:
             row=_collection(conn,tenant,collection)
+            self._fresh(conn,tenant,row["project_id"])
             if export_id is None:
                 result=conn.execute("UPDATE uai_persistence.organization_collections SET enabled=0,revision=revision+1 WHERE "+
                     _SCOPE+" AND enabled=1 AND revision=%s",(*_key(row),expected_revision))

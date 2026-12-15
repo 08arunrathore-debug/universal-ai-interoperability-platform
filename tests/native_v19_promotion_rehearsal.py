@@ -23,8 +23,8 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
     now=datetime.now(timezone.utc)
     keys=(Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate())
     policy,approvals=signed_policy(database.target,endpoint,report["manifest"],
-        report["receipt"],tuple((name,"uai_ci_"+name) for name in ("attempt","context","dispatch","execution",
-            "intent","knowledge","project-admin")),now,keys=keys)
+        report["receipt"],tuple((name,"uai_ci_"+name) for name in ("attempt","broker","context","dispatch","execution",
+            "intent","knowledge","organization","project-admin")),now,keys=keys)
 
     def prepare(policy=policy,approvals=approvals,key=key):
         return prepare_runtime_grants(database,policy,approvals,key,now=now,
