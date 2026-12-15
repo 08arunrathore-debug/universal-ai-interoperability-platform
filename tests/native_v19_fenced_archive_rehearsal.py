@@ -17,7 +17,7 @@ from platform_core.postgres_v19_fenced_archive import (
 from platform_core.recovery import RecoveryError
 
 
-def verify_fenced_archive(test, source, target, failed, reference, tools, key, manifest_key, record, root, dsn, role_dsns, second):
+def verify_fenced_archive(test, source, target, failed, reference, tools, key, manifest_key, record, root, dsn, role_dsns, second, prepared_restore):
     test.assertEqual((source.target.database,target.target.database,failed.target.database,
                       reference.target.database),
         ("uai_ci_v19_source","uai_ci_v19_fenced","uai_ci_v19_failed","uai_ci_v19_reference"))
@@ -91,7 +91,7 @@ def verify_fenced_archive(test, source, target, failed, reference, tools, key, m
         _release_candidate(target,reference,sealed,key,fresh,isolated=True,consent=True)
     if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
         from native_v19_promotion_rehearsal import verify_promotion
-        endpoint,digest=verify_promotion(test,target,dsn,report,key,tools,root,role_dsns)
+        endpoint,digest=verify_promotion(test,target,dsn,report,key,tools,root,role_dsns,prepared_restore,reference,fresh)
         from native_v19_second_recovery import verify_second_recovery
         verify_second_recovery(test,target,second,reference,tools,key,root,endpoint,digest,fresh)
     print("Native v19 fenced archive: encrypted restore, durable failed restore hold, fresh evidence, committed recovery and independent postcommit verification")

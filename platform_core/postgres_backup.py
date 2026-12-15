@@ -21,6 +21,7 @@ _MAGIC = b"UAIPPG01"
 _MAGIC_V2 = b"UAIPPG02"
 _MAGIC_V3 = b"UAIPPG03"
 _MAGIC_V4 = b"UAIPPG04"
+_MAGIC_V5 = b"UAIPPG05"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -159,10 +160,12 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
             raise RecoveryError("invalid backup metadata")
         meta = json.loads(verified.read(length))
         fields = {"source", "version", "major", "digest"}
-        if magic in (_MAGIC_V2, _MAGIC_V3, _MAGIC_V4):
+        if magic in (_MAGIC_V2, _MAGIC_V3, _MAGIC_V4, _MAGIC_V5):
             fields.add("fence_digest")
         if magic == _MAGIC_V4:
             fields.add("promotion_evidence")
+        if magic == _MAGIC_V5:
+            fields.add("preparation_evidence")
         if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
@@ -170,13 +173,16 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
                 or not isinstance(meta["digest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", meta["digest"])):
             raise RecoveryError("invalid backup metadata")
-        if magic in (_MAGIC_V2, _MAGIC_V3, _MAGIC_V4) and (meta["version"] != (18 if magic == _MAGIC_V2 else 19)
+        if magic in (_MAGIC_V2, _MAGIC_V3, _MAGIC_V4, _MAGIC_V5) and (meta["version"] != (18 if magic == _MAGIC_V2 else 19)
                 or not isinstance(meta["fence_digest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", meta["fence_digest"])):
             raise RecoveryError("invalid fence-aware backup metadata")
         if magic == _MAGIC_V4:
             from .postgres_v19_promotion_archive import _validate_evidence
             _validate_evidence(meta["promotion_evidence"],meta["source"])
+        if magic == _MAGIC_V5:
+            from .postgres_v19_prepared_archive import _validate_evidence
+            _validate_evidence(meta["preparation_evidence"],meta["source"])
         first = verified.read(5)
         if first != b"PGDMP":
             raise RecoveryError("invalid custom archive")

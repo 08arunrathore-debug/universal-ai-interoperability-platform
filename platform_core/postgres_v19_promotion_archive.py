@@ -127,13 +127,13 @@ def _decode(source,plain,archive,key):
     return meta["source"],manifest,evidence,pk,fk
 
 
-def restore_promoted(database,source,key,*,tools,isolated=False,max_rows=100000):
+def _restore_authority_free(database,source,key,*,tools,decode,isolated=False,max_rows=100000):
     _validate(database,isolated,max_rows)
     try:
         source=_existing_private_path(source)
         with tempfile.TemporaryDirectory(prefix="uai-pg-v19-promoted-restore-",dir=source.parent) as tmp:
             archive=_private_file(Path(tmp)/"archive")
-            source_name,manifest,evidence,pk,fk=_decode(source,_private_file(Path(tmp)/"plain"),archive,key)
+            source_name,manifest,evidence,pk,fk=decode(source,_private_file(Path(tmp)/"plain"),archive,key)
             _install_hold(database,source_name,manifest.platform.server_major)
             tools.restore(database.target,archive)
             _restore_acl(database,manifest.platform.server_major)
@@ -149,7 +149,7 @@ def restore_promoted(database,source,key,*,tools,isolated=False,max_rows=100000)
         raise RecoveryError("promoted restore failed or outcome unknown; keep target isolated") from None
 
 
-def release_promoted(restored,reference,source,key,evidence,*,isolated=False,consent=False,max_rows=100000):
+def _release_authority_free(restored,reference,source,key,evidence,*,decode,isolated=False,consent=False,max_rows=100000):
     """Fresh independent release freezes all newly restored projects; no grants."""
     _validate(restored,isolated,max_rows)
     if consent is not True or type(evidence) is not ReleaseEvidence:
@@ -157,7 +157,7 @@ def release_promoted(restored,reference,source,key,evidence,*,isolated=False,con
     try:
         source=_existing_private_path(source)
         with tempfile.TemporaryDirectory(prefix="uai-pg-v19-promoted-release-",dir=source.parent) as tmp:
-            name,manifest,prior,pk,fk=_decode(source,_private_file(Path(tmp)/"plain"),
+            name,manifest,prior,pk,fk=decode(source,_private_file(Path(tmp)/"plain"),
                 _private_file(Path(tmp)/"archive"),key)
         expected=_candidate_reference(reference)
         with restored.transaction() as conn:
@@ -185,3 +185,13 @@ def release_promoted(restored,reference,source,key,evidence,*,isolated=False,con
         raise
     except Exception:
         raise RecoveryError("promoted release failed or outcome unknown; keep target isolated") from None
+
+
+def restore_promoted(database,source,key,*,tools,isolated=False,max_rows=100000):
+    return _restore_authority_free(database,source,key,tools=tools,decode=_decode,
+        isolated=isolated,max_rows=max_rows)
+
+
+def release_promoted(restored,reference,source,key,evidence,*,isolated=False,consent=False,max_rows=100000):
+    return _release_authority_free(restored,reference,source,key,evidence,decode=_decode,
+        isolated=isolated,consent=consent,max_rows=max_rows)

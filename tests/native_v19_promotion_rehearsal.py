@@ -15,7 +15,7 @@ from platform_core.recovery import RecoveryError
 from test_postgres_v19_promotion import signed_policy
 
 
-def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
+def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns,prepared_restore,reference,prior):
     test.assertEqual(database.target.database,"uai_ci_v19_fenced")
     params=conninfo_to_dict(dsn)
     test.assertEqual(params["sslmode"],"verify-full")
@@ -73,6 +73,9 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns):
         prepare()
     with test.assertRaisesRegex(RecoveryError,"prepared promotion cannot be archived"):
         _backup_candidate(database,root/"prepared-v19.enc",key,tools=tools,writers_fenced=True)
+    from native_v19_prepared_archive_rehearsal import verify_prepared_archive
+    verify_prepared_archive(test,database,prepared_restore,reference,policy,result,approvals,
+        key,tools,root,prior,now)
     from native_v19_connect_rehearsal import verify_connect
     digest=verify_connect(test,database,role_dsns,policy,approvals,result,keys,key,now,dsn)
     print("Native v19 signed promotion: atomic grant preparation, rollback, one-use receipt, historical fences and owner-only CONNECT verified")
