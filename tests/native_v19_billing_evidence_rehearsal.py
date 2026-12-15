@@ -14,6 +14,7 @@ from platform_core.postgres_authenticated_invoice import (
 )
 from platform_core.postgres_billing_evidence import BillingEvidenceKey,PostgresBillingEvidenceVault,_event_id
 from platform_core.postgres_persistence import PersistenceError
+from platform_core.postgres_billing_transition_candidate import verify_transition_inventory
 
 
 def verify_legacy_retention(test,database,reader,writer,reviewer,worker,policy,tariff,invoice,report,endpoint):
@@ -60,6 +61,15 @@ def verify_legacy_retention(test,database,reader,writer,reviewer,worker,policy,t
             conn.execute("UPDATE uai_persistence.audit_events SET resource_id=%s WHERE event_id=%s",
                 (original,_event_id(ident)))
     test.assertEqual(restarted.get(writer,project,**fetch)["invoice"],invoice)
+    # An originally unretained invoice can transition only after the
+    # independently reviewed legacy retention step authenticates its evidence.
+    with database.transaction(read_only=True) as conn:
+        inventory=verify_transition_inventory(conn,
+            pins={(policy.tenant_id,project,ident):(policy,key,None)},
+            scope=(policy.tenant_id,project))
+        test.assertEqual(inventory["counts"],dict(imports=1,evidence=1,approved=0,
+            disputed=0,unsettled=1,settled_usage=0))
+
 
 
 def verify_recovered_retention(test,database,writer,reviewer,worker,digest):
