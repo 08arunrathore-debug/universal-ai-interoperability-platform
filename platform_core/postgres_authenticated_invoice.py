@@ -116,8 +116,9 @@ def _receipt_id(invoice):
 class PostgresAuthenticatedInvoiceImport:
     """Trusted owner-only v19 import with one atomic audit commitment.
 
-    The caller retains the signed documents, pinned policy and returned
-    report. An audit commitment is not a financial ledger or provider
+    Without the optional encryption key the caller retains the signed
+    documents, pinned policy and returned report externally. An audit
+    commitment is not a financial ledger or provider
     receipt; no budget, usage record or payment state is modified.
     """
     def __init__(self,database,*,endpoint,policy,recovery_activation=None,evidence_key=None):
