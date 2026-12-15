@@ -105,7 +105,19 @@ CANDIDATE = Migration(20, (
         FOREIGN KEY(tenant_id,project_id,marker_id,audit_operation)
             REFERENCES uai_persistence.audit_events(tenant_id,project_id,event_id,operation)
     )""",
-    "REVOKE ALL ON TABLE uai_persistence.billing_invoice_imports, uai_persistence.billing_evidence_bundles, uai_persistence.billing_settlement_decisions, uai_persistence.billing_settled_usage FROM PUBLIC",
+    """CREATE TABLE uai_persistence.billing_upgrade_receipts (
+        target_version INTEGER PRIMARY KEY CHECK(target_version=20),
+        source_version INTEGER NOT NULL CHECK(source_version=19),
+        plan_sha256 TEXT COLLATE "C" NOT NULL UNIQUE CHECK(plan_sha256 ~ '^[a-f0-9]{64}$'),
+        plan_json TEXT NOT NULL CHECK(octet_length(plan_json) BETWEEN 2 AND 8192),
+        operator_signature BYTEA NOT NULL CHECK(octet_length(operator_signature)=64),
+        reviewer_signature BYTEA NOT NULL CHECK(octet_length(reviewer_signature)=64),
+        copied_manifest_sha256 TEXT COLLATE "C" NOT NULL CHECK(copied_manifest_sha256 ~ '^[a-f0-9]{64}$'),
+        completed_at TIMESTAMPTZ NOT NULL,
+        CHECK(operator_signature<>reviewer_signature),
+        CHECK(plan_sha256=pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(plan_json,'UTF8')),'hex'))
+    )""",
+    "REVOKE ALL ON TABLE uai_persistence.billing_invoice_imports, uai_persistence.billing_evidence_bundles, uai_persistence.billing_settlement_decisions, uai_persistence.billing_settled_usage, uai_persistence.billing_upgrade_receipts FROM PUBLIC",
 ))
 
 # Candidate-only manifest inventory. Existing v19 readers reject these

@@ -144,3 +144,41 @@ until exit. Operators must independently fence privileged and inherited
 access. Durable single-use approval consumption, committed offline copy,
 full schema/ACL acceptance, v20 archive/restore and runtime activation
 remain pending. Supported migrations and default schema are unchanged.
+
+## Explicit isolated committed transition and consumption receipt
+
+The candidate migration now includes a fifth owner-only relation,
+`billing_upgrade_receipts`. The supported migration chain still ends
+at v19; normal deployment and migration APIs refuse v20. The new
+explicit offline commit helper requires independently signed
+`commit_billing_upgrade` approval (a rehearsal signature cannot authorize
+a commit), a pinned TLS target, direct owner identity, explicit isolation
+and consent, recovery-sidecar denial, no other sessions and existing
+advisory/exclusive table locks. It recomputes the approved source
+manifest and complete billing inventory under the locks. The same
+verified copy path used by the rollback rehearsal stages the candidate,
+preserves legacy rows and checks new-table privileges and row counts.
+The approval window is checked using the server clock again before
+recording completion.
+
+The canonical plan, its SHA-256, both signatures, copied-inventory
+manifest and completion time are inserted in the same transaction as
+the v20 migration and data. The target-version primary key prevents
+multiple completion receipts; a later attempt against the same database
+fails closed on the receipt relation or changed migration ledger.
+The final keyed manifest includes the receipt; the separate copied
+manifest excludes it to avoid circularity. This is single-use per target
+and ledger, not a distributed replay registry across independently
+restored or rolled-back databases.
+
+The last step of the disposable TLS reference fixture runs the real
+commit only after all v19 runtime exercises and CONNECT grant revocation.
+It tests purpose separation, injected copy failure with original v19
+manifest preserved, successful durable receipt and data readback in a
+fresh transaction, replay refusal and v19 migrator rejection.
+This does not expose a network migration endpoint or enable v20 runtime
+access. Independent fencing of privileged/inherited access, physical
+archive/restore acceptance, comprehensive schema and ACL verification,
+dedicated APIs and runtime activation remain separate requirements.
+Do not automatically retry an uncertain commit; keep the target offline
+and inspect the ledger, receipt and manifest.

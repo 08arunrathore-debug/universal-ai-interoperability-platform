@@ -1,19 +1,20 @@
-"""Locked rollback-only copy of verified legacy billing into staged v20.
+"""Locked rehearsal and explicit offline commit of staged v20 billing.
 
-This is a rehearsal, not a supported migration or a production activation.
-No durable authorization receipt, committed upgrade or privilege expansion.
+No supported migration registration, runtime activation or privilege expansion.
 """
 import hashlib
 import json
 
 from .context_store import AccessDenied, IntegrityError
+from .postgres_authenticated_invoice import _canonical, _sha
+from .postgres_billing_reconciliation import _utc
 from .postgres_backup import _check_isolated_connection
 from .postgres_billing_evidence import _event_id, _unb64
-from .postgres_billing_schema_candidate import CANDIDATE, _NEW_TABLES, capture_candidate_connection
+from .postgres_billing_schema_candidate import CANDIDATE, _NEW_TABLES, _TABLES as _V20_TABLES, capture_candidate_connection
 from .postgres_billing_settlement import _settlement_id, _usage_id
 from .postgres_billing_transition_candidate import _verify_import, verify_transition_evidence
 from .postgres_billing_upgrade_approval import BillingUpgradePolicy, verify_billing_upgrade_approval
-from .postgres_persistence import LOCK_KEY
+from .postgres_persistence import LOCK_KEY, PostgresDatabase
 from .postgres_recovery_verification import _capture_rows
 from .postgres_v19_fresh_scope import verify_v19_owner_activation
 from .postgres_v19_recovery_candidate import _TABLES, _capture_candidate_connection
@@ -77,14 +78,8 @@ def _copy_verified(conn,pins):
     return counts
 
 
-def rehearse_billing_upgrade(conn, *, policy, pins, manifest_key, plan,
-        operator_signature, reviewer_signature, consent=False):
-    """Copy in an isolated, locked savepoint that always rolls back.
-
-    Caller supplies a fresh serializable owner transaction on a disposable
-    offline database. Direct CONNECT isolation is checked, but operator
-    fencing of privileged/inherited access remains required. No commit API.
-    """
+def _prepare(conn, *, policy, pins, manifest_key, plan,
+        operator_signature, reviewer_signature, consent, operation):
     if consent is not True or type(policy) is not BillingUpgradePolicy:
         raise AccessDenied("explicit isolated billing rehearsal approval required")
     policy.endpoint.check(conn)
@@ -103,36 +98,50 @@ def rehearse_billing_upgrade(conn, *, policy, pins, manifest_key, plan,
     before=_capture_candidate_connection(conn,manifest_key)
     approved=verify_billing_upgrade_approval(conn,policy=policy,pins=pins,
         manifest_key=manifest_key,plan=plan,operator_signature=operator_signature,
-        reviewer_signature=reviewer_signature,consent=True)
+        reviewer_signature=reviewer_signature,consent=True,operation=operation)
     old_tables=tuple(t for t in _TABLES if t!="uai_persistence.schema_migrations")
     old_rows=_capture_rows(conn,19,manifest_key,100000,old_tables)
+    return before,approved,old_rows,old_tables
+
+
+def _stage_verified(conn,pins,approved,manifest_key,old_rows,old_tables):
+    for statement in CANDIDATE.statements:
+        conn.execute(statement)
+    conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
+        (CANDIDATE.version,CANDIDATE.digest))
+    counts=_copy_verified(conn,pins)
+    if counts!=approved["counts"]:
+        raise IntegrityError("staged billing copy counts changed")
+    for table,expected in (("billing_invoice_imports",counts["imports"]),
+            ("billing_evidence_bundles",counts["evidence"]),
+            ("billing_settlement_decisions",counts["approved"]+counts["disputed"]),
+            ("billing_settled_usage",counts["settled_usage"])):
+        if conn.execute("SELECT count(*) FROM uai_persistence."+table).fetchone()!=(expected,):
+            raise IntegrityError("staged billing row inventory mismatch")
+    if _capture_rows(conn,19,manifest_key,100000,old_tables)!=old_rows:
+        raise IntegrityError("legacy rows changed during billing rehearsal")
+    # Refuse even default-ACL grants to non-owner roles.
+    for table in _NEW_TABLES:
+        granted=conn.execute("""SELECT 1 FROM pg_catalog.pg_class c,
+            LATERAL pg_catalog.aclexplode(coalesce(c.relacl,
+            pg_catalog.acldefault('r',c.relowner))) a
+            WHERE c.oid=pg_catalog.to_regclass(%s) AND a.grantee<>c.relowner LIMIT 1""",
+            (table,)).fetchone()
+        if granted:
+            raise IntegrityError("unexpected staged billing table privileges")
+    return counts
+
+
+def rehearse_billing_upgrade(conn, *, policy, pins, manifest_key, plan,
+        operator_signature, reviewer_signature, consent=False):
+    """Copy in an isolated, locked savepoint that always rolls back."""
+    before,approved,old_rows,old_tables=_prepare(conn,policy=policy,pins=pins,
+        manifest_key=manifest_key,plan=plan,operator_signature=operator_signature,
+        reviewer_signature=reviewer_signature,consent=consent,operation="stage_billing_upgrade")
     result=None
     try:
         with conn.transaction():
-            for statement in CANDIDATE.statements:
-                conn.execute(statement)
-            conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
-                (CANDIDATE.version,CANDIDATE.digest))
-            counts=_copy_verified(conn,pins)
-            if counts!=approved["counts"]:
-                raise IntegrityError("staged billing copy counts changed")
-            for table,expected in (("billing_invoice_imports",counts["imports"]),
-                    ("billing_evidence_bundles",counts["evidence"]),
-                    ("billing_settlement_decisions",counts["approved"]+counts["disputed"]),
-                    ("billing_settled_usage",counts["settled_usage"])):
-                if conn.execute("SELECT count(*) FROM uai_persistence."+table).fetchone()!=(expected,):
-                    raise IntegrityError("staged billing row inventory mismatch")
-            if _capture_rows(conn,19,manifest_key,100000,old_tables)!=old_rows:
-                raise IntegrityError("legacy rows changed during billing rehearsal")
-            # Refuse even default-ACL grants to non-owner roles.
-            for table in _NEW_TABLES:
-                granted=conn.execute("""SELECT 1 FROM pg_catalog.pg_class c,
-                    LATERAL pg_catalog.aclexplode(coalesce(c.relacl,
-                    pg_catalog.acldefault('r',c.relowner))) a
-                    WHERE c.oid=pg_catalog.to_regclass(%s) AND a.grantee<>c.relowner LIMIT 1""",
-                    (table,)).fetchone()
-                if granted:
-                    raise IntegrityError("unexpected staged billing table privileges")
+            counts=_stage_verified(conn,pins,approved,manifest_key,old_rows,old_tables)
             staged=capture_candidate_connection(conn,manifest_key)
             result=dict(counts=counts,source_manifest_sha256=before.digest,
                 staged_manifest_sha256=staged.digest,rolled_back=True)
@@ -144,4 +153,48 @@ def rehearse_billing_upgrade(conn, *, policy, pins, manifest_key, plan,
     for table in _NEW_TABLES:
         if conn.execute("SELECT pg_catalog.to_regclass(%s)",(table,)).fetchone()!=(None,):
             raise IntegrityError("staged billing relation survived rollback")
+    return result
+
+
+def commit_isolated_billing_upgrade(database, *, policy, pins, manifest_key, plan,
+        operator_signature, reviewer_signature, consent=False, isolated=False):
+    """Commit once to an explicitly fenced ordinary v19 owner-only target.
+
+    Not registered in SchemaMigrator and never activates a runtime. The
+    caller independently fences privileged/inherited access and keeps
+    the target offline; a failed/ambiguous commit requires inspection,
+    not automatic retry. Recovery and release remain unsupported.
+    """
+    if (not isinstance(database,PostgresDatabase) or type(policy) is not BillingUpgradePolicy
+            or database.target!=policy.target or consent is not True or isolated is not True):
+        raise AccessDenied("explicit offline commit target and consent required")
+    with database.transaction() as conn:
+        policy.endpoint.check(conn)
+        if conn.execute("SELECT pg_catalog.to_regclass('uai_persistence.billing_upgrade_receipts')").fetchone()!=(None,):
+            raise IntegrityError("billing upgrade receipt relation already exists; inspect target")
+        before,approved,old_rows,old_tables=_prepare(conn,policy=policy,pins=pins,
+            manifest_key=manifest_key,plan=plan,operator_signature=operator_signature,
+            reviewer_signature=reviewer_signature,consent=consent,operation="commit_billing_upgrade")
+        counts=_stage_verified(conn,pins,approved,manifest_key,old_rows,old_tables)
+        # Fingerprint the entire staged inventory except the receipt itself
+        # to avoid a circular commitment; include the receipt in the final manifest.
+        copied_tables=tuple(t for t in _V20_TABLES if t!="uai_persistence.billing_upgrade_receipts")
+        copied=_capture_rows(conn,20,manifest_key,100000,copied_tables)
+        _check_isolated_connection(conn,conn.info.server_version//10000,require_empty=False)
+        now=conn.execute("SELECT pg_catalog.clock_timestamp()").fetchone()[0]
+        if not _utc(policy.valid_from)<=now<=_utc(policy.valid_until):
+            raise AccessDenied("billing commit approval expired during copy")
+        raw=_canonical(approved)
+        digest=_sha(raw)
+        conn.execute("""INSERT INTO uai_persistence.billing_upgrade_receipts
+            (target_version,source_version,plan_sha256,plan_json,operator_signature,
+             reviewer_signature,copied_manifest_sha256,completed_at)
+            VALUES (20,19,%s,%s,%s,%s,%s,%s)""",
+            (digest,raw.decode("ascii"),operator_signature,reviewer_signature,copied.digest,now))
+        if conn.execute("SELECT count(*) FROM uai_persistence.billing_upgrade_receipts").fetchone()!=(1,):
+            raise IntegrityError("billing upgrade receipt inventory mismatch")
+        final=capture_candidate_connection(conn,manifest_key)
+        result=dict(counts=counts,source_manifest_sha256=before.digest,
+            copied_manifest_sha256=copied.digest,staged_manifest_sha256=final.digest,
+            plan_sha256=digest,committed=True,runtime_activated=False)
     return result
