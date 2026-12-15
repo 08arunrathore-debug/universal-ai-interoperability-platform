@@ -151,6 +151,13 @@ def restore_committed_v20(database,source,key,*,endpoint,policy,manifest_key,too
             with database.transaction(read_only=True) as conn:
                 _isolate(conn,endpoint,meta["major"],empty=True)
             tools.restore(database.target,archive)
+            # pg_restore --no-privileges does not replay the migration's
+            # explicit PUBLIC revoke on this trigger routine. Restore that
+            # fixed denial while still isolated, never grant any privileges.
+            with database.transaction() as conn:
+                _isolate(conn,endpoint,meta["major"])
+                capture_candidate_connection(conn,manifest_key,max_rows)
+                conn.execute("REVOKE ALL ON FUNCTION uai_persistence.capture_execution_event() FROM PUBLIC")
             actual=_snapshot(database,endpoint,policy,manifest_key,max_rows,restored=True)
             if actual!={k:v for k,v in meta.items() if k!="source"}:
                 raise RecoveryError("restored v20 archive manifest or catalog mismatch")
