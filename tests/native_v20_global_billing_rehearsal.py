@@ -176,5 +176,7 @@ def verify_committed_billing_upgrade(test,database,pins,writer,reviewer):
         SchemaMigrator(database,target_version=19).status()
     with database.transaction(read_only=True) as conn:
         test.assertEqual(capture_candidate_connection(conn,manifest_key).digest,result["staged_manifest_sha256"])
+    from native_v20_billing_read_rehearsal import verify_v20_billing_reads
+    verify_v20_billing_reads(test,database,pins,writer,reviewer,policy=policy,manifest_key=manifest_key)
     print("Native v20 committed isolated copy: signed single-use receipt, replay denial and offline persistence verified")
     return policy,manifest_key
