@@ -5,12 +5,12 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .context_store import AccessDenied, IntegrityError
-from .native_deployment import NativeEndpoint
 from .postgres_authenticated_invoice import _canonical, _sha
 from .postgres_billing_reconciliation import _utc
 from .postgres_billing_schema_candidate import _TABLES, capture_candidate_connection
 from .postgres_billing_upgrade_approval import BillingUpgradePolicy
-from .postgres_persistence import LOCK_KEY, PostgresDatabase, PostgresTarget
+from .postgres_backup import _check_isolated_connection
+from .postgres_persistence import LOCK_KEY, PostgresDatabase
 from .postgres_recovery_quarantine import _quarantine, _verify_fence
 from .postgres_recovery_release import (
     ReleaseEvidence, _create_release_sidecar, _install_guards, _verify_release_inventory,
@@ -110,6 +110,8 @@ def _verify_snapshot(conn,report,key,max_rows):
 
 
 def _verify_committed(conn,policy,plan,operator_signature,reviewer_signature,manifest,key,max_rows):
+    if capture_candidate_connection(conn,key,max_rows)!=manifest:
+        raise RecoveryError("committed v20 recovery manifest changed")
     _verify_fence(conn)
     if _verify_release_inventory(conn,_SCOPED_V20)!=len(_SCOPED_V20):
         raise RecoveryError("v20 historical guard inventory changed")
@@ -126,8 +128,6 @@ def _verify_committed(conn,policy,plan,operator_signature,reviewer_signature,man
             or not _utc(policy.approval.valid_from)<=row[6]<=_utc(policy.approval.valid_until)):
         raise RecoveryError("committed v20 recovery approval receipt mismatch")
     _verify_signatures(policy,plan,bytes(row[4]),bytes(row[5]))
-    if capture_candidate_connection(conn,key,max_rows)!=manifest:
-        raise RecoveryError("committed v20 recovery manifest changed")
 
 
 def fence_offline_v20(restored,reference,source,key,*,policy,upgrade_policy,
@@ -181,7 +181,6 @@ def fence_offline_v20(restored,reference,source,key,*,policy,upgrade_policy,
             _verify_committed(conn,policy,approved,operator_signature,reviewer_signature,post,manifest_key,max_rows)
         with restored.transaction(read_only=True) as conn:
             policy.approval.endpoint.check(conn)
-            from .postgres_backup import _check_isolated_connection
             _check_isolated_connection(conn,report["server_major"],require_empty=False)
             _verify_committed(conn,policy,approved,operator_signature,reviewer_signature,post,manifest_key,max_rows)
         return dict(summary,guarded_tables=len(_SCOPED_V20),approval_sha256=_sha(raw),
