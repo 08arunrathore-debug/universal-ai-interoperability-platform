@@ -80,7 +80,8 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             settlement_pins=verify_settlement(test,database,writer,reviewer,worker)
             from native_v20_global_billing_rehearsal import verify_global_billing_approval
             test.assertFalse(set(legacy_pins)&set(settlement_pins))
-            verify_global_billing_approval(test,database,legacy_pins|settlement_pins,writer,reviewer)
+            verify_global_billing_approval(test,database,legacy_pins|settlement_pins,writer,reviewer,
+                runtime_roles=tuple(runtime.target.role for runtime in roles.values()))
             from native_v19_service_rehearsal import verify_remaining_services
             await verify_remaining_services(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),

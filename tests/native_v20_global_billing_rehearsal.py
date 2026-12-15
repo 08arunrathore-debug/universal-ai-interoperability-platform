@@ -1,12 +1,18 @@
 """Disposable PostgreSQL global v19 inventory and staged v20 dual approval."""
 from dataclasses import replace
 from datetime import datetime,timedelta,timezone
+from unittest.mock import patch
+
+from psycopg import sql
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from platform_core.context_store import AccessDenied,IntegrityError
 from platform_core.native_deployment import NativeEndpoint
 from platform_core.postgres_billing_schema_candidate import CANDIDATE
+from platform_core.postgres_billing_upgrade_rehearsal import rehearse_billing_upgrade, _copy_verified
+from platform_core.recovery import RecoveryError
+from platform_core.postgres_persistence import PersistenceError
 from platform_core.postgres_billing_transition_candidate import verify_transition_inventory
 from platform_core.postgres_billing_upgrade_approval import (
     BillingUpgradePolicy,billing_upgrade_payload,preview_billing_upgrade,
@@ -16,7 +22,7 @@ from platform_core.postgres_persistence import PostgresTarget
 from platform_core.postgres_v19_recovery_candidate import _capture_candidate_connection
 
 
-def verify_global_billing_approval(test,database,pins,writer,reviewer):
+def verify_global_billing_approval(test,database,pins,writer,reviewer,*,runtime_roles):
     test.assertEqual((database.target.database,database.target.role),
         ("uai_ci_v19_reference","uai_ci_owner"))
     first,second=(Ed25519PrivateKey.generate() for _ in range(2))
@@ -64,4 +70,44 @@ def verify_global_billing_approval(test,database,pins,writer,reviewer):
         with test.assertRaises(ValueError):
             replace(policy,reviewer_key=policy.operator_key)
         test.assertEqual(_capture_candidate_connection(conn,manifest_key),before)
-    print("Native v20 global billing inventory: four imports, exact snapshot and independent approval verified")
+    # The ordinary reference has live CONNECT grants. Do not treat it as
+    # an isolated migration target until the disposable fixture is fenced.
+    with database.transaction() as conn:
+        with test.assertRaises(RecoveryError):
+            rehearse_billing_upgrade(conn,**args)
+    with database.transaction() as conn:
+        for role in runtime_roles:
+            conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM {}").format(
+                sql.Identifier(database.target.database),sql.Identifier(role)))
+    try:
+        with database.transaction() as conn:
+            with test.assertRaises(AccessDenied):
+                rehearse_billing_upgrade(conn,**dict(args,consent=False))
+            conn.execute("CREATE SCHEMA uai_recovery_hold")
+            with test.assertRaises(PersistenceError):
+                rehearse_billing_upgrade(conn,**args)
+            conn.execute("DROP SCHEMA uai_recovery_hold")
+            with test.assertRaises(IntegrityError):
+                rehearse_billing_upgrade(conn,**dict(args,reviewer_signature=approvals["operator_signature"]))
+            def fail_after_copy(connection,pins):
+                _copy_verified(connection,pins)
+                raise IntegrityError("injected post-copy failure")
+            with patch("platform_core.postgres_billing_upgrade_rehearsal._copy_verified",
+                    side_effect=fail_after_copy):
+                with test.assertRaises(IntegrityError):
+                    rehearse_billing_upgrade(conn,**args)
+            test.assertEqual(_capture_candidate_connection(conn,manifest_key),before)
+            result=rehearse_billing_upgrade(conn,**args)
+            test.assertTrue(result["rolled_back"])
+            test.assertEqual(result["counts"],inventory["counts"])
+            test.assertEqual(result["source_manifest_sha256"],before.digest)
+            test.assertNotEqual(result["staged_manifest_sha256"],before.digest)
+        with database.transaction(read_only=True) as conn:
+            test.assertEqual(_capture_candidate_connection(conn,manifest_key),before)
+    finally:
+        with database.transaction() as conn:
+            for role in runtime_roles:
+                conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(database.target.database),sql.Identifier(role)))
+    print("Native v20 global billing inventory: independent approval, isolated copy and rollback verified")
+
