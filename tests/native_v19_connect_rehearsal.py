@@ -107,3 +107,4 @@ def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys
             for _,role in promotion.profiles:
                 conn.execute('REVOKE CONNECT ON DATABASE "'+database.target.database+'" FROM "'+role+'"')
     print("Native recovered v19: separate signed CONNECT, exact profile readiness, fresh project and historical denial verified")
+    return digest

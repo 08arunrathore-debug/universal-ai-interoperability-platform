@@ -156,7 +156,7 @@ def _check_platform_acl(conn,profiles):
         raise RecoveryError("unexpected platform grant or ownership drift")
 
 
-def _inventory(conn,profiles):
+def _inventory(conn,profiles,*,isolated=False):
     _check_platform_acl(conn,profiles)
     inventory=conn.execute("""SELECT 'schema',n.nspname,n.nspowner=d.datdba
         FROM pg_catalog.pg_namespace n CROSS JOIN pg_catalog.pg_database d
@@ -201,13 +201,13 @@ def _inventory(conn,profiles):
           coalesce(d.datacl,pg_catalog.acldefault('d',d.datdba))) a
         WHERE d.datname=pg_catalog.current_database() AND a.privilege_type='CONNECT'
           AND a.grantee<>d.datdba""").fetchall()
-    if set(rows)!={(role,False) for _,role in profiles}:
+    if set(rows)!=(set() if isolated else {(role,False) for _,role in profiles}):
         raise RecoveryError("activation CONNECT inventory mismatch")
     for name,role in profiles:
         _verify_candidate_gate(conn,role=role)
 
 
-def verify_recovered_owner(conn,digest,requested):
+def verify_recovered_owner(conn,digest,requested,*,isolated=False):
     """Separate owner preflight checks durable activation and all approved grants."""
     from .native_deployment import _PROFILES
     from .postgres_persistence import PostgresTarget
@@ -235,7 +235,7 @@ def verify_recovered_owner(conn,digest,requested):
     if conn.execute("""SELECT manifest_digest FROM uai_recovery_fence.release_receipt
             WHERE singleton=1 AND schema_version=19""").fetchall()!=[(release,)]:
         raise RecoveryError("activation release receipt mismatch")
-    _inventory(conn,tuple(sorted(profiles.items())))
+    _inventory(conn,tuple(sorted(profiles.items())),isolated=isolated)
 
 
 def activate_runtime_connections(database,policy,approvals,key,*,now,isolated=False,consent=False,max_rows=100000):
