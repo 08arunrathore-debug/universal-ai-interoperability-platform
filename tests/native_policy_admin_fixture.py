@@ -25,13 +25,14 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_policy_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
-    tenant="policy-fixture"
+async def verify_policy_admin(test,database,dsn,roles,role_dsns,*,schema_version=18,recovery_activation=None):
+    prefix="recovered-" if recovery_activation is not None else ""
+    tenant=prefix+"policy-fixture"
     project="policy-project"
     actor=Principal(tenant,"admin")
     worker=Principal(tenant,"worker")
     low=Principal(tenant,"low")
-    foreign=Principal("policy-other","foreign")
+    foreign=Principal(prefix+"policy-other","foreign")
     with database.transaction() as conn:
         for t,p in ((tenant,project),(tenant,"legacy"),(foreign.tenant_id,"foreign-project")):
             conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",(t,p))
@@ -46,7 +47,7 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns,*,schema_version
                  "viewer" if principal.user_id=="viewer" else "writer"))
         conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,'legacy',%s,'writer')",(tenant,actor.user_id))
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-admin":roles["policy-admin"]},schema_version=schema_version)
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-admin":roles["policy-admin"]},schema_version=schema_version,recovery_activation=recovery_activation)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     admin=PostgresPolicyAdministration(deployment.runtime_database("policy-admin"),frozenset((actor,)))
@@ -82,7 +83,8 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns,*,schema_version
             return str(p)
         db=conninfo_to_dict(role_dsns["policy-admin"])
         audience="policy-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,
+            **({"recovery_activation":recovery_activation} if recovery_activation is not None else {}),"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"policy-admin":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
