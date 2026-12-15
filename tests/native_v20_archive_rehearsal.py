@@ -14,7 +14,7 @@ from platform_core.postgres_v20_offline_archive import backup_committed_v20,rest
 from platform_core.recovery import RecoveryError
 
 
-def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_reference,failed_fence):
+def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_reference,failed_fence,held,failed_restore):
     test.assertEqual(source.target,PostgresTarget("uai_ci_v19_reference","uai_ci_owner"))
     test.assertEqual(target.target,PostgresTarget("uai_ci_v20_restore","uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
@@ -102,6 +102,9 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
                 conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports DROP CONSTRAINT unexpected")
         from native_v20_recovery_fence_rehearsal import verify_v20_fence
         restore_committed_v20(failed_fence,path,key,**restore_args)
-        verify_v20_fence(test,target,clean_reference,path,key,failed=failed_fence,upgrade_policy=policy,
+        recovery_policy=verify_v20_fence(test,target,clean_reference,path,key,failed=failed_fence,upgrade_policy=policy,
             manifest_key=manifest_key,endpoint=endpoint,reference_endpoint=reference_endpoint)
+        from native_v20_fenced_archive_rehearsal import verify_fenced_v20_archive
+        verify_fenced_v20_archive(test,target,held,failed_restore,tools,Path(directory),
+            policy=recovery_policy,upgrade_policy=policy,manifest_key=manifest_key,endpoint=endpoint)
     print("Native v20 encrypted physical archive: independent catalog and ACL reconciliation, tamper denial and offline recovery verified")

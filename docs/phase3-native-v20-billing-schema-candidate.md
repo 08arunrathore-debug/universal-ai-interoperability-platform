@@ -282,3 +282,35 @@ v20 target or its fence sidecar. A dedicated fence-aware archive,
 recovery re-reconciliation and separately authorized runtime activation
 remain pending. The helper does not transfer historical execution
 authority, verify external effects by itself or permit live deployment.
+
+## Fenced v20 archive and held subsequent recovery
+
+The distinct UAIPPG07 AES-GCM format archives both the platform and
+permanent recovery fence namespaces, using domain-separated encryption
+and fence-manifest keys. The original pinned migration and recovery
+policies and migration manifest key remain required outside the archive.
+Both signed receipts are checked as historical evidence at their
+original completion times, not as authority to operate a new database.
+The authenticated metadata binds the quarantined platform manifest,
+historical scope inventory, signed receipt, guard and sidecar catalog,
+audit sequence state and normalized owner-only ACL inventory. Source
+snapshots must remain identical across the physical dump.
+
+Restore authenticates the entire ciphertext before any archive tool,
+requires a distinct empty owner-only TLS target and commits an offline
+hold before pg_restore. It reinstates the reviewed PUBLIC function
+denials omitted by grant-free dumps, checks the full fence and exact
+archive inventory, and leaves the hold present even after successful
+verification. A failed restore must stay held and isolated; no implicit
+cleanup or retry is permitted. Old approvals cannot authorize release
+on the restored target. The test fixture covers physical round-trip,
+wrong key, corrupt ciphertext, legacy format refusal, failed-restore
+hold, exact historical receipt preservation, runtime privilege denial,
+historical write denial and repeated restore refusal.
+
+This format intentionally supports only the original, unchanged
+quarantined v20 source. A newly held restoration cannot be archived as
+a released source. A fresh independently authorized second-recovery
+reconciliation and hold-release workflow, dedicated billing runtime
+APIs and activation remain pending. No external host fencing or
+credential rotation is performed by the archive helper.

@@ -43,36 +43,42 @@ def _isolate(conn,endpoint,major,*,empty=False):
             raise RecoveryError("v20 archive refuses recovery sidecars")
 
 
+def _verify_upgrade_receipt(conn,policy,manifest):
+    """Verify historical signature and identity without interpreting it as live authority."""
+    rows=conn.execute("""SELECT target_version,source_version,plan_sha256,plan_json,
+        operator_signature,reviewer_signature,copied_manifest_sha256,completed_at
+        FROM uai_persistence.billing_upgrade_receipts LIMIT 2""").fetchall()
+    if len(rows)!=1 or rows[0][:2]!=(20,19):
+        raise RecoveryError("exact committed billing upgrade receipt required")
+    _,_,digest,raw,op_sig,rev_sig,copied_digest,completed=rows[0]
+    plan=json.loads(raw)
+    if (_canonical(plan).decode("ascii")!=raw or _sha(raw.encode("ascii"))!=digest
+            or plan["operation"]!="commit_billing_upgrade"
+            or plan["policy_sha256"]!=policy.fingerprint()
+            or plan["database"]!=policy.target.database or plan["role"]!=policy.target.role
+            or plan["host"]!=policy.endpoint.host or plan["port"]!=policy.endpoint.port
+            or plan["source_version"]!=19 or plan["target_version"]!=20
+            or plan["target_migration_sha256"]!=CANDIDATE.digest
+            or plan["source_server_major"]!=manifest.server_major
+            or not _utc(policy.valid_from)<=completed<=_utc(policy.valid_until)):
+        raise RecoveryError("invalid historical v20 commit receipt")
+    for role,key,signature in (("operator",policy.operator_key,op_sig),
+            ("reviewer",policy.reviewer_key,rev_sig)):
+        try:
+            Ed25519PublicKey.from_public_bytes(key).verify(bytes(signature),
+                billing_upgrade_payload(policy,plan,role))
+        except InvalidSignature:
+            raise RecoveryError("historical v20 approval signature invalid") from None
+    return digest,copied_digest
+
+
 def _snapshot(database,endpoint,policy,manifest_key,max_rows,*,restored=False):
     with database.transaction(read_only=True) as conn:
         _isolate(conn,endpoint,conn.info.server_version//10000)
         manifest=capture_candidate_connection(conn,manifest_key,max_rows)
         if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation='recovery.quarantined' LIMIT 1").fetchone():
             raise RecoveryError("v20 archive refuses quarantined history")
-        rows=conn.execute("""SELECT target_version,source_version,plan_sha256,plan_json,
-            operator_signature,reviewer_signature,copied_manifest_sha256,completed_at
-            FROM uai_persistence.billing_upgrade_receipts LIMIT 2""").fetchall()
-        if len(rows)!=1 or rows[0][:2]!=(20,19):
-            raise RecoveryError("exact committed billing upgrade receipt required")
-        _,_,digest,raw,op_sig,rev_sig,copied_digest,completed=rows[0]
-        plan=json.loads(raw)
-        if (_canonical(plan).decode("ascii")!=raw or _sha(raw.encode("ascii"))!=digest
-                or plan["operation"]!="commit_billing_upgrade"
-                or plan["policy_sha256"]!=policy.fingerprint()
-                or plan["database"]!=policy.target.database or plan["role"]!=policy.target.role
-                or plan["host"]!=policy.endpoint.host or plan["port"]!=policy.endpoint.port
-                or plan["source_version"]!=19 or plan["target_version"]!=20
-                or plan["target_migration_sha256"]!=CANDIDATE.digest
-                or plan["source_server_major"]!=manifest.server_major
-                or not _utc(policy.valid_from)<=completed<=_utc(policy.valid_until)):
-            raise RecoveryError("invalid historical v20 commit receipt")
-        for role,key,signature in (("operator",policy.operator_key,op_sig),
-                ("reviewer",policy.reviewer_key,rev_sig)):
-            try:
-                Ed25519PublicKey.from_public_bytes(key).verify(bytes(signature),
-                    billing_upgrade_payload(policy,plan,role))
-            except InvalidSignature:
-                raise RecoveryError("historical v20 approval signature invalid") from None
+        digest,copied_digest=_verify_upgrade_receipt(conn,policy,manifest)
         copied_tables=tuple(t for t in _TABLES if t!="uai_persistence.billing_upgrade_receipts")
         if _capture_rows(conn,20,manifest_key,max_rows,copied_tables).digest!=copied_digest:
             raise RecoveryError("committed v20 copy manifest mismatch")

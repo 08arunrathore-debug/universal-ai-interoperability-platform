@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from time import monotonic, sleep
 
 from .identity_cli import _existing_private_path
 from .postgres_persistence import PostgresDatabase, PostgresTarget
@@ -23,6 +24,7 @@ _MAGIC_V3 = b"UAIPPG03"
 _MAGIC_V4 = b"UAIPPG04"
 _MAGIC_V5 = b"UAIPPG05"
 _MAGIC_V6 = b"UAIPPG06"
+_MAGIC_V7 = b"UAIPPG07"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -169,6 +171,8 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
             fields.add("preparation_evidence")
         if magic == _MAGIC_V6:
             fields.update(("schema_digest","receipt_digest","sequence_next"))
+        if magic == _MAGIC_V7:
+            fields.update(("fence_digest","acl_digest","approval_digest"))
         if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
@@ -191,6 +195,10 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
                     for f in ("schema_digest","receipt_digest")) or type(meta["sequence_next"]) is not int
                     or not 1<=meta["sequence_next"]<=2**63-1):
                 raise RecoveryError("invalid v20 offline archive metadata")
+        if magic == _MAGIC_V7:
+            if (meta["version"]!=20 or any(not isinstance(meta[f],str) or not re.fullmatch(r"[a-f0-9]{64}",meta[f])
+                    for f in ("fence_digest","acl_digest","approval_digest"))):
+                raise RecoveryError("invalid v20 fenced archive metadata")
         first = verified.read(5)
         if first != b"PGDMP":
             raise RecoveryError("invalid custom archive")
@@ -222,11 +230,23 @@ def _check_isolated_connection(conn, major, *, require_empty):
         for schema in ("uai_persistence", "uai_recovery_fence", "uai_recovery_hold", "uai_recovery_promotion", "uai_recovery_activation"):
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()[0] is not None:
                 raise RecoveryError("restore target already contains platform or recovery schema")
-    if conn.execute(
-        "SELECT count(*) FROM pg_catalog.pg_stat_activity"
-        " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
-    ).fetchone()[0] != 0:
-        raise RecoveryError("restore target has other database sessions")
+    # PostgreSQL can retain a transaction-local statistics snapshot, and
+    # closed clients or maintenance workers may take a moment to exit.
+    # Observe actual zero other backends using a fresh snapshot each time.
+    # This is a bounded read-only drain, not a retry of a migration, restore,
+    # grant or commit. Do not ignore any backend type or terminate sessions.
+    deadline = monotonic() + 2
+    while True:
+        conn.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        remaining = conn.execute(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity"
+            " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
+        ).fetchone()[0]
+        if remaining == 0:
+            break
+        if monotonic() >= deadline:
+            raise RecoveryError("restore target has other database sessions")
+        sleep(0.05)
 
 
 

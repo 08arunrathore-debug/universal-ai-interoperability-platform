@@ -92,7 +92,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
     names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference",
-             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore", "uai_ci_v20_restore", "uai_ci_v20_reference", "uai_ci_v20_failed_fence")
+             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore", "uai_ci_v20_restore", "uai_ci_v20_reference", "uai_ci_v20_failed_fence", "uai_ci_v20_held", "uai_ci_v20_failed_restore")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -100,7 +100,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: _fixture_connect(dsn,name))
-    source, target, reference, fenced, failed, second, prepared_restore, v20_restore, v20_reference, v20_failed_fence = map(clone, names)
+    source, target, reference, fenced, failed, second, prepared_restore, v20_restore, v20_reference, v20_failed_fence, v20_held, v20_failed_restore = map(clone, names)
     from platform_core.postgres_persistence import MigrationConflict
     ref_migrator = SchemaMigrator(reference,target_version=19)
     # No changes are allowed when CONNECT is not owner-only, even on an empty DB.
@@ -226,6 +226,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         policy,upgrade_manifest_key=verify_v19_activation(test,reference,dsn,role_dsns)
         from native_v20_archive_rehearsal import verify_v20_archive
         verify_v20_archive(test,reference,v20_restore,policy,upgrade_manifest_key,tools,
-            clean_reference=v20_reference,failed_fence=v20_failed_fence)
+            clean_reference=v20_reference,failed_fence=v20_failed_fence,
+            held=v20_held,failed_restore=v20_failed_restore)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")
