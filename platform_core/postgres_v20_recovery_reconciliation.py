@@ -82,6 +82,13 @@ def reconcile_offline_v20(restored,reference,source,key,*,endpoint,reference_end
             raise RecoveryError("v20 restored snapshot changed during reconciliation")
         with restored.transaction(read_only=True) as conn:
             _isolate(conn,endpoint,meta["major"])
+            # Match the initial snapshot's transaction-local canonical
+            # settings (including interval and date formatting). A fresh
+            # connection otherwise deparses identical catalog expressions
+            # differently. Revalidate the logical manifest in this same
+            # transaction as well, rather than relaxing the comparison.
+            if capture_candidate_connection(conn,manifest_key,max_rows).digest!=actual["digest"]:
+                raise RecoveryError("v20 restored manifest changed during final reconciliation")
             if _catalog(conn)!=(actual_schema,actual_acl):
                 raise RecoveryError("v20 restored catalog changed during reconciliation")
         return dict(version=20,source=meta["source"],target=restored.target.database,
