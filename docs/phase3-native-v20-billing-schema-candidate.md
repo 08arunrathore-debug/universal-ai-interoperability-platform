@@ -59,3 +59,22 @@ v20 recovery manifest, archive and fence compatibility; review all runtime
 profiles before enabling dedicated storage APIs. Keep original audit
 receipts intact for provenance. Rotation, evidence lifecycle and financial
 adjustment workflows require subsequent independent review.
+
+## Verified legacy transition input
+
+The staged rehearsal now obtains the legacy receipt, retained encrypted
+evidence and recorded settlement from the same caller-owned transaction.
+It requires an independently pinned issuer, historical settlement policy
+and external evidence key, authenticates the encrypted bundle and original
+receipt, revalidates the historical issuer and dual settlement signatures,
+and verifies the exact approved usage-marker inventory against measured
+usage. Missing evidence or mismatched trust fails closed. Approved and
+disputed fixture rehearsals exercise these checks before any candidate DDL;
+wrong-key and wrong-issuer inputs are refused.
+
+This is an internal, read-only per-settlement verifier, not authorization
+for a durable upgrade, a full inventory migration, or historical access.
+The owner transaction must still establish TLS, isolation, schema and
+recovery authorization. Durable transition orchestration, complete
+inventory validation (including unsettled imports), explicit upgrade
+approval, role review and v20 physical recovery remain pending.
