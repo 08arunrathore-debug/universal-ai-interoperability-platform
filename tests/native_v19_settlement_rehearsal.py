@@ -105,7 +105,8 @@ def verify_settlement(test,database,writer,reviewer,worker):
                 FROM uai_persistence.execution_token_usage WHERE tenant_id='t' AND project_id=%s""",
                 (project,)).fetchall(),usage)
         from native_v20_billing_schema_rehearsal import verify_billing_schema_candidate
-        verify_billing_schema_candidate(test,database,report,recorded,binding)
+        verify_billing_schema_candidate(test,database,report,recorded,binding,
+            issuer=issuer,policy=policy,evidence_key=key)
     exercise("v19-atomic-dispatch","disputed")
     exercise("native-supervised-task","approved")
     print("Native v19 settlement: dual signatures, disputed hold, immutable audit decision, overlapping usage denial and no payments verified")
