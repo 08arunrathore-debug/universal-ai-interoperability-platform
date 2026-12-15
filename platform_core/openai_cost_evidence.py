@@ -61,7 +61,8 @@ def _amount(value):
     if type(value) is int:
         value=Decimal(value)
     if (type(value) is not Decimal or not value.is_finite()
-            or abs(value)>Decimal("1000000000000") or value.as_tuple().exponent<-18
+            or not -18<=value.as_tuple().exponent<=12
+            or value.copy_abs()>Decimal("1000000000000")
             or len(value.as_tuple().digits)>31):
         raise ValueError("unsupported cost precision or magnitude")
     return value
@@ -72,7 +73,7 @@ def _decimal(value):
 
 
 def _page(raw,scope,start,end,seen_days,rows):
-    body=json.loads(raw,parse_float=Decimal,object_pairs_hook=_unique_pairs,
+    body=json.loads(raw.decode("utf-8"),parse_float=Decimal,object_pairs_hook=_unique_pairs,
         parse_constant=_reject_constant)
     if (type(body) is not dict or body.get("object")!="page"
             or type(body.get("data")) is not list or len(body["data"])>31
@@ -169,7 +170,7 @@ class OpenAICostEvidence:
                     cursor=_page(raw,scope,start_time,end_time,seen_days,rows)
                     if cursor is None:
                         break
-                    if cursor in seen_cursors:
+                    if self._token in cursor or cursor in seen_cursors:
                         raise ValueError("repeated provider cursor")
                     seen_cursors.add(cursor)
                 else:
