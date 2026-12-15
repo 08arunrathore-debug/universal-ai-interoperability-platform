@@ -70,14 +70,17 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             test.assertEqual(report["provider_usage"]["unmeasured_reported_completion_tokens"],3)
             test.assertEqual(len(report["provider_usage"]["models"]),1)
             from native_v19_billing_rehearsal import verify_billing_comparison
-            verify_billing_comparison(test,database,deployment.runtime_database("attempt"),
+            legacy_pins=verify_billing_comparison(test,database,deployment.runtime_database("attempt"),
                 writer,reviewer,worker)
             from native_supervised_task_fixture import verify_supervised_task
             await verify_supervised_task(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),
                 roles,role_dsns,writer,reviewer,worker,schema_version=19)
             from native_v19_settlement_rehearsal import verify_settlement
-            verify_settlement(test,database,writer,reviewer,worker)
+            settlement_pins=verify_settlement(test,database,writer,reviewer,worker)
+            from native_v20_global_billing_rehearsal import verify_global_billing_approval
+            test.assertFalse(set(legacy_pins)&set(settlement_pins))
+            verify_global_billing_approval(test,database,legacy_pins|settlement_pins,writer,reviewer)
             from native_v19_service_rehearsal import verify_remaining_services
             await verify_remaining_services(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),
