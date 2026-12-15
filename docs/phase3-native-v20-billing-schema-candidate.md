@@ -215,3 +215,30 @@ an independent clean v20 reference and full privilege/recovery
 reconciliation remain future acceptance gates. Privileged/inherited
 access must be independently fenced. A failed restore may leave an
 unverified committed target; keep it isolated and do not auto-retry.
+
+## Independent offline recovery reconciliation
+
+A separate read-only reconciliation helper reauthenticates UAIPPG06
+and requires three distinct database identities: original source,
+restored target, and independently migrated empty v20 reference.
+Both target and reference must remain owner-only, TLS-verified and
+externally fenced. The reference must have the exact reviewed migration
+ledger and no operational or approval rows. The target must match the
+authenticated archive, original signed upgrade receipt and copied
+manifest. Bounded catalog inventories compare exact relation, column,
+constraint, index, routine, trigger, policy, type, extension, sequence
+and normalized ACL fingerprints against the independent reference.
+The comparison rejects nonowner grants and repeats snapshots before
+returning evidence. The fixed migration denial of PUBLIC access to
+the execution event trigger routine is reinstated after grant-free
+physical restore; no new privileges are granted.
+
+The disposable acceptance fixture independently builds the v20 reference
+from bundled DDL and tests authenticated recovery comparison, duplicate
+target rejection, corrupted archive rejection, unexpected PUBLIC
+privilege denial and reference schema drift denial. A successful
+reconciliation is not release or runtime authorization; the helper
+returns both flags false. Independently signed target-specific recovery
+authorization, durable historical fencing and runtime activation remain
+pending. Continuous external isolation, privileged/inherited role
+fencing and trusted reference provenance are operator responsibilities.
