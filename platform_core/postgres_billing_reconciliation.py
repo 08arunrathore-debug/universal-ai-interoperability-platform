@@ -235,22 +235,22 @@ class PostgresBillingReconciliation:
 def _compare_connection(conn,actor,project,reviewer,evidence,tariff_digest,invoice_digest):
     tenant=actor.tenant_id
     tariff,invoice,period,rates,lines=evidence
-        for principal in (actor,reviewer):
-            authorize_project(conn,principal,project,operation="task.read")
-            authorize_project(conn,principal,project,operation="audit.read")
-            if _subject(conn,tenant,project,principal.user_id)[1]!="human":
-                raise AccessDenied("human billing review required")
-        rows=conn.execute("""SELECT o.task_id,o.claim_id,o.attempt_id,o.status,
-                o.reported_tokens,o.outcome_binding,o.recorded_at,a.tokens,
-                u.usage_binding,u.dispatch_binding,u.model,u.model_digest,
-                u.prompt_tokens,u.completion_tokens,u.source
-            FROM uai_persistence.execution_outcomes o
-            LEFT JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
-            LEFT JOIN uai_persistence.execution_token_usage u USING(tenant_id,project_id,task_id)
-            WHERE o.tenant_id=%s AND o.project_id=%s
-                AND o.recorded_at::timestamptz >= %s AND o.recorded_at::timestamptz < %s
-            ORDER BY o.task_id COLLATE "C" LIMIT 1001""",(tenant,project,*period)).fetchall()
-        result=_compare(rows,rates,lines,tenant,project,period)
+    for principal in (actor,reviewer):
+        authorize_project(conn,principal,project,operation="task.read")
+        authorize_project(conn,principal,project,operation="audit.read")
+        if _subject(conn,tenant,project,principal.user_id)[1]!="human":
+            raise AccessDenied("human billing review required")
+    rows=conn.execute("""SELECT o.task_id,o.claim_id,o.attempt_id,o.status,
+            o.reported_tokens,o.outcome_binding,o.recorded_at,a.tokens,
+            u.usage_binding,u.dispatch_binding,u.model,u.model_digest,
+            u.prompt_tokens,u.completion_tokens,u.source
+        FROM uai_persistence.execution_outcomes o
+        LEFT JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
+        LEFT JOIN uai_persistence.execution_token_usage u USING(tenant_id,project_id,task_id)
+        WHERE o.tenant_id=%s AND o.project_id=%s
+            AND o.recorded_at::timestamptz >= %s AND o.recorded_at::timestamptz < %s
+        ORDER BY o.task_id COLLATE "C" LIMIT 1001""",(tenant,project,*period)).fetchall()
+    result=_compare(rows,rates,lines,tenant,project,period)
     report=dict(result,tenant_id=tenant,project_id=project,operator=actor.user_id,
         reviewer=reviewer.user_id,currency=tariff["currency"],unit="currency_microunit",
         provider=tariff["provider"],account=tariff["account"],
