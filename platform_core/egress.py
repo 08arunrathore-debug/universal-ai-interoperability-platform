@@ -31,9 +31,9 @@ async def _resolve(host, port):
 
 class EgressTransport(httpx.AsyncBaseTransport):
     def __init__(self, destination, *, allowed_networks=(), allow_loopback_http=False,
-                 resolver=None, inner=None, ssl_context=None):
+                 resolver=None, inner=None, ssl_context=None, exact_query=False):
         url = httpx.URL(destination)
-        if (url.scheme not in ('https', 'http') or not url.host or url.userinfo or url.query or url.fragment
+        if (url.scheme not in ('https', 'http') or not url.host or url.userinfo or (url.query and exact_query is not True) or url.fragment
                 or url.scheme == 'http' and not allow_loopback_http):
             raise ValueError('fixed HTTPS egress destination required')
         if url.scheme == 'http':
