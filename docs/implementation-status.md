@@ -296,3 +296,5 @@ Native v19 recovered governance/browser parity: [all eight independently promote
 Native v19 prepared-only archival: [distinct authenticated v5 prepared backup and authority-free restore/release](phase3-native-v19-prepared-archive.md). Covers the previously unsupported prepared-but-not-activated state; old grants and approval authority are not restored. Production acceptance and external provider evidence/settlement remain pending.
 
 Native v19 authenticated normalized invoice import: [pinned issuer signatures, transaction-scoped reconciliation and unique audit commitment](phase3-native-v19-authenticated-invoice-import.md). Provider-native retrieval/normalization, durable full evidence storage, issuer lifecycle and settlement remain pending; no billing or payment mutation.
+
+Native v19 durable billing reconciliation decisions: [dual-signed approved/disputed decisions, exact prior invoice receipt and observed usage re-verification, unique invoice and execution approval markers](phase3-native-v19-settlement-decisions.md). Dedicated accounting ledger, adjustments, full evidence storage and real provider integration remain pending; no payments are executed.

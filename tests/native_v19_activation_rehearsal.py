@@ -76,6 +76,8 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             await verify_supervised_task(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),
                 roles,role_dsns,writer,reviewer,worker,schema_version=19)
+            from native_v19_settlement_rehearsal import verify_settlement
+            verify_settlement(test,database,writer,reviewer,worker)
             from native_v19_service_rehearsal import verify_remaining_services
             await verify_remaining_services(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),

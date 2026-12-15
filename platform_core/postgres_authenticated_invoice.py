@@ -160,18 +160,22 @@ class PostgresAuthenticatedInvoiceImport:
             if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE event_id=%s",
                     (receipt_id,)).fetchone():
                 raise Conflict("invoice import identifier already recorded")
-            # The comparison hash preserves the existing comparison contract.
-            report.update(evidence_authentication="pinned_ed25519_normalized_evidence",
-                issuer=policy.issuer,issuer_kind=policy.issuer_kind,
-                issuer_policy_sha256=policy.fingerprint(),
-                tariff_signature_sha256=_sha(tariff.signature),invoice_signature_sha256=_sha(invoice.signature),
-                tariff_signed_at=tariff.signed_at,invoice_signed_at=invoice.signed_at,
-                import_receipt_id=receipt_id,imported_at=now.isoformat(),
-                import_status="recorded",raw_evidence_stored=False)
-            commitment=_sha(b"uai-billing-import-receipt-v1\0"+_canonical(report))
+            commitment=_bind_import_report(report,policy,tariff,invoice,receipt_id,now.isoformat())
             conn.execute("""INSERT INTO uai_persistence.audit_events
                 (event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
                 VALUES (%s,%s,%s,%s,'billing.invoice_import',%s,1,'success',%s)""",
                 (receipt_id,actor.tenant_id,project,actor.user_id,commitment,now.isoformat()))
             report["import_receipt_sha256"]=commitment
         return report
+
+
+def _bind_import_report(report,policy,tariff,invoice,receipt_id,imported_at):
+    """Bind the exact prior comparison to signed evidence and import metadata."""
+    report.update(evidence_authentication="pinned_ed25519_normalized_evidence",
+        issuer=policy.issuer,issuer_kind=policy.issuer_kind,
+        issuer_policy_sha256=policy.fingerprint(),
+        tariff_signature_sha256=_sha(tariff.signature),invoice_signature_sha256=_sha(invoice.signature),
+        tariff_signed_at=tariff.signed_at,invoice_signed_at=invoice.signed_at,
+        import_receipt_id=receipt_id,imported_at=imported_at,
+        import_status="recorded",raw_evidence_stored=False)
+    return _sha(b"uai-billing-import-receipt-v1\0"+_canonical(report))
