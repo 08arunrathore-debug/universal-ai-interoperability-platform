@@ -213,13 +213,13 @@ class PostgresBillingEvidenceVault:
     @staticmethod
     def _receipt(conn,tenant,project,ident):
         _event_id(ident)
-        row=conn.execute("""SELECT resource_id,created_at,actor_id,resource_version
-            FROM uai_persistence.audit_events WHERE event_id=%s AND tenant_id=%s
+        row=conn.execute("""SELECT CASE WHEN octet_length(resource_id)=64 THEN resource_id END,
+            created_at,actor_id,resource_version FROM uai_persistence.audit_events WHERE event_id=%s AND tenant_id=%s
             AND project_id=%s AND operation='billing.invoice_import'""",(ident,tenant,project)).fetchone()
         if row is None:
             raise NotFound("billing import receipt unavailable")
         digest,created,operator,version=row
-        if version!=1:
+        if version!=1 or not isinstance(digest,str) or not re.fullmatch(r"[a-f0-9]{64}",digest):
             raise IntegrityError("invalid billing import receipt")
         return digest,created,operator
 
