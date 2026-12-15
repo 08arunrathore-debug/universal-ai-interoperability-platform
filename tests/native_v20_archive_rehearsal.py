@@ -93,12 +93,14 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
             with target.transaction() as conn:
                 conn.execute("REVOKE SELECT ON uai_persistence.billing_invoice_imports FROM PUBLIC")
         with clean_reference.transaction() as conn:
-            conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ADD COLUMN unexpected TEXT")
+            conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ADD CONSTRAINT unexpected CHECK (true)")
         try:
             with test.assertRaises(RecoveryError):
                 reconcile_offline_v20(target,clean_reference,path,key,**reconcile_args)
         finally:
-            # Dropped columns remain in catalog inventory, so keep this
-            # deliberately damaged disposable reference offline.
-            pass
+            with clean_reference.transaction() as conn:
+                conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports DROP CONSTRAINT unexpected")
+        from native_v20_recovery_fence_rehearsal import verify_v20_fence
+        verify_v20_fence(test,target,clean_reference,path,key,upgrade_policy=policy,
+            manifest_key=manifest_key,endpoint=endpoint,reference_endpoint=reference_endpoint)
     print("Native v20 encrypted physical archive: independent catalog and ACL reconciliation, tamper denial and offline recovery verified")
