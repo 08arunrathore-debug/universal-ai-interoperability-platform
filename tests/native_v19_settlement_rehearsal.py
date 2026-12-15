@@ -85,6 +85,7 @@ def verify_settlement(test,database,writer,reviewer,worker):
         test.assertEqual(restarted.get(writer,reviewer=reviewer,import_receipt_id=report["import_receipt_id"]),recorded)
         with test.assertRaises(Conflict):
             restarted.record(writer,**args,decision=decision,consent=True,**signatures)
+        other_report=None
         if disposition=="approved":
             other=signed("invoice",dict(invoice_doc,source_id=project+"-overlap"))
             other_report=importer.import_invoice(writer,project,reviewer=reviewer,tariff=tariff,invoice=other,consent=True)
@@ -106,7 +107,7 @@ def verify_settlement(test,database,writer,reviewer,worker):
                 (project,)).fetchall(),usage)
         from native_v20_billing_schema_rehearsal import verify_billing_schema_candidate
         verify_billing_schema_candidate(test,database,report,recorded,binding,
-            issuer=issuer,policy=policy,evidence_key=key)
+            issuer=issuer,policy=policy,evidence_key=key,unsettled_report=other_report)
     exercise("v19-atomic-dispatch","disputed")
     exercise("native-supervised-task","approved")
     print("Native v19 settlement: dual signatures, disputed hold, immutable audit decision, overlapping usage denial and no payments verified")
