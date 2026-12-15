@@ -404,10 +404,25 @@ exit. Audit sequence values can advance despite rollback, and must not
 be reset. The real PostgreSQL fixture exercises signed import,
 encrypted evidence, injected import and settlement projection failures,
 duplicate invoice and already-settled usage rejection, bad signatures,
-successful disputed disposition and final row rollback. Successful
-new approved-usage insertion still needs a separate unconsumed-usage
-acceptance fixture; the existing fixture has already settled its
-matched usage. This rehearsal is not a live writer, public endpoint,
+successful disputed disposition and final row rollback. The separate approved-usage acceptance now uses the existing
+native-task-api measured HTTP execution, which has no historical
+settlement marker. This rehearsal is not a live writer, public endpoint,
 payment operation or production deployment. Durable write activation,
 runtime permissions, HTTP authorization and later-state backup support
 remain pending.
+
+## Positive approved-usage acceptance
+
+The disposable native-task-api scope has one measured completion and no
+previous usage settlement. The rehearsal imports two independently
+signed invoice documents covering that same measured usage. It checks
+full closed-period reconciliation and approved microunit amounts,
+forces failure after the dedicated usage marker is inserted, and
+verifies both audit and dedicated settlement/marker rows roll back.
+The subsequent successful approval is read back through the dedicated
+projection verifier; a second invoice covering the same usage and
+repeated approval are denied. The overlapping invoice remains unsettled,
+original measured execution data remains unchanged, and the outer
+rollback restores the complete original logical manifest and marker
+inventory. Sequence gaps remain intentionally untouched. This is
+rollback-only acceptance, not durable billing activation or payment.
