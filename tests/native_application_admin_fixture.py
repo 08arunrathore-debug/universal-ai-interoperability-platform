@@ -27,7 +27,7 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_application_admin(test,database,dsn,roles,role_dsns):
+async def verify_application_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="application-fixture"
     project="application-project"
     actor=Principal(tenant,"admin")
@@ -45,7 +45,7 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
             conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,%s)",
                 (principal.tenant_id,project,principal.user_id,role))
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"application-admin":roles["application-admin"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"application-admin":roles["application-admin"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     store=PostgresApplicationAdministration(deployment.runtime_database("application-admin"),frozenset((actor,)))
@@ -74,7 +74,7 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["application-admin"])
         audience="application-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"application-admin":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
@@ -156,7 +156,7 @@ async def verify_application_admin(test,database,dsn,roles,role_dsns):
                 test.assertEqual(response.json()["revision"],str(enabled["revision"]))
                 test.assertEqual((await client.put(route,headers=headers,json=confirm)).status_code,409)
                 test.assertEqual(enabled["connection_state"],"unverified")
-                namespace=KnowledgeNamespaceAdmin(database).provision(tenant,project,classification="internal",
+                namespace=KnowledgeNamespaceAdmin(database,schema_version=19 if schema_version==19 else None).provision(tenant,project,classification="internal",
                     application_id=ident,service_principal=worker.user_id)
                 knowledge=PostgresKnowledgeStore(roles["knowledge"])
                 record=knowledge.publish(worker,project,namespace,"Fixture","Private source","application-lifecycle")
