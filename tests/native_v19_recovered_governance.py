@@ -67,6 +67,14 @@ def _verify_historical_denial(test,roles):
         lambda:PostgresPolicyExpansion(roles["policy-expansion"],allowed).current(actor,project),
         lambda:PostgresDocumentGovernance(roles["document-governance"],allowed).get_dlp(actor,project),
         lambda:PostgresManagementDashboard(roles["management-dashboard"],allowed).policy(actor,project),
+        lambda:PostgresMembershipAdministration(roles["membership-admin"],allowed).set_membership(
+            actor,project,"recovered-reviewer","viewer",expected_role=None,expected_revision=0),
+        lambda:PostgresApplicationAdministration(roles["application-admin"],allowed).register(
+            actor,project,"Forbidden fixture","codex","stdio"),
+        lambda:PostgresIdentityAdministration(roles["identity-admin"],allowed).suspend(
+            actor,project,"recovered-reviewer",consent=True),
+        lambda:PostgresDocumentGovernance(roles["document-governance"],allowed).enable_dlp(
+            actor,project,True,expected_revision=0),
     )
     for index,operation in enumerate(operations):
         with test.subTest(historical_governance=index),test.assertRaises((AccessDenied,NotFound)):
