@@ -228,32 +228,39 @@ class PostgresBillingReconciliation:
         tariff,invoice,period,rates,lines=_evidence(tariff_bytes,invoice_bytes,
             tariff_digest,invoice_digest,tenant,project)
         with self._tx(read_only=True) as conn:
-            for principal in (actor,reviewer):
-                authorize_project(conn,principal,project,operation="task.read")
-                authorize_project(conn,principal,project,operation="audit.read")
-                if _subject(conn,tenant,project,principal.user_id)[1]!="human":
-                    raise AccessDenied("human billing review required")
-            rows=conn.execute("""SELECT o.task_id,o.claim_id,o.attempt_id,o.status,
-                    o.reported_tokens,o.outcome_binding,o.recorded_at,a.tokens,
-                    u.usage_binding,u.dispatch_binding,u.model,u.model_digest,
-                    u.prompt_tokens,u.completion_tokens,u.source
-                FROM uai_persistence.execution_outcomes o
-                LEFT JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
-                LEFT JOIN uai_persistence.execution_token_usage u USING(tenant_id,project_id,task_id)
-                WHERE o.tenant_id=%s AND o.project_id=%s
-                    AND o.recorded_at::timestamptz >= %s AND o.recorded_at::timestamptz < %s
-                ORDER BY o.task_id COLLATE "C" LIMIT 1001""",(tenant,project,*period)).fetchall()
-            result=_compare(rows,rates,lines,tenant,project,period)
-        report=dict(result,tenant_id=tenant,project_id=project,operator=actor.user_id,
-            reviewer=reviewer.user_id,currency=tariff["currency"],unit="currency_microunit",
-            provider=tariff["provider"],account=tariff["account"],
-            period_start=period[0].isoformat(),period_end=period[1].isoformat(),
-            tariff_source_id=tariff["source_id"],invoice_source_id=invoice["source_id"],
-            tariff_sha256=tariff_digest,invoice_sha256=invoice_digest,
-            rounding="half_up_per_execution",billing_status="not_accounted",
-            evidence_authentication="caller_attested_digests_only",
-            settlement_performed=False)
-        # Deterministic comparison fingerprint, not a signature or durable receipt.
-        report["comparison_sha256"]=_sha(json.dumps(report,sort_keys=True,
-            ensure_ascii=False,separators=(",",":")).encode("utf-8"))
-        return report
+            return _compare_connection(conn,actor,project,reviewer,
+                (tariff,invoice,period,rates,lines),tariff_digest,invoice_digest)
+
+
+def _compare_connection(conn,actor,project,reviewer,evidence,tariff_digest,invoice_digest):
+    tenant=actor.tenant_id
+    tariff,invoice,period,rates,lines=evidence
+        for principal in (actor,reviewer):
+            authorize_project(conn,principal,project,operation="task.read")
+            authorize_project(conn,principal,project,operation="audit.read")
+            if _subject(conn,tenant,project,principal.user_id)[1]!="human":
+                raise AccessDenied("human billing review required")
+        rows=conn.execute("""SELECT o.task_id,o.claim_id,o.attempt_id,o.status,
+                o.reported_tokens,o.outcome_binding,o.recorded_at,a.tokens,
+                u.usage_binding,u.dispatch_binding,u.model,u.model_digest,
+                u.prompt_tokens,u.completion_tokens,u.source
+            FROM uai_persistence.execution_outcomes o
+            LEFT JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
+            LEFT JOIN uai_persistence.execution_token_usage u USING(tenant_id,project_id,task_id)
+            WHERE o.tenant_id=%s AND o.project_id=%s
+                AND o.recorded_at::timestamptz >= %s AND o.recorded_at::timestamptz < %s
+            ORDER BY o.task_id COLLATE "C" LIMIT 1001""",(tenant,project,*period)).fetchall()
+        result=_compare(rows,rates,lines,tenant,project,period)
+    report=dict(result,tenant_id=tenant,project_id=project,operator=actor.user_id,
+        reviewer=reviewer.user_id,currency=tariff["currency"],unit="currency_microunit",
+        provider=tariff["provider"],account=tariff["account"],
+        period_start=period[0].isoformat(),period_end=period[1].isoformat(),
+        tariff_source_id=tariff["source_id"],invoice_source_id=invoice["source_id"],
+        tariff_sha256=tariff_digest,invoice_sha256=invoice_digest,
+        rounding="half_up_per_execution",billing_status="not_accounted",
+        evidence_authentication="caller_attested_digests_only",
+        settlement_performed=False)
+    # Deterministic comparison fingerprint, not a signature or durable receipt.
+    report["comparison_sha256"]=_sha(json.dumps(report,sort_keys=True,
+        ensure_ascii=False,separators=(",",":")).encode("utf-8"))
+    return report
