@@ -57,15 +57,17 @@ class BillingUpgradePolicy:
             valid_until=self.valid_until)))
 
 
-def preview_billing_upgrade(conn, *, policy, pins, manifest_key):
+def preview_billing_upgrade(conn, *, policy, pins, manifest_key, operation="stage_billing_upgrade"):
     """Bind an exact database-wide verified inventory and source manifest."""
     if type(policy) is not BillingUpgradePolicy:
         raise ValueError("pinned upgrade policy required")
+    if operation not in ("stage_billing_upgrade","commit_billing_upgrade"):
+        raise ValueError("explicit reviewed migration operation required")
     policy.endpoint.check(conn)
     row=conn.execute("""SELECT pg_catalog.current_database(),session_user,current_user,
         d.datdba=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user),
         pg_catalog.current_setting('transaction_isolation'),
-        pg_catalog.transaction_timestamp()
+        pg_catalog.clock_timestamp()
         FROM pg_catalog.pg_database d WHERE d.datname=pg_catalog.current_database()""").fetchone()
     if row is None or tuple(row[:5])!=(policy.target.database,policy.target.role,
             policy.target.role,True,"serializable"):
@@ -75,7 +77,7 @@ def preview_billing_upgrade(conn, *, policy, pins, manifest_key):
     # Set fail-closed RLS and deterministic formatting before scanning events.
     manifest=_capture_candidate_connection(conn,manifest_key)
     inventory=verify_transition_inventory(conn,pins=pins)
-    return dict(version=1,operation="stage_billing_upgrade",policy_sha256=policy.fingerprint(),
+    return dict(version=1,operation=operation,policy_sha256=policy.fingerprint(),
         database=policy.target.database,role=policy.target.role,
         host=policy.endpoint.host,port=policy.endpoint.port,
         source_version=manifest.version,source_server_major=manifest.server_major,
@@ -92,11 +94,12 @@ def billing_upgrade_payload(policy,plan,role):
 
 
 def verify_billing_upgrade_approval(conn, *, policy, pins, manifest_key, plan,
-        operator_signature, reviewer_signature, consent=False):
+        operator_signature, reviewer_signature, consent=False, operation="stage_billing_upgrade"):
     """Recompute the exact global snapshot and verify independent signatures."""
     if consent is not True or type(plan) is not dict:
         raise AccessDenied("explicit migration rehearsal consent required")
-    current=preview_billing_upgrade(conn,policy=policy,pins=pins,manifest_key=manifest_key)
+    current=preview_billing_upgrade(conn,policy=policy,pins=pins,manifest_key=manifest_key,
+        operation=operation)
     if _canonical(current)!=_canonical(plan):
         raise IntegrityError("approved billing upgrade snapshot changed")
     for role,key,signature in (("operator",policy.operator_key,operator_signature),
