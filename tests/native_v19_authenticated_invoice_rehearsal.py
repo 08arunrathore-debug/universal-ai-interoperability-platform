@@ -74,5 +74,6 @@ def verify_authenticated_import(test,database,reader,writer,reviewer,worker,tari
         test.assertEqual(conn.execute("""SELECT usage_binding FROM uai_persistence.execution_token_usage
             WHERE tenant_id='t' AND project_id=%s""",(project,)).fetchall(),usage)
     from native_v19_billing_evidence_rehearsal import verify_legacy_retention
-    verify_legacy_retention(test,database,reader,writer,reviewer,worker,policy,tariff,invoice,report,endpoint)
+    pins=verify_legacy_retention(test,database,reader,writer,reviewer,worker,policy,tariff,invoice,report,endpoint)
     print("Native authenticated invoice: pinned signature, exact evidence, durable unique audit commitment and no settlement verified")
+    return pins
