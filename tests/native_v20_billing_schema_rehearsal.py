@@ -9,7 +9,7 @@ from psycopg import sql
 
 from platform_core.postgres_billing_schema_candidate import CANDIDATE,_NEW_TABLES,capture_candidate_connection
 from platform_core.context_store import IntegrityError
-from platform_core.postgres_billing_transition_candidate import verify_transition_evidence
+from platform_core.postgres_billing_transition_candidate import verify_transition_evidence, verify_transition_inventory
 from platform_core.postgres_billing_evidence import _event_id
 from platform_core.postgres_billing_settlement import _usage_id
 from platform_core.postgres_recovery_verification import RecoveryVerificationError
@@ -20,7 +20,7 @@ class _Rollback(Exception):
     pass
 
 
-def verify_billing_schema_candidate(test,database,report,recorded,binding,*,issuer,policy,evidence_key):
+def verify_billing_schema_candidate(test,database,report,recorded,binding,*,issuer,policy,evidence_key,unsettled_report=None):
     test.assertEqual((database.target.database,database.target.role),("uai_ci_v19_reference","uai_ci_owner"))
     tenant,project,ident=report["tenant_id"],report["project_id"],report["import_receipt_id"]
     receipt=report["import_receipt_sha256"]
@@ -46,6 +46,45 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding,*,issu
             test.assertEqual(bindings,(binding,) if disposition=="approved" else ())
             envelope=json.loads(evidence)
             test.assertEqual(json.loads(signed),{k:recorded[k] for k in ("decision","operator_signature","reviewer_signature")})
+            if unsettled_report is not None:
+                other=unsettled_report["import_receipt_id"]
+                pins={(tenant,project,ident):(issuer,evidence_key,policy),
+                    (tenant,project,other):(issuer,evidence_key,None)}
+                inventory_args=dict(pins=pins,scope=(tenant,project))
+                inventory=verify_transition_inventory(conn,**inventory_args)
+                test.assertEqual(inventory["counts"],dict(imports=2,evidence=2,approved=1,
+                    disputed=0,unsettled=1,settled_usage=1))
+                test.assertEqual(verify_transition_inventory(conn,**inventory_args),inventory)
+                with test.assertRaises(IntegrityError):
+                    verify_transition_inventory(conn,pins={(tenant,project,ident):pins[(tenant,project,ident)]},
+                        scope=(tenant,project))
+                with test.assertRaises(IntegrityError):
+                    verify_transition_inventory(conn,pins=dict(pins)|{
+                        (tenant,project,ident):(issuer,evidence_key,None)},scope=(tenant,project))
+                with test.assertRaises(IntegrityError):
+                    verify_transition_inventory(conn,**inventory_args,max_events=2)
+                # Other projects have prior imports; a scoped pass is not a global pass.
+                with test.assertRaises(IntegrityError):
+                    verify_transition_inventory(conn,pins=pins)
+                with test.assertRaises(_Rollback):
+                    with conn.transaction():
+                        conn.execute("""UPDATE uai_persistence.audit_events SET resource_id='invalid'
+                            WHERE event_id=%s""",(_event_id(other),))
+                        with test.assertRaises(IntegrityError):
+                            verify_transition_inventory(conn,**inventory_args)
+                        raise _Rollback()
+                with test.assertRaises(_Rollback):
+                    with conn.transaction():
+                        conn.execute("""INSERT INTO uai_persistence.audit_events
+                            (seq,event_id,tenant_id,project_id,actor_id,operation,resource_id,
+                             resource_version,outcome,created_at)
+                            VALUES (-2,%s,%s,%s,%s,'billing.settled_usage',%s,1,'success',%s)""",
+                            (_usage_id("0"*64),tenant,project,policy.operator,
+                             "billing-settlement-"+"0"*64,settled))
+                        with test.assertRaises(IntegrityError):
+                            verify_transition_inventory(conn,**inventory_args)
+                        raise _Rollback()
+                test.assertEqual(verify_transition_inventory(conn,**inventory_args),inventory)
             for statement in CANDIDATE.statements:
                 conn.execute(statement)
             conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
