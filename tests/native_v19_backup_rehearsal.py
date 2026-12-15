@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic, sleep
 
 import psycopg
 from psycopg import sql
@@ -20,7 +21,43 @@ from platform_core.postgres_v19_recovery_candidate import capture_candidate_mani
 from platform_core.recovery import RecoveryError
 
 
+def _drain_fixture_backend(control_dsn, database_name, *, pid=None, application=None):
+    """Observe backend exit from another database, never terminate a session."""
+    if (pid is None)==(application is None):
+        raise ValueError("exact fixture backend selector required")
+    predicate="pid=%s" if pid is not None else "application_name=%s"
+    value=pid if pid is not None else application
+    with psycopg.connect(control_dsn,autocommit=True) as observer:
+        deadline=monotonic()+5
+        while True:
+            observer.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+            remaining=observer.execute("SELECT count(*) FROM pg_catalog.pg_stat_activity "
+                "WHERE datname=%s AND "+predicate,(database_name,value)).fetchone()[0]
+            if remaining==0:
+                return
+            if monotonic()>=deadline:
+                raise AssertionError("disposable PostgreSQL backend did not exit within fixture deadline")
+            sleep(0.025)
+
+
+def _fixture_connect(control_dsn,name):
+    # libpq close does not wait for the server to remove its backend.
+    # Await the specific closed owner's PID before another test operation
+    # can open a new isolated transaction. Never wait on unrelated clients.
+    class FixtureConnection(psycopg.Connection):
+        def close(self):
+            if self.closed:
+                return
+            pid=self.info.backend_pid
+            super().close()
+            _drain_fixture_backend(control_dsn,name,pid=pid)
+    return FixtureConnection.connect(make_conninfo(control_dsn,dbname=name),autocommit=True)
+
+
 class _Tools:
+    def __init__(self,control_dsn):
+        self.control_dsn=control_dsn
+
     def dump(self, target, archive, version):
         if version not in (18, 19, 20):
             raise AssertionError("unexpected rehearsal version")
@@ -30,6 +67,7 @@ class _Tools:
                 "--format=custom", "--schema=uai_persistence", "--extension=vector",
                 "--no-owner", "--no-privileges", "--no-tablespaces"],
                 stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+        _drain_fixture_backend(self.control_dsn,target.database,application="pg_dump")
 
     def dump_fenced(self, target, archive):
         with archive.open("wb") as output:
@@ -38,6 +76,7 @@ class _Tools:
                 "--format=custom", "--schema=uai_persistence", "--schema=uai_recovery_fence",
                 "--extension=vector", "--no-owner", "--no-privileges", "--no-tablespaces"],
                 stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+        _drain_fixture_backend(self.control_dsn,target.database,application="pg_dump")
 
     def restore(self, target, archive):
         with archive.open("rb") as source:
@@ -46,21 +85,22 @@ class _Tools:
                 "--single-transaction", "--exit-on-error", "--no-owner", "--no-privileges",
                 "--no-tablespaces"], stdin=source, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, check=True, timeout=60)
+        _drain_fixture_backend(self.control_dsn,target.database,application="pg_restore")
 
 
 def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
     names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference",
-             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore", "uai_ci_v20_restore")
+             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore", "uai_ci_v20_restore", "uai_ci_v20_reference")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
             conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name)))
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
-            lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
-    source, target, reference, fenced, failed, second, prepared_restore, v20_restore = map(clone, names)
+            lambda: _fixture_connect(dsn,name))
+    source, target, reference, fenced, failed, second, prepared_restore, v20_restore, v20_reference = map(clone, names)
     from platform_core.postgres_persistence import MigrationConflict
     ref_migrator = SchemaMigrator(reference,target_version=19)
     # No changes are allowed when CONNECT is not owner-only, even on an empty DB.
@@ -80,7 +120,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     test.assertEqual(ref_migrator.migrate(expected_version=0,execute=True)["version"],19)
     from platform_core.postgres_v19_held_candidate import _candidate_reference
     reference_snapshot = _candidate_reference(reference)
-    tools = _Tools()
+    tools = _Tools(dsn)
     key = os.urandom(32)
     encryption, manifest_key = _keys(key)
     with tempfile.TemporaryDirectory() as directory:
@@ -185,6 +225,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         from native_v19_activation_rehearsal import verify_v19_activation
         policy,upgrade_manifest_key=verify_v19_activation(test,reference,dsn,role_dsns)
         from native_v20_archive_rehearsal import verify_v20_archive
-        verify_v20_archive(test,reference,v20_restore,policy,upgrade_manifest_key,tools)
+        verify_v20_archive(test,reference,v20_restore,policy,upgrade_manifest_key,tools,
+            clean_reference=v20_reference)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")
