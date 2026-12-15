@@ -52,7 +52,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
     names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference",
-             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second")
+             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -60,7 +60,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
-    source, target, reference, fenced, failed, second = map(clone, names)
+    source, target, reference, fenced, failed, second, prepared_restore = map(clone, names)
     from platform_core.postgres_persistence import MigrationConflict
     ref_migrator = SchemaMigrator(reference,target_version=19)
     # No changes are allowed when CONNECT is not owner-only, even on an empty DB.
@@ -164,7 +164,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         verify_candidate_fence_rehearsal(test, target, expected, manifest_key, record,
                                         reference_snapshot, source.target.database)
         from native_v19_fenced_archive_rehearsal import verify_fenced_archive
-        verify_fenced_archive(test, source, fenced, failed, reference, tools, key, manifest_key, record, root, dsn, role_dsns, second)
+        verify_fenced_archive(test, source, fenced, failed, reference, tools, key, manifest_key, record, root, dsn, role_dsns, second, prepared_restore)
         # A restored accounting row must not be silently omitted or modified.
         for statement in ("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21",
                           "DELETE FROM uai_persistence.execution_token_usage"):
