@@ -22,6 +22,7 @@ _MAGIC_V2 = b"UAIPPG02"
 _MAGIC_V3 = b"UAIPPG03"
 _MAGIC_V4 = b"UAIPPG04"
 _MAGIC_V5 = b"UAIPPG05"
+_MAGIC_V6 = b"UAIPPG06"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -166,6 +167,8 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
             fields.add("promotion_evidence")
         if magic == _MAGIC_V5:
             fields.add("preparation_evidence")
+        if magic == _MAGIC_V6:
+            fields.update(("schema_digest","receipt_digest","sequence_next"))
         if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
@@ -183,6 +186,11 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
         if magic == _MAGIC_V5:
             from .postgres_v19_prepared_archive import _validate_evidence
             _validate_evidence(meta["preparation_evidence"],meta["source"])
+        if magic == _MAGIC_V6:
+            if (meta["version"]!=20 or any(not isinstance(meta[f],str) or not re.fullmatch(r"[a-f0-9]{64}",meta[f])
+                    for f in ("schema_digest","receipt_digest")) or type(meta["sequence_next"]) is not int
+                    or not 1<=meta["sequence_next"]<=2**63-1):
+                raise RecoveryError("invalid v20 offline archive metadata")
         first = verified.read(5)
         if first != b"PGDMP":
             raise RecoveryError("invalid custom archive")
