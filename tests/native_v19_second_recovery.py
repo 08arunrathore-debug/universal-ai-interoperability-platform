@@ -1,5 +1,6 @@
 """Disposable real PostgreSQL second recovery of a promoted target."""
 from unittest.mock import Mock
+from time import monotonic, sleep
 
 import psycopg
 
@@ -58,6 +59,21 @@ def verify_second_recovery(test,source,target,reference,tools,key,root,endpoint,
     test.assertEqual(report["newly_fenced_projects"],projects-historical)
     test.assertNotEqual(report["receipt"],saved["promotion_evidence"]["release"])
     with target.transaction(read_only=True) as conn:
+        # The previous fresh verification connection is closed by the
+        # client, but PostgreSQL can still be removing its backend from
+        # pg_stat_activity. Wait for actual zero competing sessions in
+        # this disposable fixture, not for a fixed delay. Never retry
+        # recovery, terminate sessions, or relax the production gate.
+        deadline=monotonic()+5
+        while True:
+            conn.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+            remaining=conn.execute("""SELECT count(*) FROM pg_catalog.pg_stat_activity
+                WHERE datname=pg_catalog.current_database()
+                AND pid<>pg_catalog.pg_backend_pid()""").fetchone()[0]
+            if remaining==0 or monotonic()>=deadline:
+                break
+            sleep(0.05)
+        conn.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
         _check_isolated_connection(conn,report["manifest"].platform.server_major,require_empty=False)
         test.assertEqual(_verify_candidate_gate(conn),report["guarded_tables"])
         test.assertEqual(conn.execute("SELECT count(*) FROM uai_recovery_fence.historical_projects").fetchone()[0],projects)
