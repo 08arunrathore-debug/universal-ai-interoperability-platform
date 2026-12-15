@@ -105,6 +105,74 @@ CANDIDATE = Migration(20, (
         FOREIGN KEY(tenant_id,project_id,marker_id,audit_operation)
             REFERENCES uai_persistence.audit_events(tenant_id,project_id,event_id,operation)
     )""",
+    """CREATE TABLE uai_persistence.billing_upgrade_receipts (
+        target_version INTEGER PRIMARY KEY CHECK(target_version=20),
+        source_version INTEGER NOT NULL CHECK(source_version=19),
+        plan_sha256 TEXT COLLATE "C" NOT NULL UNIQUE CHECK(plan_sha256 ~ '^[a-f0-9]{64}, uai_persistence.billing_evidence_bundles, uai_persistence.billing_settlement_decisions, uai_persistence.billing_settled_usage, uai_persistence.billing_upgrade_receipts FROM PUBLIC",
+))
+
+# Candidate-only manifest inventory. Existing v19 readers reject these
+# relations; no active backup format is permitted to silently omit them.
+_CHAIN=(*SUPPORTED_MIGRATIONS,CANDIDATE)
+_TABLES=tuple(_migration_tables(_CHAIN))
+_NEW_TABLES=tuple(sorted(set(_TABLES)-set(_migration_tables(SUPPORTED_MIGRATIONS))))
+
+
+def capture_candidate_connection(conn,key,max_rows=100000):
+    """Fingerprint exact staged v20 ledger and relation inventory in caller transaction."""
+    if type(key) is not bytes or len(key)!=32:
+        raise ValueError("32-byte verification key required")
+    if type(max_rows) is not int or not 1<=max_rows<=1000000:
+        raise ValueError("bounded row limit required")
+    if tuple(m.version for m in _CHAIN)!=tuple(range(1,21)):
+        raise RecoveryVerificationError("billing candidate migration chain changed")
+    ledger=conn.execute("SELECT version,digest FROM uai_persistence.schema_migrations ORDER BY version").fetchall()
+    if [tuple(row) for row in ledger]!=[(m.version,m.digest) for m in _CHAIN]:
+        raise RecoveryVerificationError("billing candidate migration ledger mismatch")
+    relations=conn.execute("""SELECT c.relname,c.relkind FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='uai_persistence' AND c.relkind IN ('r','p','v','m','f','S')""").fetchall()
+    expected={(name.split(".")[1],"r") for name in _TABLES}|{("audit_events_seq_seq","S")}
+    if {tuple(row) for row in relations}!=expected:
+        raise RecoveryVerificationError("billing candidate relation inventory mismatch")
+    return _capture_rows(conn,20,key,max_rows,_TABLES)
+),
+        plan_json TEXT NOT NULL CHECK(octet_length(plan_json) BETWEEN 2 AND 8192),
+        operator_signature BYTEA NOT NULL CHECK(octet_length(operator_signature)=64),
+        reviewer_signature BYTEA NOT NULL CHECK(octet_length(reviewer_signature)=64),
+        copied_manifest_sha256 TEXT COLLATE "C" NOT NULL CHECK(copied_manifest_sha256 ~ '^[a-f0-9]{64}, uai_persistence.billing_evidence_bundles, uai_persistence.billing_settlement_decisions, uai_persistence.billing_settled_usage FROM PUBLIC",
+))
+
+# Candidate-only manifest inventory. Existing v19 readers reject these
+# relations; no active backup format is permitted to silently omit them.
+_CHAIN=(*SUPPORTED_MIGRATIONS,CANDIDATE)
+_TABLES=tuple(_migration_tables(_CHAIN))
+_NEW_TABLES=tuple(sorted(set(_TABLES)-set(_migration_tables(SUPPORTED_MIGRATIONS))))
+
+
+def capture_candidate_connection(conn,key,max_rows=100000):
+    """Fingerprint exact staged v20 ledger and relation inventory in caller transaction."""
+    if type(key) is not bytes or len(key)!=32:
+        raise ValueError("32-byte verification key required")
+    if type(max_rows) is not int or not 1<=max_rows<=1000000:
+        raise ValueError("bounded row limit required")
+    if tuple(m.version for m in _CHAIN)!=tuple(range(1,21)):
+        raise RecoveryVerificationError("billing candidate migration chain changed")
+    ledger=conn.execute("SELECT version,digest FROM uai_persistence.schema_migrations ORDER BY version").fetchall()
+    if [tuple(row) for row in ledger]!=[(m.version,m.digest) for m in _CHAIN]:
+        raise RecoveryVerificationError("billing candidate migration ledger mismatch")
+    relations=conn.execute("""SELECT c.relname,c.relkind FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='uai_persistence' AND c.relkind IN ('r','p','v','m','f','S')""").fetchall()
+    expected={(name.split(".")[1],"r") for name in _TABLES}|{("audit_events_seq_seq","S")}
+    if {tuple(row) for row in relations}!=expected:
+        raise RecoveryVerificationError("billing candidate relation inventory mismatch")
+    return _capture_rows(conn,20,key,max_rows,_TABLES)
+),
+        completed_at TIMESTAMPTZ NOT NULL,
+        CHECK(operator_signature<>reviewer_signature),
+        CHECK(plan_sha256=pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(plan_json,'UTF8')),'hex'))
+    )""",
     "REVOKE ALL ON TABLE uai_persistence.billing_invoice_imports, uai_persistence.billing_evidence_bundles, uai_persistence.billing_settlement_decisions, uai_persistence.billing_settled_usage FROM PUBLIC",
 ))
 
