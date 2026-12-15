@@ -81,7 +81,7 @@ def verify_connect(test,database,role_dsns,promotion,old_approvals,prepared,keys
                     (tenant_id,project_id,context_id) VALUES
                     ('t','v19-after-release','forbidden-context')""")
         with database.transaction(read_only=True) as conn:
-            test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_document',current_database(),'CONNECT')").fetchone()[0])
+            test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_registry',current_database(),'CONNECT')").fetchone()[0])
 
         from native_v19_recovered_lifecycle import verify_fresh_lifecycle
         asyncio.run(verify_fresh_lifecycle(test,database,make_conninfo(owner_dsn,dbname=database.target.database),

@@ -23,12 +23,13 @@ from platform_core.postgres_application_admin import PostgresApplicationAdminist
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_management_dashboard(test,database,dsn,roles,role_dsns,*,schema_version=18):
-    tenant="dashboard-fixture"
+async def verify_management_dashboard(test,database,dsn,roles,role_dsns,*,schema_version=18,recovery_activation=None):
+    prefix="recovered-" if recovery_activation is not None else ""
+    tenant=prefix+"dashboard-fixture"
     project="dashboard-project"
     actor=Principal(tenant,"admin")
     worker=Principal(tenant,"worker")
-    foreign=Principal("dashboard-other","foreign")
+    foreign=Principal(prefix+"dashboard-other","foreign")
     with database.transaction() as conn:
         for t in (tenant,foreign.tenant_id):
             conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",(t,project))
@@ -44,7 +45,7 @@ async def verify_management_dashboard(test,database,dsn,roles,role_dsns,*,schema
     first=apps.register(actor,project,"Private descriptor","codex","stdio")
     second=apps.register(actor,project,"Another descriptor","other","streamable-http")
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"management-dashboard":roles["management-dashboard"]},schema_version=schema_version)
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"management-dashboard":roles["management-dashboard"]},schema_version=schema_version,recovery_activation=recovery_activation)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     for sql in ("UPDATE uai_persistence.applications SET status='enabled'",
@@ -64,7 +65,8 @@ async def verify_management_dashboard(test,database,dsn,roles,role_dsns,*,schema
             return str(p)
         db=conninfo_to_dict(role_dsns["management-dashboard"])
         audience="management-dashboard-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,
+            **({"recovery_activation":recovery_activation} if recovery_activation is not None else {}),"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"management-dashboard":{"role":db["user"],"password_file":private("db.secret",db["password"])}},

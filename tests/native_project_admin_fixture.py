@@ -24,16 +24,17 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_project_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
-    actor=Principal("admin-fixture","operator")
-    other=Principal("admin-other","operator")
-    service=Principal("admin-fixture","service")
+async def verify_project_admin(test,database,dsn,roles,role_dsns,*,schema_version=18,recovery_activation=None):
+    prefix="recovered-" if recovery_activation is not None else ""
+    actor=Principal(prefix+"admin-fixture","operator")
+    other=Principal(prefix+"admin-other","operator")
+    service=Principal(prefix+"admin-fixture","service")
     with database.transaction() as conn:
         for principal,kind in ((actor,"human"),(other,"human"),(service,"service")):
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,%s)",
                 (principal.tenant_id,principal.user_id,kind))
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"project-admin":roles["project-admin"]},schema_version=schema_version)
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"project-admin":roles["project-admin"]},schema_version=schema_version,recovery_activation=recovery_activation)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     store=PostgresProjectAdministration(deployment.runtime_database("project-admin"),frozenset((actor,)))
@@ -66,7 +67,8 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns,*,schema_versio
             return str(p)
         target=conninfo_to_dict(role_dsns["project-admin"])
         audience="project-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,
+            **({"recovery_activation":recovery_activation} if recovery_activation is not None else {}),"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"project-admin":{"role":target["user"],"password_file":private("db.secret",target["password"])}},
@@ -101,7 +103,7 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns,*,schema_versio
                 await call("POST",path,"limited",403,body)
                 await call("POST",path,"unmapped",403,body)
                 await call("POST",path,"service",403,body)
-                await call("POST",path,"operator",422,{**body,"tenant_id":"admin-other"})
+                await call("POST",path,"operator",422,{**body,"tenant_id":prefix+"admin-other"})
                 await call("POST",path,"operator",422,{**body,"classification":True})
                 await call("POST",path,"operator",403,{**body,"classification":3})
                 origin=f"https://127.0.0.1:{listener.getsockname()[1]}"

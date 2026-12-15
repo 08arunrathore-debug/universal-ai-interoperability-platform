@@ -27,14 +27,15 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_policy_expansion(test,database,dsn,roles,role_dsns,*,schema_version=18):
-    tenant="expansion-fixture"
+async def verify_policy_expansion(test,database,dsn,roles,role_dsns,*,schema_version=18,recovery_activation=None):
+    prefix="recovered-" if recovery_activation is not None else ""
+    tenant=prefix+"expansion-fixture"
     project="expansion-project"
     actor=Principal(tenant,"proposer")
     reviewer=Principal(tenant,"reviewer")
     other=Principal(tenant,"other")
     worker=Principal(tenant,"worker")
-    foreign=Principal("expansion-other","foreign")
+    foreign=Principal(prefix+"expansion-other","foreign")
     with database.transaction() as conn:
         for t,p in ((tenant,project),(foreign.tenant_id,project)):
             conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",(t,p))
@@ -51,7 +52,7 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns,*,schema_ver
     with test.assertRaises(AccessDenied):
         context.get(worker,project,item["context_id"])
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-expansion":roles["policy-expansion"]},schema_version=schema_version)
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-expansion":roles["policy-expansion"]},schema_version=schema_version,recovery_activation=recovery_activation)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     administrators=frozenset((actor,reviewer,other))
@@ -87,7 +88,8 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns,*,schema_ver
             return str(p)
         db=conninfo_to_dict(role_dsns["policy-expansion"])
         audience="policy-expansion-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,
+            **({"recovery_activation":recovery_activation} if recovery_activation is not None else {}),"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"policy-expansion":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
