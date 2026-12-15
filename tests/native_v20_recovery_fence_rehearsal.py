@@ -102,3 +102,4 @@ def verify_v20_fence(test,target,reference,source,key,*,failed,upgrade_policy,ma
     with test.assertRaises(RecoveryError):
         fence()
     print("Native v20 signed historical recovery: fresh approvals, atomic rollback, durable receipt and permanent billing guards verified")
+    return policy
