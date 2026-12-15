@@ -347,3 +347,33 @@ Earlier archive formats reject the new release sidecar rather than
 silently omitting the fresh receipt. Further archival support for this
 new state, dedicated billing runtime APIs and separately authorized
 runtime activation remain pending.
+
+## Dedicated v20 verified billing read persistence
+
+PostgresV20BillingReadStore provides scoped read-only invoice summaries
+on the original, still-offline committed v20 migration source. It requires
+an independently pinned migration policy, verification key, issuer and
+evidence encryption key, two distinct human principals with current
+task.read and audit.read permissions, and explicit retrieval consent.
+The source must retain its exact committed row manifest and historical
+signed migration receipt. Recovery holds, fences and activation
+sidecars are refused; this is not historical runtime access.
+
+The read service verifies normalized signed evidence and compares
+every dedicated import, ciphertext, settlement and usage-marker row
+against the original audit commitments, pinned policies and measured
+usage. An omitted settlement pin does not imply an unsettled invoice
+if any settlement decision or usage markers exist. It returns only a
+verified scoped summary with integer currency microunits, disposition,
+approved/held amounts and usage count, not raw documents, ciphertext,
+signatures or encryption keys. It performs no payment or mutation.
+
+The disposable committed v20 acceptance fixture covers all four
+existing imports (one approved, one disputed, two unsettled), exact
+usage count, repeat reads, wrong scope, same reviewer, lack of consent,
+wrong keys, omitted settlement trust and dedicated-row drift denial.
+The injected drift rolls back and the source remains unchanged before
+archive verification. This is the initial persistence service, not a
+public API or an enabled runtime. Transactional v20 import/settlement
+writes, restricted runtime permissions, authenticated HTTP interfaces,
+activation and subsequent release-state archival remain pending.
