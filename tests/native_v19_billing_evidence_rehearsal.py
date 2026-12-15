@@ -75,6 +75,7 @@ def verify_legacy_retention(test,database,reader,writer,reviewer,worker,policy,t
         test.assertEqual(inventory["counts"],dict(imports=1,evidence=1,approved=0,
             disputed=0,unsettled=1,settled_usage=0))
 
+    return {(policy.tenant_id,project,ident):(policy,key,None)}
 
 
 def verify_recovered_retention(test,database,writer,reviewer,worker,digest):
