@@ -7,13 +7,14 @@ from unittest.mock import patch
 
 from platform_core.native_deployment import NativeEndpoint
 from platform_core.postgres_backup import restore
-from platform_core.postgres_billing_schema_candidate import capture_candidate_connection
-from platform_core.postgres_persistence import PostgresTarget
+from platform_core.postgres_billing_schema_candidate import CANDIDATE,capture_candidate_connection
+from platform_core.postgres_persistence import PostgresTarget,SchemaMigrator
+from platform_core.postgres_v20_recovery_reconciliation import reconcile_offline_v20
 from platform_core.postgres_v20_offline_archive import backup_committed_v20,restore_committed_v20
 from platform_core.recovery import RecoveryError
 
 
-def verify_v20_archive(test,source,target,policy,manifest_key,tools):
+def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_reference):
     test.assertEqual(source.target,PostgresTarget("uai_ci_v19_reference","uai_ci_owner"))
     test.assertEqual(target.target,PostgresTarget("uai_ci_v20_restore","uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
@@ -63,4 +64,41 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools):
                 'uai_ci_dispatch','uai_persistence.billing_upgrade_receipts','SELECT')""").fetchone()[0])
         with test.assertRaises(RecoveryError):
             restore_committed_v20(target,path,key,**restore_args)
-    print("Native v20 encrypted physical archive: committed receipt, exact restored catalog/data and offline denial verified")
+        test.assertEqual(clean_reference.target,PostgresTarget("uai_ci_v20_reference","uai_ci_owner"))
+        # Build independently from bundled DDL, never copy source or archive.
+        SchemaMigrator(clean_reference,target_version=19).migrate(expected_version=0,execute=True)
+        with clean_reference.transaction() as conn:
+            reference_endpoint=NativeEndpoint(conn.info.host,int(conn.info.port))
+            for statement in CANDIDATE.statements:
+                conn.execute(statement)
+            conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
+                (CANDIDATE.version,CANDIDATE.digest))
+        reconcile_args=dict(endpoint=endpoint,reference_endpoint=reference_endpoint,
+            policy=policy,manifest_key=manifest_key,isolated=True)
+        report=reconcile_offline_v20(target,clean_reference,path,key,**reconcile_args)
+        test.assertTrue(report["reconciled"])
+        test.assertFalse(report["release_authorized"])
+        test.assertFalse(report["runtime_activated"])
+        test.assertEqual(report["archive_manifest_sha256"],meta["digest"])
+        with test.assertRaises(ValueError):
+            reconcile_offline_v20(target,target,path,key,**reconcile_args)
+        with test.assertRaises(RecoveryError):
+            reconcile_offline_v20(target,clean_reference,corrupt,key,**reconcile_args)
+        with target.transaction() as conn:
+            conn.execute("GRANT SELECT ON uai_persistence.billing_invoice_imports TO PUBLIC")
+        try:
+            with test.assertRaises(RecoveryError):
+                reconcile_offline_v20(target,clean_reference,path,key,**reconcile_args)
+        finally:
+            with target.transaction() as conn:
+                conn.execute("REVOKE SELECT ON uai_persistence.billing_invoice_imports FROM PUBLIC")
+        with clean_reference.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ADD COLUMN unexpected TEXT")
+        try:
+            with test.assertRaises(RecoveryError):
+                reconcile_offline_v20(target,clean_reference,path,key,**reconcile_args)
+        finally:
+            # Dropped columns remain in catalog inventory, so keep this
+            # deliberately damaged disposable reference offline.
+            pass
+    print("Native v20 encrypted physical archive: independent catalog and ACL reconciliation, tamper denial and offline recovery verified")
