@@ -377,3 +377,37 @@ archive verification. This is the initial persistence service, not a
 public API or an enabled runtime. Transactional v20 import/settlement
 writes, restricted runtime permissions, authenticated HTTP interfaces,
 activation and subsequent release-state archival remain pending.
+
+## Transactional v20 billing write rehearsal
+
+The trusted owner-only rehearse_v20_billing_writes context verifies the
+exact committed migration receipt and original row manifest under
+explicit offline isolation and fixed table locks. Within a savepoint it
+accepts only scoped independently human-reviewed signed invoice and
+tariff documents and mandatory externally keyed encrypted evidence.
+It records the audit commitment and dedicated invoice and evidence
+projections atomically and re-verifies every projection against the
+authenticated originals. Migration and rehearsal share the same fixed
+projection insertion functions.
+
+For newly rehearsed invoices it recomputes current usage reconciliation,
+previews a disposition and verifies both pinned settlement signatures
+before appending the decision and approved usage markers atomically
+to audit and dedicated tables. Global invoice identifiers and usage
+bindings prevent replay and overlapping settlements; an incomplete
+comparison cannot be approved. Per-operation savepoints prevent
+partial import or settlement persistence after errors.
+
+The outer savepoint always rolls back all row changes, closes the
+session and rechecks the original committed logical manifest on normal
+exit. Audit sequence values can advance despite rollback, and must not
+be reset. The real PostgreSQL fixture exercises signed import,
+encrypted evidence, injected import and settlement projection failures,
+duplicate invoice and already-settled usage rejection, bad signatures,
+successful disputed disposition and final row rollback. Successful
+new approved-usage insertion still needs a separate unconsumed-usage
+acceptance fixture; the existing fixture has already settled its
+matched usage. This rehearsal is not a live writer, public endpoint,
+payment operation or production deployment. Durable write activation,
+runtime permissions, HTTP authorization and later-state backup support
+remain pending.
