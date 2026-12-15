@@ -57,7 +57,9 @@ jobs:
   postgres-integration:
     # Fresh hosted runner, disposable loopback-only database, no repository secrets.
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    # Full v18, ordinary v19 and promoted v19 TLS/Chromium rehearsals now
+    # exceed the old 12-minute runner budget. Keep every assertion required.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
