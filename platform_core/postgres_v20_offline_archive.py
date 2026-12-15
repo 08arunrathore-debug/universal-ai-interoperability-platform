@@ -38,7 +38,7 @@ def _isolate(conn,endpoint,major,*,empty=False):
         raise RecoveryError("direct offline owner required")
     _check_isolated_connection(conn,major,require_empty=empty)
     for schema in ("uai_recovery_hold","uai_recovery_fence",
-            "uai_recovery_promotion","uai_recovery_activation"):
+            "uai_recovery_promotion","uai_recovery_activation","uai_recovery_v20_release"):
         if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
             raise RecoveryError("v20 archive refuses recovery sidecars")
 
