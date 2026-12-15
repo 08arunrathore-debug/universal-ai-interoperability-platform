@@ -16,7 +16,7 @@ from platform_core.postgres_v20_recovery_fence import (
 from platform_core.recovery import RecoveryError
 
 
-def verify_v20_fence(test,target,reference,source,key,*,upgrade_policy,manifest_key,
+def verify_v20_fence(test,target,reference,source,key,*,failed,upgrade_policy,manifest_key,
         endpoint,reference_endpoint):
     operator,reviewer=(Ed25519PrivateKey.generate() for _ in range(2))
     now=datetime.now(timezone.utc)
@@ -50,15 +50,31 @@ def verify_v20_fence(test,target,reference,source,key,*,upgrade_policy,manifest_
         valid_until=(now-timedelta(minutes=10)).isoformat()))
     with test.assertRaises(AccessDenied):
         fence(policy=expired)
+    # A rollback can consume nontransactional audit sequence values.
+    # Exercise failure on a separate restored target; never reset the
+    # sequence or reuse its authorization to force another attempt.
+    failed_policy=replace(policy,approval=replace(approval,target=failed.target))
+    failed_inputs=dict(inputs,policy=failed_policy)
+    failed_plan=preview_v20_recovery(failed,reference,source,key,**failed_inputs)
+    failed_signatures=dict(operator_signature=operator.sign(recovery_approval_payload(failed_policy,failed_plan,"operator")),
+        reviewer_signature=reviewer.sign(recovery_approval_payload(failed_policy,failed_plan,"reviewer")))
+    with failed.transaction(read_only=True) as conn:
+        failed_before=capture_candidate_connection(conn,manifest_key)
     def fail_after_guards(conn,tables):
         _install_guards(conn,tables)
         raise RecoveryError("injected v20 fence failure")
     with patch("platform_core.postgres_v20_recovery_fence._install_guards",side_effect=fail_after_guards):
         with test.assertRaisesRegex(RecoveryError,"injected v20 fence failure"):
-            fence()
+            fence_offline_v20(failed,reference,source,key,**failed_inputs,
+                plan=failed_plan,consent=True,**failed_signatures)
+    with failed.transaction(read_only=True) as conn:
+        test.assertEqual(capture_candidate_connection(conn,manifest_key),failed_before)
+        test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_recovery_fence')").fetchone(),(None,))
+    with test.assertRaises(RecoveryError):
+        fence_offline_v20(failed,reference,source,key,**failed_inputs,
+            plan=failed_plan,consent=True,**failed_signatures)
     with target.transaction(read_only=True) as conn:
         test.assertEqual(capture_candidate_connection(conn,manifest_key),before)
-        test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_recovery_fence')").fetchone(),(None,))
     result=fence()
     test.assertTrue(result["postcommit_verified"])
     test.assertFalse(result["runtime_activated"])
