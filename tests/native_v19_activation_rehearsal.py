@@ -125,5 +125,6 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
                 conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE uai_ci_v19_reference FROM {}").format(
                     sql.Identifier(runtime.target.role)))
     from native_v20_global_billing_rehearsal import verify_committed_billing_upgrade
-    verify_committed_billing_upgrade(test,database,pins,writer,reviewer)
+    archive_trust=verify_committed_billing_upgrade(test,database,pins,writer,reviewer)
     print("Native v19 task activation: TLS owner/runtime checks, HTTP usage persistence, legacy refusal and latched readiness verified")
+    return archive_trust
