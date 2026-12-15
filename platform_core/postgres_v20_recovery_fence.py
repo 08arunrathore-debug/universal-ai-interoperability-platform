@@ -127,6 +127,11 @@ def _verify_committed(conn,policy,plan,operator_signature,reviewer_signature,man
             operator_signature,reviewer_signature)
             or not _utc(policy.approval.valid_from)<=row[6]<=_utc(policy.approval.valid_until)):
         raise RecoveryError("committed v20 recovery approval receipt mismatch")
+    attestations=conn.execute("""SELECT operator,reviewer,hosts_digest,effects_digest,credentials_digest
+        FROM uai_recovery_fence.release_receipt WHERE singleton=1""").fetchone()
+    if attestations!=(policy.evidence.operator,policy.evidence.reviewer,policy.evidence.old_hosts_fenced,
+            policy.evidence.external_effects_reconciled,policy.evidence.identity_and_credentials_rotated):
+        raise RecoveryError("v20 committed recovery attestations changed")
     _verify_signatures(policy,plan,bytes(row[4]),bytes(row[5]))
 
 
@@ -181,6 +186,8 @@ def fence_offline_v20(restored,reference,source,key,*,policy,upgrade_policy,
             _verify_committed(conn,policy,approved,operator_signature,reviewer_signature,post,manifest_key,max_rows)
         with restored.transaction(read_only=True) as conn:
             policy.approval.endpoint.check(conn)
+            if conn.execute("SELECT session_user=current_user").fetchone()!=(True,):
+                raise RecoveryError("direct v20 recovery owner required")
             _check_isolated_connection(conn,report["server_major"],require_empty=False)
             _verify_committed(conn,policy,approved,operator_signature,reviewer_signature,post,manifest_key,max_rows)
         return dict(summary,guarded_tables=len(_SCOPED_V20),approval_sha256=_sha(raw),
