@@ -5,8 +5,9 @@ owner transaction and verifies the exact v19 schema and recovery fences.
 No database writes, migration registration, runtime grants or payments.
 """
 import json
+import hashlib
 
-from .context_store import IntegrityError
+from .context_store import IntegrityError, _identifier
 from .postgres_authenticated_invoice import BillingIssuerPolicy, _canonical, _verify_signature
 from .postgres_billing_evidence import BillingEvidenceKey, _event_id, _open, _verify_bundle, _MAX_ENVELOPE
 from .postgres_billing_reconciliation import _utc
@@ -23,6 +24,27 @@ def _audit(conn, tenant, project, ident, operation, limit):
     return row[:3]
 
 
+def _verify_import(conn, *, issuer, key, import_id):
+    if type(issuer) is not BillingIssuerPolicy or type(key) is not BillingEvidenceKey:
+        raise ValueError("pinned issuer and evidence key required")
+    tenant,project=issuer.tenant_id,issuer.project_id
+    digest,imported,operator=_audit(conn,tenant,project,import_id,"billing.invoice_import",64)
+    envelope,retained,_=_audit(conn,tenant,project,_event_id(import_id),"billing.evidence_retained",_MAX_ENVELOPE)
+    stored_issuer,tariff,invoice,report=_open(key,tenant,project,import_id,digest,envelope)
+    if stored_issuer!=issuer:
+        raise IntegrityError("legacy billing issuer does not match pinned trust")
+    _verify_bundle(issuer,tariff,invoice,report,tenant,project,import_id,digest,imported,operator)
+    try:
+        if _utc(retained)<_utc(imported):
+            raise ValueError("evidence precedes receipt")
+        _identifier(report["reviewer"],"reviewer")
+        if report["reviewer"].casefold()==operator.casefold():
+            raise ValueError("independent import reviewer required")
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise IntegrityError("invalid historical import metadata") from None
+    return report,envelope,retained,tariff,invoice,imported,operator
+
+
 def verify_transition_evidence(conn, *, issuer, policy, key, import_id):
     """Return verified historical records for one explicitly pinned settlement.
 
@@ -37,13 +59,9 @@ def verify_transition_evidence(conn, *, issuer, policy, key, import_id):
     tenant,project=policy.tenant_id,policy.project_id
     if conn.execute("SELECT pg_catalog.current_database()").fetchone()!=(policy.database,):
         raise IntegrityError("legacy settlement database mismatch")
-    evidence_id,settlement_id=_event_id(import_id),_settlement_id(import_id)
-    digest,imported,operator=_audit(conn,tenant,project,import_id,"billing.invoice_import",64)
-    envelope,retained,_=_audit(conn,tenant,project,evidence_id,"billing.evidence_retained",_MAX_ENVELOPE)
-    stored_issuer,tariff,invoice,report=_open(key,tenant,project,import_id,digest,envelope)
-    if stored_issuer!=issuer:
-        raise IntegrityError("legacy billing issuer does not match pinned trust")
-    _verify_bundle(issuer,tariff,invoice,report,tenant,project,import_id,digest,imported,operator)
+    settlement_id=_settlement_id(import_id)
+    report,envelope,retained,tariff,invoice,imported,operator=_verify_import(
+        conn,issuer=issuer,key=key,import_id=import_id)
     raw,recorded,settlement_actor=_audit(conn,tenant,project,settlement_id,"billing.settlement_decision",8192)
     try:
         when=_utc(recorded)
@@ -89,3 +107,88 @@ def verify_transition_evidence(conn, *, issuer, policy, key, import_id):
     except (ValueError,TypeError,KeyError,RecursionError) as exc:
         raise IntegrityError("legacy billing transition evidence mismatch") from exc
     return report,envelope,retained,raw,recorded,bindings
+
+
+_OPERATIONS=("billing.invoice_import","billing.evidence_retained",
+    "billing.settlement_decision","billing.settled_usage")
+
+
+def verify_transition_inventory(conn, *, pins, scope=None, max_events=10000):
+    """Read-only exact inventory verification in an isolated owner snapshot.
+
+    pins maps (tenant, project, import_id) to (issuer, evidence key,
+    historical settlement policy or None for explicitly unsettled imports).
+    None scope verifies all four legacy billing operations database-wide;
+    a (tenant, project) scope is only a diagnostic, never a global approval.
+    Every receipt requires authenticated retained evidence; unavailable
+    evidence must be independently retained before a transition.
+    Returns only a deterministic commitment and counts, not evidence or keys.
+    """
+    if type(pins) is not dict or type(max_events) is not int or not 1<=max_events<=10000:
+        raise ValueError("explicit bounded transition inventory required")
+    if len(pins)>min(1000,max_events):
+        raise ValueError("too many pinned imports")
+    if scope is not None:
+        if type(scope) is not tuple or len(scope)!=2:
+            raise ValueError("exact diagnostic scope required")
+        for value in scope:
+            _identifier(value,"scope")
+    database=conn.execute("SELECT pg_catalog.current_database()").fetchone()[0]
+    query="""SELECT tenant_id,project_id,event_id,operation
+        FROM uai_persistence.audit_events WHERE operation=ANY(%s)"""
+    params=[list(_OPERATIONS)]
+    if scope is not None:
+        query+=" AND tenant_id=%s AND project_id=%s"
+        params.extend(scope)
+    rows=conn.execute(query+" LIMIT %s",tuple(params+[max_events+1])).fetchall()
+    if len(rows)>max_events:
+        raise IntegrityError("legacy billing inventory exceeds event bound")
+    actual={tuple(row) for row in rows}
+    if len(actual)!=len(rows):
+        raise IntegrityError("duplicate legacy billing event inventory")
+    imports={(t,p,i) for t,p,i,op in actual if op==_OPERATIONS[0]}
+    if imports!=set(pins):
+        raise IntegrityError("legacy billing import inventory differs from explicit pins")
+    expected=set()
+    commitments=[]
+    nonces=set()
+    counts={"imports":0,"evidence":0,"approved":0,"disputed":0,"unsettled":0,"settled_usage":0}
+    for tenant,project,ident in sorted(imports):
+        pin=pins[(tenant,project,ident)]
+        if type(pin) is not tuple or len(pin)!=3:
+            raise ValueError("exact issuer, key and optional settlement policy required")
+        issuer,key,policy=pin
+        if (type(issuer) is not BillingIssuerPolicy or type(key) is not BillingEvidenceKey
+                or (issuer.tenant_id,issuer.project_id)!=(tenant,project)):
+            raise IntegrityError("legacy inventory pin scope mismatch")
+        expected.update(((tenant,project,ident,_OPERATIONS[0]),
+            (tenant,project,_event_id(ident),_OPERATIONS[1])))
+        if policy is None:
+            report,envelope,retained,*_=_verify_import(conn,issuer=issuer,key=key,import_id=ident)
+            raw,recorded,bindings=None,None,()
+            counts["unsettled"]+=1
+        else:
+            if type(policy) is not SettlementPolicy or policy.database!=database:
+                raise IntegrityError("legacy inventory settlement target mismatch")
+            report,envelope,retained,raw,recorded,bindings=verify_transition_evidence(
+                conn,issuer=issuer,policy=policy,key=key,import_id=ident)
+            expected.add((tenant,project,_settlement_id(ident),_OPERATIONS[2]))
+            expected.update((tenant,project,_usage_id(b),_OPERATIONS[3]) for b in bindings)
+            counts[json.loads(raw)["decision"]["disposition"]]+=1
+        encrypted=json.loads(envelope)
+        nonce=(encrypted["key_id"],encrypted["nonce"])
+        if nonce in nonces:
+            raise IntegrityError("duplicate legacy evidence key and nonce")
+        nonces.add(nonce)
+        counts["imports"]+=1
+        counts["evidence"]+=1
+        counts["settled_usage"]+=len(bindings)
+        commitments.append([tenant,project,ident,report["import_receipt_sha256"],
+            hashlib.sha256(envelope.encode("ascii")).hexdigest(),_utc(retained).isoformat(),
+            hashlib.sha256(raw.encode("ascii")).hexdigest() if raw is not None else None,
+            _utc(recorded).isoformat() if recorded is not None else None,list(bindings)])
+    if actual!=expected:
+        raise IntegrityError("legacy billing inventory has unexpected or missing events")
+    payload={"version":1,"database":database,"scope":scope,"counts":counts,"records":commitments}
+    return {"database":database,"scope":scope,"counts":counts,
+        "sha256":hashlib.sha256(b"uai-billing-transition-inventory-v1\0"+_canonical(payload)).hexdigest()}
