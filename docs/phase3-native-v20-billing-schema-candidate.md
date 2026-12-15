@@ -98,3 +98,24 @@ tampered evidence, extra markers, omission, bounded inventory and rejection
 of a scoped pin set as database-wide. A full database-wide positive rehearsal,
 signed upgrade authorization, durable copying, committed migration and
 physical recovery remain pending. No production schema or role is changed.
+
+## Database-wide approval rehearsal
+
+The ordinary disposable v19 lifecycle now passes independently configured
+historical fixture pins from legacy retention and settlement rehearsals
+into one global inventory verification: four imports, four evidence
+bundles, one approved settlement, one disputed settlement, two unsettled
+imports and one settled usage marker. The new offline approval helper
+binds the exact global inventory and keyed full v19 logical manifest to
+the pinned TLS endpoint, direct database owner, source server major,
+reviewed candidate migration digest and independent Ed25519 approval
+identities. Both signatures cover role-separated canonical plan bytes.
+It recomputes the plan in a serializable transaction within an explicit
+approval window of at most one hour and rejects changed plans, omitted
+imports, wrong keys, expired approval, wrong owner and absent consent.
+
+This is read-only cryptographic preflight and not an execution grant.
+It does not establish offline recovery/ACL eligibility, reserve a
+single-use approval, lock the target against concurrent writes, commit
+a migration or perform a durable copy. Those are explicit requirements
+for the next executor; v20 recovery and activation remain pending.
