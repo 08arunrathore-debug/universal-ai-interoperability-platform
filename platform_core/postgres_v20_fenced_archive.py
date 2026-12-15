@@ -43,7 +43,7 @@ def _isolate(conn,endpoint,major,*,held,empty=False):
     _check_isolated_connection(conn,major,require_empty=empty)
     if conn.execute("SELECT session_user=current_user").fetchone()!=(True,):
         raise RecoveryError("direct v20 fenced archive owner required")
-    for schema in ("uai_recovery_promotion","uai_recovery_activation","uai_recovery_v20_release"):
+    for schema in ("uai_recovery_promotion","uai_recovery_activation","uai_recovery_v20_release","uai_billing_v20_write"):
         if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
             raise RecoveryError("v20 fenced archive refuses activation authority")
     if held:
