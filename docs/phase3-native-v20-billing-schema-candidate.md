@@ -78,3 +78,23 @@ The owner transaction must still establish TLS, isolation, schema and
 recovery authorization. Durable transition orchestration, complete
 inventory validation (including unsettled imports), explicit upgrade
 approval, role review and v20 physical recovery remain pending.
+
+## Exact inventory preflight
+
+An internal read-only preflight now compares the complete set of the four
+legacy billing audit operations with explicitly pinned imports, retained
+evidence, expected decisions and approved usage markers. Unsettled imports
+require authenticated evidence and an explicit absence of settlement policy;
+they cannot silently omit an existing decision. It rejects missing or extra
+pins, orphan events, duplicate key/nonce pairs and excessive inventories.
+The output is a deterministic scoped commitment and counts, without returning
+raw evidence or keys. The owner must supply all independently trusted
+historical pins; the verifier does not discover trust from stored evidence.
+
+The default inventory scope is database-wide. Project scope is diagnostic
+only and cannot authorize a database migration. The disposable v19 fixtures
+exercise approved and unsettled imports together, retained legacy evidence,
+tampered evidence, extra markers, omission, bounded inventory and rejection
+of a scoped pin set as database-wide. A full database-wide positive rehearsal,
+signed upgrade authorization, durable copying, committed migration and
+physical recovery remain pending. No production schema or role is changed.
