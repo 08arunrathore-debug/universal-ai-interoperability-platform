@@ -53,6 +53,7 @@ CANDIDATE = Migration(20, (
         ciphertext BYTEA NOT NULL CHECK(octet_length(ciphertext) BETWEEN 17 AND 4194320),
         ciphertext_sha256 TEXT COLLATE "C" NOT NULL CHECK(ciphertext_sha256 ~ '^[a-f0-9]{64}$'),
         retained_at TIMESTAMPTZ NOT NULL,
+        CHECK(ciphertext_sha256=pg_catalog.encode(pg_catalog.sha256(ciphertext),'hex')),
         CHECK(evidence_id='billing-evidence-'||substring(import_id from 17)),
         PRIMARY KEY(tenant_id,project_id,import_id), UNIQUE(evidence_id),
         UNIQUE(key_id,nonce),
