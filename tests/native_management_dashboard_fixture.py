@@ -23,7 +23,7 @@ from platform_core.postgres_application_admin import PostgresApplicationAdminist
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_management_dashboard(test,database,dsn,roles,role_dsns):
+async def verify_management_dashboard(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="dashboard-fixture"
     project="dashboard-project"
     actor=Principal(tenant,"admin")
@@ -44,7 +44,7 @@ async def verify_management_dashboard(test,database,dsn,roles,role_dsns):
     first=apps.register(actor,project,"Private descriptor","codex","stdio")
     second=apps.register(actor,project,"Another descriptor","other","streamable-http")
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"management-dashboard":roles["management-dashboard"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"management-dashboard":roles["management-dashboard"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     for sql in ("UPDATE uai_persistence.applications SET status='enabled'",
@@ -64,7 +64,7 @@ async def verify_management_dashboard(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["management-dashboard"])
         audience="management-dashboard-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"management-dashboard":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
