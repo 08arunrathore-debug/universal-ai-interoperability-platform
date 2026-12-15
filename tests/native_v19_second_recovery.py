@@ -19,6 +19,9 @@ def verify_second_recovery(test,source,target,reference,tools,key,root,endpoint,
     with source.transaction(read_only=True) as conn:
         usage=conn.execute("""SELECT tenant_id,project_id,task_id,prompt_tokens,completion_tokens,usage_binding
             FROM uai_persistence.execution_token_usage ORDER BY tenant_id,project_id,task_id""").fetchall()
+        encrypted_evidence=conn.execute("""SELECT event_id,tenant_id,project_id,resource_id
+            FROM uai_persistence.audit_events WHERE operation='billing.evidence_retained' ORDER BY event_id""").fetchall()
+        test.assertTrue(encrypted_evidence)
         projects=conn.execute("SELECT count(*) FROM uai_persistence.projects").fetchone()[0]
         historical=conn.execute("SELECT count(*) FROM uai_recovery_fence.historical_projects").fetchone()[0]
         test.assertGreater(projects,historical)
@@ -60,6 +63,9 @@ def verify_second_recovery(test,source,target,reference,tools,key,root,endpoint,
         test.assertEqual(conn.execute("SELECT count(*) FROM uai_recovery_fence.historical_projects").fetchone()[0],projects)
         test.assertEqual(conn.execute("""SELECT tenant_id,project_id,task_id,prompt_tokens,completion_tokens,usage_binding
             FROM uai_persistence.execution_token_usage ORDER BY tenant_id,project_id,task_id""").fetchall(),usage)
+        test.assertEqual(conn.execute("""SELECT event_id,tenant_id,project_id,resource_id
+            FROM uai_persistence.audit_events WHERE operation='billing.evidence_retained' ORDER BY event_id""").fetchall(),
+            encrypted_evidence)
         for role in saved["promotion_evidence"]["profiles"].values():
             test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege(%s,current_database(),'CONNECT')",(role,)).fetchone()[0])
         for sidecar in ("uai_recovery_activation","uai_recovery_promotion","uai_recovery_hold"):
@@ -67,6 +73,9 @@ def verify_second_recovery(test,source,target,reference,tools,key,root,endpoint,
     with test.assertRaisesRegex(psycopg.errors.RaiseException,"historical project"):
         with target.transaction() as conn:
             conn.execute("UPDATE uai_persistence.execution_token_usage SET prompt_tokens=21")
+    with test.assertRaisesRegex(psycopg.errors.RaiseException,"historical project"):
+        with target.transaction() as conn:
+            conn.execute("UPDATE uai_persistence.audit_events SET resource_id='tampered' WHERE operation='billing.evidence_retained'")
     with test.assertRaises(RecoveryError):
         release_promoted(target,reference,archive,key,evidence,isolated=True,consent=True)
     print("Promoted v19 second recovery: inert promotion evidence, preserved usage, fresh release and permanent fences verified")

@@ -127,27 +127,38 @@ async def browser(root, origin, page):
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             env=env, start_new_session=True)
         try:
-            async with asyncio.timeout(20):
-                marker = Path(profile) / "DevToolsActivePort"
-                while not marker.exists():
-                    if process.returncode is not None:
-                        raise AssertionError("Chromium stopped during startup")
-                    await asyncio.sleep(.05)
-                port = int(marker.read_text().splitlines()[0])
-                if not 1024 <= port <= 65535:
-                    raise AssertionError("Invalid browser debugging port")
-                async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
-                    while True:
-                        listing = await client.get(f"http://127.0.0.1:{port}/json/list")
-                        listing.raise_for_status()
-                        targets = [x for x in listing.json() if x.get("type") == "page"]
-                        if targets:
-                            break
+            # Hosted runners can be slow to initialize Chromium after several
+            # successive TLS/browser rehearsals. This is a startup-only budget;
+            # all navigation, HTTP and DOM assertion deadlines remain unchanged.
+            phase = "DevToolsActivePort"
+            try:
+                async with asyncio.timeout(45):
+                    marker = Path(profile) / "DevToolsActivePort"
+                    while not marker.exists():
+                        if process.returncode is not None:
+                            raise AssertionError("Chromium stopped during startup (exit "
+                                + str(process.returncode) + ")")
                         await asyncio.sleep(.05)
-                ws = targets[0]["webSocketDebuggerUrl"]
-                endpoint = urlsplit(ws)
-                if endpoint.scheme != "ws" or endpoint.hostname != "127.0.0.1" or endpoint.port != port:
-                    raise AssertionError("Browser debugger must remain loopback-only")
+                    port = int(marker.read_text().splitlines()[0])
+                    if not 1024 <= port <= 65535:
+                        raise AssertionError("Invalid browser debugging port")
+                    phase = "DevTools page discovery"
+                    async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                        while True:
+                            if process.returncode is not None:
+                                raise AssertionError("Chromium stopped during page discovery")
+                            listing = await client.get(f"http://127.0.0.1:{port}/json/list")
+                            listing.raise_for_status()
+                            targets = [x for x in listing.json() if x.get("type") == "page"]
+                            if targets:
+                                break
+                            await asyncio.sleep(.05)
+                    ws = targets[0]["webSocketDebuggerUrl"]
+                    endpoint = urlsplit(ws)
+                    if endpoint.scheme != "ws" or endpoint.hostname != "127.0.0.1" or endpoint.port != port:
+                        raise AssertionError("Browser debugger must remain loopback-only")
+            except TimeoutError:
+                raise AssertionError("Chromium startup timed out after 45 seconds: " + phase) from None
             async with connect(ws, proxy=None, open_timeout=5, close_timeout=2, max_size=2**22) as socket:
                 driver = Browser(socket, origin)
                 await driver.command("Network.enable")
@@ -166,11 +177,16 @@ async def browser(root, origin, page):
             try:
                 await asyncio.wait_for(process.wait(), 5)
             except TimeoutError:
+                pass
+            finally:
+                # The browser leader can exit before its renderer/utility
+                # children. Ensure the isolated process group is terminated
+                # even if waiting for the leader already succeeded.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                await process.wait()
+                await asyncio.wait_for(process.wait(), 5)
 
 
 async def confirm_in_browser(root, origin, page, fields, token, path, status=200, *,

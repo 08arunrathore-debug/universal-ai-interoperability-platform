@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import datetime,timedelta,timezone
 import json
+import os
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -10,6 +11,7 @@ from platform_core.native_deployment import NativeEndpoint
 from platform_core.postgres_authenticated_invoice import (
     BillingIssuerPolicy,SignedBillingEvidence,PostgresAuthenticatedInvoiceImport,billing_evidence_payload,
 )
+from platform_core.postgres_billing_evidence import BillingEvidenceKey,PostgresBillingEvidenceVault
 from platform_core.postgres_billing_settlement import PostgresBillingSettlement,SettlementPolicy,settlement_payload
 
 
@@ -43,8 +45,14 @@ def verify_settlement(test,database,writer,reviewer,worker):
             return replace(value,signature=issuer_key.sign(billing_evidence_payload(
                 issuer,kind,value.digest(),signed_at=value.signed_at)))
         tariff,invoice=signed("tariff",tariff_doc),signed("invoice",invoice_doc)
-        importer=PostgresAuthenticatedInvoiceImport(database,endpoint=endpoint,policy=issuer)
+        key=BillingEvidenceKey("settlement-fixture",os.urandom(32))
+        importer=PostgresAuthenticatedInvoiceImport(database,endpoint=endpoint,policy=issuer,evidence_key=key)
         report=importer.import_invoice(writer,project,reviewer=reviewer,tariff=tariff,invoice=invoice,consent=True)
+        test.assertTrue(report["raw_evidence_stored"])
+        retained=PostgresBillingEvidenceVault(database,endpoint=endpoint,key=key).get(
+            writer,project,reviewer=reviewer,import_receipt_id=report["import_receipt_id"],consent=True)
+        test.assertEqual(retained,dict(policy=issuer,tariff=tariff,invoice=invoice,report=report))
+        tariff,invoice,report=retained["tariff"],retained["invoice"],retained["report"]
         service=PostgresBillingSettlement(database,endpoint=endpoint,issuer=issuer,policy=policy)
         args=dict(reviewer=reviewer,tariff=tariff,invoice=invoice,import_report=report)
         if disposition=="disputed":

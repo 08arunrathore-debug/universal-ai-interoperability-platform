@@ -2,7 +2,7 @@
 
 A configured issuer signs the normalized tariff/invoice evidence. Trust in
 that issuer and in the two human reviewer identities is established outside
-this API. Only an audit commitment is persisted, not raw invoice bytes.
+this API. Optional encrypted evidence retention is atomic with the import receipt.
 """
 from dataclasses import dataclass
 from datetime import timedelta
@@ -116,15 +116,21 @@ def _receipt_id(invoice):
 class PostgresAuthenticatedInvoiceImport:
     """Trusted owner-only v19 import with one atomic audit commitment.
 
-    The caller retains the signed documents, pinned policy and returned
-    report. An audit commitment is not a financial ledger or provider
+    Without the optional encryption key the caller retains the signed
+    documents, pinned policy and returned report externally. An audit
+    commitment is not a financial ledger or provider
     receipt; no budget, usage record or payment state is modified.
     """
-    def __init__(self,database,*,endpoint,policy,recovery_activation=None):
+    def __init__(self,database,*,endpoint,policy,recovery_activation=None,evidence_key=None):
         if (not isinstance(database,PostgresDatabase) or type(endpoint) is not NativeEndpoint
                 or type(policy) is not BillingIssuerPolicy):
             raise ValueError("trusted database, verified TLS endpoint and pinned issuer required")
         validate_recovery_activation(19,recovery_activation)
+        if evidence_key is not None:
+            from .postgres_billing_evidence import BillingEvidenceKey
+            if type(evidence_key) is not BillingEvidenceKey:
+                raise ValueError("explicit billing evidence encryption key required")
+        self._evidence_key=evidence_key
         self._database=database
         self._endpoint=endpoint
         self._policy=policy
@@ -160,16 +166,20 @@ class PostgresAuthenticatedInvoiceImport:
             if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE event_id=%s",
                     (receipt_id,)).fetchone():
                 raise Conflict("invoice import identifier already recorded")
-            commitment=_bind_import_report(report,policy,tariff,invoice,receipt_id,now.isoformat())
+            commitment=_bind_import_report(report,policy,tariff,invoice,receipt_id,now.isoformat(),
+                raw_evidence_stored=self._evidence_key is not None)
             conn.execute("""INSERT INTO uai_persistence.audit_events
                 (event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
                 VALUES (%s,%s,%s,%s,'billing.invoice_import',%s,1,'success',%s)""",
                 (receipt_id,actor.tenant_id,project,actor.user_id,commitment,now.isoformat()))
             report["import_receipt_sha256"]=commitment
+            if self._evidence_key is not None:
+                from .postgres_billing_evidence import _insert
+                _insert(conn,self._evidence_key,actor,project,policy,tariff,invoice,report,now.isoformat())
         return report
 
 
-def _bind_import_report(report,policy,tariff,invoice,receipt_id,imported_at):
+def _bind_import_report(report,policy,tariff,invoice,receipt_id,imported_at,*,raw_evidence_stored=False):
     """Bind the exact prior comparison to signed evidence and import metadata."""
     report.update(evidence_authentication="pinned_ed25519_normalized_evidence",
         issuer=policy.issuer,issuer_kind=policy.issuer_kind,
@@ -177,5 +187,5 @@ def _bind_import_report(report,policy,tariff,invoice,receipt_id,imported_at):
         tariff_signature_sha256=_sha(tariff.signature),invoice_signature_sha256=_sha(invoice.signature),
         tariff_signed_at=tariff.signed_at,invoice_signed_at=invoice.signed_at,
         import_receipt_id=receipt_id,imported_at=imported_at,
-        import_status="recorded",raw_evidence_stored=False)
+        import_status="recorded",raw_evidence_stored=raw_evidence_stored)
     return _sha(b"uai-billing-import-receipt-v1\0"+_canonical(report))
