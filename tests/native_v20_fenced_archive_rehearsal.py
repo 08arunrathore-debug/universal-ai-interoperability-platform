@@ -12,7 +12,7 @@ from platform_core.recovery import RecoveryError
 
 
 def verify_fenced_v20_archive(test,source,target,failed,tools,root,*,policy,
-        upgrade_policy,manifest_key,endpoint):
+        upgrade_policy,manifest_key,endpoint,reference,reference_endpoint):
     test.assertEqual((source.target.database,target.target.database,failed.target.database),
         ("uai_ci_v20_restore","uai_ci_v20_held","uai_ci_v20_failed_restore"))
     key=os.urandom(32)
@@ -73,6 +73,10 @@ def verify_fenced_v20_archive(test,source,target,failed,tools,root,*,policy,
             conn.execute("UPDATE uai_persistence.billing_invoice_imports SET source_id=source_id")
     with test.assertRaises(RecoveryError):
         restore_fenced_v20(target,archive,key,**args)
+    from native_v20_held_release_rehearsal import verify_held_v20_release
+    verify_held_v20_release(test,target,reference,archive,key,prior=policy,
+        upgrade_policy=upgrade_policy,manifest_key=manifest_key,endpoint=endpoint,
+        reference_endpoint=reference_endpoint,before=before,receipt=receipt)
     print("Native v20 fenced archive: historical approval, exact guard inventory, held restore and durable failed-restore hold verified")
 
 

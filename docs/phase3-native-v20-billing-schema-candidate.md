@@ -314,3 +314,36 @@ a released source. A fresh independently authorized second-recovery
 reconciliation and hold-release workflow, dedicated billing runtime
 APIs and activation remain pending. No external host fencing or
 credential rotation is performed by the archive helper.
+
+## Second recovery: independent reconciliation and signed hold removal
+
+The held v20 restore must match the authenticated UAIPPG07 archive,
+both original signed receipts, exact permanent guard inventory, sequence
+state and owner-only ACLs. A separately migrated empty reference must
+match the underlying platform catalog and the original signed catalog
+fingerprints. Only the previously verified, fixed historical guard
+triggers are excluded from the base-schema comparison. The original
+fence and historical billing data remain unchanged.
+
+A fresh, target-specific recovery policy requires new independent
+operator and reviewer keys, distinct from both previous approval
+policies, and fresh external evidence digests. Signatures use a distinct
+hold-release domain and bind all four database identities, TLS endpoints,
+archive evidence and reference fingerprints through the plan and policy
+digests. The helper rechecks the approved snapshot under fixed table
+locks, writes an owner-only signed receipt in uai_recovery_v20_release,
+and removes only the empty offline hold in the same transaction.
+Postcommit verification checks the receipt, original fence, unchanged
+platform manifest and continued isolation. No historical project is
+released and no runtime CONNECT or other privileges are granted.
+
+Disposable real PostgreSQL acceptance covers old approval/key reuse,
+stale evidence, expiry, bad signatures, changed reference schema,
+injected receipt-write failure and rollback, exact historical receipt
+preservation, successful hold removal and repeated release refusal.
+External host fencing and credential rotation are independently verified
+operator responsibilities, not actions performed by this helper.
+Earlier archive formats reject the new release sidecar rather than
+silently omitting the fresh receipt. Further archival support for this
+new state, dedicated billing runtime APIs and separately authorized
+runtime activation remain pending.

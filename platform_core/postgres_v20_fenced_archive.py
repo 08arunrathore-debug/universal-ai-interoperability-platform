@@ -43,7 +43,7 @@ def _isolate(conn,endpoint,major,*,held,empty=False):
     _check_isolated_connection(conn,major,require_empty=empty)
     if conn.execute("SELECT session_user=current_user").fetchone()!=(True,):
         raise RecoveryError("direct v20 fenced archive owner required")
-    for schema in ("uai_recovery_promotion","uai_recovery_activation"):
+    for schema in ("uai_recovery_promotion","uai_recovery_activation","uai_recovery_v20_release"):
         if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
             raise RecoveryError("v20 fenced archive refuses activation authority")
     if held:
@@ -65,37 +65,42 @@ def _acl_digest(conn):
     return hashlib.sha256(_canonical(inventories)).hexdigest()
 
 
+def _capture_connection(conn,policy,upgrade_policy,manifest_key,fence_key,max_rows):
+    """Capture verified fence evidence inside the caller's isolated transaction."""
+    manifest=capture_candidate_connection(conn,manifest_key,max_rows)
+    upgrade_digest,_=_verify_upgrade_receipt(conn,upgrade_policy,manifest)
+    rows=conn.execute("""SELECT approval_sha256,approval_json,operator_signature,reviewer_signature
+        FROM uai_recovery_fence.release_receipt LIMIT 2""").fetchall()
+    if len(rows)!=1:
+        raise RecoveryError("exact historical recovery approval required")
+    digest,raw,operator,reviewer=rows[0]
+    if not isinstance(raw,str) or not 2<=len(raw)<=8192:
+        raise RecoveryError("invalid historical recovery plan")
+    plan=json.loads(raw)
+    report=plan["reconciliation"]
+    if (plan["version"]!=1 or plan["operation"]!="fence_v20_recovery"
+            or plan["policy_sha256"]!=policy.fingerprint()
+            or plan["upgrade_policy_sha256"]!=upgrade_policy.fingerprint()
+            or report["source"]!=upgrade_policy.target.database
+            or report["target"]!=policy.approval.target.database
+            or report["receipt_sha256"]!=upgrade_digest
+            or report["server_major"]!=manifest.server_major
+            or report["reconciled"] is not True
+            or report["runtime_activated"] is not False or report["release_authorized"] is not False):
+        raise RecoveryError("historical v20 recovery approval binding mismatch")
+    # Validate historical signatures at their committed timestamp; never
+    # require the expired approval to authorize a new restoration.
+    _verify_committed(conn,policy,plan,bytes(operator),bytes(reviewer),manifest,manifest_key,max_rows)
+    fence=_hash_fence_inventory(conn,key=fence_key,max_rows=max_rows,
+        domain=b"uai-pg-v20-fence-inventory-v7"+bytes(1))
+    return dict(version=20,major=manifest.server_major,digest=manifest.digest,
+        fence_digest=fence,acl_digest=_acl_digest(conn),approval_digest=digest)
+
+
 def _capture(database,endpoint,policy,upgrade_policy,manifest_key,fence_key,max_rows,*,held):
     with database.transaction(read_only=True) as conn:
         _isolate(conn,endpoint,conn.info.server_version//10000,held=held)
-        manifest=capture_candidate_connection(conn,manifest_key,max_rows)
-        upgrade_digest,_=_verify_upgrade_receipt(conn,upgrade_policy,manifest)
-        rows=conn.execute("""SELECT approval_sha256,approval_json,operator_signature,reviewer_signature
-            FROM uai_recovery_fence.release_receipt LIMIT 2""").fetchall()
-        if len(rows)!=1:
-            raise RecoveryError("exact historical recovery approval required")
-        digest,raw,operator,reviewer=rows[0]
-        if not isinstance(raw,str) or not 2<=len(raw)<=8192:
-            raise RecoveryError("invalid historical recovery plan")
-        plan=json.loads(raw)
-        report=plan["reconciliation"]
-        if (plan["version"]!=1 or plan["operation"]!="fence_v20_recovery"
-                or plan["policy_sha256"]!=policy.fingerprint()
-                or plan["upgrade_policy_sha256"]!=upgrade_policy.fingerprint()
-                or report["source"]!=upgrade_policy.target.database
-                or report["target"]!=policy.approval.target.database
-                or report["receipt_sha256"]!=upgrade_digest
-                or report["server_major"]!=manifest.server_major
-                or report["reconciled"] is not True
-                or report["runtime_activated"] is not False or report["release_authorized"] is not False):
-            raise RecoveryError("historical v20 recovery approval binding mismatch")
-        # Validate historical signatures at their committed timestamp; never
-        # require the expired approval to authorize a new restoration.
-        _verify_committed(conn,policy,plan,bytes(operator),bytes(reviewer),manifest,manifest_key,max_rows)
-        fence=_hash_fence_inventory(conn,key=fence_key,max_rows=max_rows,
-            domain=b"uai-pg-v20-fence-inventory-v7"+bytes(1))
-        return dict(version=20,major=manifest.server_major,digest=manifest.digest,
-            fence_digest=fence,acl_digest=_acl_digest(conn),approval_digest=digest)
+        return _capture_connection(conn,policy,upgrade_policy,manifest_key,fence_key,max_rows)
 
 
 def backup_fenced_v20(database,destination,key,*,policy,upgrade_policy,manifest_key,tools,

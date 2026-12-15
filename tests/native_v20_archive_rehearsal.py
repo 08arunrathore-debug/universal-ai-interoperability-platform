@@ -106,5 +106,6 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
             manifest_key=manifest_key,endpoint=endpoint,reference_endpoint=reference_endpoint)
         from native_v20_fenced_archive_rehearsal import verify_fenced_v20_archive
         verify_fenced_v20_archive(test,target,held,failed_restore,tools,Path(directory),
-            policy=recovery_policy,upgrade_policy=policy,manifest_key=manifest_key,endpoint=endpoint)
+            policy=recovery_policy,upgrade_policy=policy,manifest_key=manifest_key,endpoint=endpoint,
+            reference=clean_reference,reference_endpoint=reference_endpoint)
     print("Native v20 encrypted physical archive: independent catalog and ACL reconciliation, tamper denial and offline recovery verified")
