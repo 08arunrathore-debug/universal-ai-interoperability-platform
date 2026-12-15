@@ -37,6 +37,26 @@ class EgressTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(EgressDenied): await client.post(url)
         self.assertEqual(len(calls),1); resolver.assert_awaited_once()
 
+    async def test_explicit_exact_query_remains_pinned(self):
+        url="https://sink.example/only?group_by=project&group_by=line"
+        with self.assertRaises(ValueError):
+            EgressTransport(url)
+        calls=[]
+        def receive(request):
+            calls.append(request)
+            self.assertEqual(request.url.host,"8.8.8.8")
+            self.assertEqual(request.url.params.get_list("group_by"),["project","line"])
+            self.assertEqual(request.extensions["sni_hostname"],"sink.example")
+            return httpx.Response(200)
+        transport=EgressTransport(url,exact_query=True,resolver=AsyncMock(return_value=("8.8.8.8",)),
+            inner=httpx.MockTransport(receive))
+        async with httpx.AsyncClient(transport=transport) as client:
+            self.assertEqual((await client.get(url)).status_code,200)
+            for changed in (url+"&extra=1",url.replace("line","other"),"https://sink.example/only"):
+                with self.assertRaises(EgressDenied):
+                    await client.get(changed)
+        self.assertEqual(len(calls),1)
+
     async def test_explicit_private_network_does_not_allow_metadata(self):
         for address,accepted in [('10.1.2.3',True),('8.8.8.8',False),('169.254.169.254',False)]:
             transport=EgressTransport('https://vault.example/secret',allowed_networks=['10.0.0.0/8'],
