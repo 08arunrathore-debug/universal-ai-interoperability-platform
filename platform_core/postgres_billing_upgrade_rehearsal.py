@@ -24,6 +24,50 @@ class _RollbackRehearsal(Exception):
     pass
 
 
+def _insert_import_projection(conn,report,envelope,retained):
+    tenant,project,ident=report["tenant_id"],report["project_id"],report["import_receipt_id"]
+    scope=(tenant,project,ident,report["import_receipt_sha256"])
+    conn.execute("""INSERT INTO uai_persistence.billing_invoice_imports
+        (tenant_id,project_id,import_id,receipt_sha256,provider,account,source_id,currency,
+        issuer_policy_sha256,tariff_sha256,invoice_sha256,comparison_sha256,
+        period_start,period_end,imported_at,invoice_micro)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        scope+(report["provider"],report["account"],report["invoice_source_id"],
+        report["currency"],report["issuer_policy_sha256"],report["tariff_sha256"],
+        report["invoice_sha256"],report["comparison_sha256"],report["period_start"],
+        report["period_end"],report["imported_at"],int(report["invoice_evidence_micro"])))
+    encrypted=json.loads(envelope)
+    cipher=_unb64(encrypted["ciphertext"])
+    conn.execute("""INSERT INTO uai_persistence.billing_evidence_bundles
+        (tenant_id,project_id,import_id,receipt_sha256,evidence_id,key_id,nonce,ciphertext,
+        ciphertext_sha256,retained_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        scope+(_event_id(ident),encrypted["key_id"],_unb64(encrypted["nonce"]),
+        cipher,hashlib.sha256(cipher).hexdigest(),retained))
+
+
+def _insert_settlement_projection(conn,report,raw,recorded,bindings):
+    tenant,project,ident=report["tenant_id"],report["project_id"],report["import_receipt_id"]
+    scope=(tenant,project,ident,report["import_receipt_sha256"])
+    signed=json.loads(raw)
+    decision=signed["decision"]
+    settlement=_settlement_id(ident)
+    disposition=decision["disposition"]
+    conn.execute("""INSERT INTO uai_persistence.billing_settlement_decisions
+        (tenant_id,project_id,import_id,receipt_sha256,settlement_id,disposition,currency,
+        invoice_micro,approved_micro,held_micro,policy_sha256,decision_json,
+        operator_signature,reviewer_signature,recorded_at)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        scope+(settlement,disposition,decision["currency"],int(decision["invoice_micro"]),
+        int(decision["approved_micro"]),int(decision["held_micro"]),
+        decision["settlement_policy_sha256"],raw,bytes.fromhex(signed["operator_signature"]),
+        bytes.fromhex(signed["reviewer_signature"]),recorded))
+    for binding in bindings:
+        conn.execute("""INSERT INTO uai_persistence.billing_settled_usage
+            (tenant_id,project_id,settlement_id,usage_binding,marker_id)
+            VALUES (%s,%s,%s,%s,%s)""",(tenant,project,settlement,binding,_usage_id(binding)))
+    return disposition
+
+
 def _copy_verified(conn,pins):
     counts=dict(imports=0,evidence=0,approved=0,disputed=0,unsettled=0,settled_usage=0)
     for tenant,project,ident in sorted(pins):
@@ -34,46 +78,14 @@ def _copy_verified(conn,pins):
         else:
             report,envelope,retained,raw,recorded,bindings=verify_transition_evidence(
                 conn,issuer=issuer,key=key,policy=policy,import_id=ident)
-        scope=(tenant,project,ident,report["import_receipt_sha256"])
-        conn.execute("""INSERT INTO uai_persistence.billing_invoice_imports
-            (tenant_id,project_id,import_id,receipt_sha256,provider,account,source_id,currency,
-            issuer_policy_sha256,tariff_sha256,invoice_sha256,comparison_sha256,
-            period_start,period_end,imported_at,invoice_micro)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            scope+(report["provider"],report["account"],report["invoice_source_id"],
-            report["currency"],report["issuer_policy_sha256"],report["tariff_sha256"],
-            report["invoice_sha256"],report["comparison_sha256"],report["period_start"],
-            report["period_end"],report["imported_at"],int(report["invoice_evidence_micro"])))
-        encrypted=json.loads(envelope)
-        cipher=_unb64(encrypted["ciphertext"])
-        conn.execute("""INSERT INTO uai_persistence.billing_evidence_bundles
-            (tenant_id,project_id,import_id,receipt_sha256,evidence_id,key_id,nonce,ciphertext,
-            ciphertext_sha256,retained_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            scope+(_event_id(ident),encrypted["key_id"],_unb64(encrypted["nonce"]),
-            cipher,hashlib.sha256(cipher).hexdigest(),retained))
+        _insert_import_projection(conn,report,envelope,retained)
         counts["imports"]+=1
         counts["evidence"]+=1
         if raw is None:
             counts["unsettled"]+=1
             continue
-        signed=json.loads(raw)
-        decision=signed["decision"]
-        settlement=_settlement_id(ident)
-        disposition=decision["disposition"]
-        conn.execute("""INSERT INTO uai_persistence.billing_settlement_decisions
-            (tenant_id,project_id,import_id,receipt_sha256,settlement_id,disposition,currency,
-            invoice_micro,approved_micro,held_micro,policy_sha256,decision_json,
-            operator_signature,reviewer_signature,recorded_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            scope+(settlement,disposition,decision["currency"],int(decision["invoice_micro"]),
-            int(decision["approved_micro"]),int(decision["held_micro"]),
-            decision["settlement_policy_sha256"],raw,bytes.fromhex(signed["operator_signature"]),
-            bytes.fromhex(signed["reviewer_signature"]),recorded))
+        disposition=_insert_settlement_projection(conn,report,raw,recorded,bindings)
         counts[disposition]+=1
-        for binding in bindings:
-            conn.execute("""INSERT INTO uai_persistence.billing_settled_usage
-                (tenant_id,project_id,settlement_id,usage_binding,marker_id)
-                VALUES (%s,%s,%s,%s,%s)""",(tenant,project,settlement,binding,_usage_id(binding)))
         counts["settled_usage"]+=len(bindings)
     return counts
 
