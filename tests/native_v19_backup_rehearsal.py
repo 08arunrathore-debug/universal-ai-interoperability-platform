@@ -22,7 +22,7 @@ from platform_core.recovery import RecoveryError
 
 class _Tools:
     def dump(self, target, archive, version):
-        if version not in (18, 19):
+        if version not in (18, 19, 20):
             raise AssertionError("unexpected rehearsal version")
         with archive.open("wb") as output:
             subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
@@ -52,7 +52,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     test.assertEqual(database.target, PostgresTarget("uai_ci_test", "uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
     names = ("uai_ci_v19_source", "uai_ci_v19_restore", "uai_ci_v19_reference",
-             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore")
+             "uai_ci_v19_fenced", "uai_ci_v19_failed", "uai_ci_v19_second", "uai_ci_v19_prepared_restore", "uai_ci_v20_restore")
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -60,7 +60,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     def clone(name):
         return PostgresDatabase(PostgresTarget(name, database.target.role),
             lambda: psycopg.connect(make_conninfo(dsn, dbname=name), autocommit=True))
-    source, target, reference, fenced, failed, second, prepared_restore = map(clone, names)
+    source, target, reference, fenced, failed, second, prepared_restore, v20_restore = map(clone, names)
     from platform_core.postgres_persistence import MigrationConflict
     ref_migrator = SchemaMigrator(reference,target_version=19)
     # No changes are allowed when CONNECT is not owner-only, even on an empty DB.
@@ -183,6 +183,8 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
     verify_v19_dispatch(test,reference,role_dsns["dispatch"])
     if os.environ.get("UAI_TEST_POSTGRES_TLS")=="1":
         from native_v19_activation_rehearsal import verify_v19_activation
-        verify_v19_activation(test,reference,dsn,role_dsns)
+        policy,upgrade_manifest_key=verify_v19_activation(test,reference,dsn,role_dsns)
+        from native_v20_archive_rehearsal import verify_v20_archive
+        verify_v20_archive(test,reference,v20_restore,policy,upgrade_manifest_key,tools)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")

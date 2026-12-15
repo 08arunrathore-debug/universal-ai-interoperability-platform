@@ -177,3 +177,4 @@ def verify_committed_billing_upgrade(test,database,pins,writer,reviewer):
     with database.transaction(read_only=True) as conn:
         test.assertEqual(capture_candidate_connection(conn,manifest_key).digest,result["staged_manifest_sha256"])
     print("Native v20 committed isolated copy: signed single-use receipt, replay denial and offline persistence verified")
+    return policy,manifest_key
