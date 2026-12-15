@@ -119,3 +119,28 @@ It does not establish offline recovery/ACL eligibility, reserve a
 single-use approval, lock the target against concurrent writes, commit
 a migration or perform a durable copy. Those are explicit requirements
 for the next executor; v20 recovery and activation remain pending.
+
+## Locked transactional copy rehearsal
+
+An owner-only rehearsal now checks direct CONNECT isolation and absence
+of other database sessions, rejects recovery holds, fences, quarantined
+history and promotion/activation sidecars, acquires the existing schema
+migration advisory lock and takes NOWAIT exclusive locks on the reviewed
+source tables. Under the caller's serializable transaction it revalidates
+the exact signed global approval, stages Migration 20, authenticates and
+copies every pinned invoice, encrypted evidence bundle, settlement and
+approved usage binding, checks row counts and owner-only candidate ACLs,
+and fingerprints both source rows and the staged candidate inventory.
+
+All candidate DDL and data are unconditionally rolled back in a savepoint;
+the original v19 manifest and absence of candidate relations are checked
+afterward. Disposable TLS fixtures temporarily revoke their runtime CONNECT
+grants, verify denial before fencing, test a recovery hold and invalid
+signature, inject a failure after copying all rows, and rehearse successful
+copy and rollback before restoring the fixture grants.
+
+This is not a durable upgrade. The enclosing transaction retains locks
+until exit. Operators must independently fence privileged and inherited
+access. Durable single-use approval consumption, committed offline copy,
+full schema/ACL acceptance, v20 archive/restore and runtime activation
+remain pending. Supported migrations and default schema are unchanged.
