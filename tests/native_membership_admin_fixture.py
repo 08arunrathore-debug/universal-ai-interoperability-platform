@@ -26,12 +26,13 @@ from platform_core.postgres_project_admin import PostgresProjectAdministration
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_membership_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
-    tenant="membership-fixture"
+async def verify_membership_admin(test,database,dsn,roles,role_dsns,*,schema_version=18,recovery_activation=None):
+    prefix="recovered-" if recovery_activation is not None else ""
+    tenant=prefix+"membership-fixture"
     project="membership-project"
     actor=Principal(tenant,"admin")
     target=Principal(tenant,"member")
-    outsider=Principal("membership-other","foreign")
+    outsider=Principal(prefix+"membership-other","foreign")
     with database.transaction() as conn:
         for p,clearance,kind in ((actor,2,"human"),(target,2,"human"),
                 (outsider,2,"human"),(Principal(tenant,"service"),2,"service"),
@@ -41,7 +42,7 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns,*,schema_ver
                 (p.tenant_id,p.user_id,clearance,kind))
     PostgresProjectAdministration(roles["project-admin"],frozenset((actor,))).create_project(actor,project,1)
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"membership-admin":roles["membership-admin"]},schema_version=schema_version)
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"membership-admin":roles["membership-admin"]},schema_version=schema_version,recovery_activation=recovery_activation)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     store=PostgresMembershipAdministration(deployment.runtime_database("membership-admin"),frozenset((actor,)))
@@ -74,7 +75,8 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns,*,schema_ver
             return str(p)
         db=conninfo_to_dict(role_dsns["membership-admin"])
         audience="membership-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,
+            **({"recovery_activation":recovery_activation} if recovery_activation is not None else {}),"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"membership-admin":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
@@ -116,7 +118,7 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns,*,schema_ver
                 await call("PUT",path+"/service","admin",403,body)
                 await call("PUT",path+"/low","admin",403,body)
                 await call("PUT",path+"/high","admin",403,body)
-                await call("PUT",path+"/member","admin",422,{**body,"tenant_id":"membership-other"})
+                await call("PUT",path+"/member","admin",422,{**body,"tenant_id":prefix+"membership-other"})
                 await call("PUT",path+"/member","admin",422,{**body,"role":"admin"})
                 with test.assertRaises(AccessDenied):
                     context.get(target,project,item["context_id"])
