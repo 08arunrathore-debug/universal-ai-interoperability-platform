@@ -170,7 +170,11 @@ class PostgresBillingSettlement:
         # Reconstruct exactly the import report. Any usage/authorization drift
         # must be reconciled explicitly, never silently settled.
         current=_compare_connection(conn,actor,p.project_id,reviewer,evidence,td,idd)
-        digest=_bind_import_report(current,issuer,tariff,invoice,ident,imported_at)
+        retained=import_report.get("raw_evidence_stored")
+        if type(retained) is not bool:
+            raise IntegrityError("invalid import retention flag")
+        digest=_bind_import_report(current,issuer,tariff,invoice,ident,imported_at,
+            raw_evidence_stored=retained)
         current["import_receipt_sha256"]=digest
         if current!=import_report or _canonical(current)!=_canonical(import_report):
             raise IntegrityError("authenticated import report changed; reconciliation required")
