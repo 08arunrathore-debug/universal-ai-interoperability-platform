@@ -21,6 +21,7 @@ def verify_settlement(test,database,writer,reviewer,worker):
     start,end=(now-timedelta(hours=1)).isoformat(),(now+timedelta(hours=1)).isoformat()
     with database.transaction(read_only=True) as conn:
         endpoint=NativeEndpoint(conn.info.host,int(conn.info.port))
+    pins={}
     def exercise(project,disposition):
         with database.transaction(read_only=True) as conn:
             usage=conn.execute("""SELECT usage_binding,prompt_tokens,completion_tokens
@@ -108,6 +109,10 @@ def verify_settlement(test,database,writer,reviewer,worker):
         from native_v20_billing_schema_rehearsal import verify_billing_schema_candidate
         verify_billing_schema_candidate(test,database,report,recorded,binding,
             issuer=issuer,policy=policy,evidence_key=key,unsettled_report=other_report)
+        pins[("t",project,report["import_receipt_id"])]=(issuer,key,policy)
+        if other_report is not None:
+            pins[("t",project,other_report["import_receipt_id"])]=(issuer,key,None)
     exercise("v19-atomic-dispatch","disputed")
     exercise("native-supervised-task","approved")
     print("Native v19 settlement: dual signatures, disputed hold, immutable audit decision, overlapping usage denial and no payments verified")
+    return pins
