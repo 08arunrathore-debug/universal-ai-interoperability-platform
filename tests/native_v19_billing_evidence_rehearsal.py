@@ -28,6 +28,11 @@ def verify_legacy_retention(test,database,reader,writer,reviewer,worker,policy,t
         vault.get(writer,project,**fetch)
     with test.assertRaises(IntegrityError):
         vault.retain(writer,project,**dict(args,report=dict(report,matched_micro="999")))
+    with database.transaction(read_only=True) as conn:
+        with test.assertRaises(IntegrityError):
+            verify_transition_inventory(conn,
+                pins={(policy.tenant_id,project,ident):(policy,key,None)},
+                scope=(policy.tenant_id,project))
     retained=vault.retain(writer,project,**args)
     test.assertEqual(retained["evidence_id"],_event_id(ident))
     with test.assertRaises(Conflict):
