@@ -80,6 +80,10 @@ def reconcile_offline_v20(restored,reference,source,key,*,endpoint,reference_end
             raise RecoveryError("v20 reference changed during reconciliation")
         if _snapshot(restored,endpoint,policy,manifest_key,max_rows,restored=True)!=actual:
             raise RecoveryError("v20 restored snapshot changed during reconciliation")
+        with restored.transaction(read_only=True) as conn:
+            _isolate(conn,endpoint,meta["major"])
+            if _catalog(conn)!=(actual_schema,actual_acl):
+                raise RecoveryError("v20 restored catalog changed during reconciliation")
         return dict(version=20,source=meta["source"],target=restored.target.database,
             reference=reference.target.database,archive_manifest_sha256=meta["digest"],
             schema_sha256=_sha(_canonical(expected_schema)),acl_sha256=expected_acl,
