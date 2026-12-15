@@ -1,0 +1,61 @@
+# Native v20 dedicated billing schema candidate
+
+This phase stages a reviewed additive Migration(20) in
+postgres_billing_schema_candidate.py. It is not appended to
+SUPPORTED_MIGRATIONS. Default v18 and explicit v19 migration/activation,
+backup formats, runtime role grants and billing APIs are unchanged.
+
+The proposed dedicated inventory is:
+
+| Relation | Purpose |
+| --- | --- |
+| billing_invoice_imports | Scoped original import receipt, source identity, policy/document/comparison hashes, period, currency and integer invoice amount |
+| billing_evidence_bundles | Receipt-linked encrypted evidence, key identifier, 96-bit nonce, ciphertext and verified ciphertext SHA-256 |
+| billing_settlement_decisions | Receipt-linked approved/disputed decisions, integer totals, canonical signed decision, two signatures and policy digest |
+| billing_settled_usage | One approved settlement per measured usage binding, including the scoped original usage row and audit marker |
+
+The candidate adds exact scoped foreign-key references to existing
+audit events (including operation) and measured token usage. Duplicate
+provider/account/source identifiers, invoice IDs, settlement IDs,
+evidence IDs, key-ID/nonce pairs and settled usage bindings are refused.
+Amounts use bounded integer currency microunits. A decision must match
+its import amount and currency and either approve the complete amount
+or hold the complete amount; a disputed decision cannot receive an
+approved execution allocation. Evidence ciphertext is bounded and its
+SHA-256 is checked by PostgreSQL. PUBLIC receives no grants. Candidate
+tables receive no runtime grants.
+
+These constraints do not authenticate signatures, verify AEAD or prove
+that a supplied digest matches an original audit resource value. The
+existing trusted v19 import/evidence/settlement code remains the
+authority for cryptographic verification. Dedicated v20 write/read
+paths must repeat those checks, rather than treating foreign keys
+alone as approval. There is no new payment engine, double-entry general
+ledger, credit adjustment or automatic migration of old audit rows.
+
+The candidate logical manifest covers the exact twenty-step ledger
+and all reviewed relations, including the four new billing tables.
+It fails closed on unexpected inventory. Existing v19 manifest readers
+reject the staged v20 ledger. No active archive format can yet capture
+or restore v20. Future work must integrate exact schema/ACL verification,
+durable migration, physical backup/restore, historical fences, release
+and native runtime gates before making this migration available.
+
+Disposable TLS PostgreSQL tests exercise the staged schema twice,
+using existing synthetic approved and disputed v19 imports and encrypted
+evidence. They test invalid scoped receipts, duplicate imports, malformed
+nonce and ciphertext hash, incorrect settlement totals/currency,
+duplicate settled usage, disputed parent refusal, restricted-role
+privileges, deterministic manifest and sensitivity to changed billing
+rows. The complete transaction is rolled back and the prior v19 logical
+manifest and absence of candidate relations are verified. The synthetic
+disputed marker uses an explicit temporary sequence value so it does not
+advance the audit sequence. No actual provider invoice, credentials,
+production data or external payment is involved.
+
+Next stages: implement the trusted v19-to-v20 evidence transition
+and explicit isolated upgrade after cryptographic validation; establish
+v20 recovery manifest, archive and fence compatibility; review all runtime
+profiles before enabling dedicated storage APIs. Keep original audit
+receipts intact for provenance. Rotation, evidence lifecycle and financial
+adjustment workflows require subsequent independent review.
