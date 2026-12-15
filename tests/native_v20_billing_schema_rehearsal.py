@@ -2,11 +2,14 @@
 import base64
 import hashlib
 import json
+from dataclasses import replace
 
 import psycopg
 from psycopg import sql
 
 from platform_core.postgres_billing_schema_candidate import CANDIDATE,_NEW_TABLES,capture_candidate_connection
+from platform_core.context_store import IntegrityError
+from platform_core.postgres_billing_transition_candidate import verify_transition_evidence
 from platform_core.postgres_billing_evidence import _event_id
 from platform_core.postgres_billing_settlement import _usage_id
 from platform_core.postgres_recovery_verification import RecoveryVerificationError
@@ -17,7 +20,7 @@ class _Rollback(Exception):
     pass
 
 
-def verify_billing_schema_candidate(test,database,report,recorded,binding):
+def verify_billing_schema_candidate(test,database,report,recorded,binding,*,issuer,policy,evidence_key):
     test.assertEqual((database.target.database,database.target.role),("uai_ci_v19_reference","uai_ci_owner"))
     tenant,project,ident=report["tenant_id"],report["project_id"],report["import_receipt_id"]
     receipt=report["import_receipt_sha256"]
@@ -31,15 +34,17 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding):
     with test.assertRaises(_Rollback):
         with database.transaction() as conn:
             _verify_candidate_schema(conn)
-            # Copy only reviewed synthetic rows; this is not an automatic
-            # migration/backfill path for legacy production receipts.
-            evidence,retained=conn.execute("""SELECT resource_id,created_at FROM uai_persistence.audit_events
-                WHERE event_id=%s AND tenant_id=%s AND project_id=%s AND operation='billing.evidence_retained'""",
-                (_event_id(ident),tenant,project)).fetchone()
+            # Verify against separately pinned trust before any candidate DDL.
+            args=dict(issuer=issuer,policy=policy,key=evidence_key,import_id=ident)
+            with test.assertRaises(IntegrityError):
+                verify_transition_evidence(conn,**dict(args,key=replace(evidence_key,key=bytes(
+                    b ^ 1 for b in evidence_key.key))))
+            with test.assertRaises(IntegrityError):
+                verify_transition_evidence(conn,**dict(args,issuer=replace(issuer,issuer="wrong-issuer")))
+            verified,evidence,retained,signed,settled,bindings=verify_transition_evidence(conn,**args)
+            test.assertEqual(verified,report)
+            test.assertEqual(bindings,(binding,) if disposition=="approved" else ())
             envelope=json.loads(evidence)
-            signed,settled=conn.execute("""SELECT resource_id,created_at FROM uai_persistence.audit_events
-                WHERE event_id=%s AND tenant_id=%s AND project_id=%s AND operation='billing.settlement_decision'""",
-                (settlement,tenant,project)).fetchone()
             test.assertEqual(json.loads(signed),{k:recorded[k] for k in ("decision","operator_signature","reviewer_signature")})
             for statement in CANDIDATE.statements:
                 conn.execute(statement)
