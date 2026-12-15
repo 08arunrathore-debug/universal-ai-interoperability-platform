@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from time import monotonic, sleep
 
 from .identity_cli import _existing_private_path
 from .postgres_persistence import PostgresDatabase, PostgresTarget
@@ -229,11 +230,23 @@ def _check_isolated_connection(conn, major, *, require_empty):
         for schema in ("uai_persistence", "uai_recovery_fence", "uai_recovery_hold", "uai_recovery_promotion", "uai_recovery_activation"):
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()[0] is not None:
                 raise RecoveryError("restore target already contains platform or recovery schema")
-    if conn.execute(
-        "SELECT count(*) FROM pg_catalog.pg_stat_activity"
-        " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
-    ).fetchone()[0] != 0:
-        raise RecoveryError("restore target has other database sessions")
+    # PostgreSQL can retain a transaction-local statistics snapshot, and
+    # closed clients or maintenance workers may take a moment to exit.
+    # Observe actual zero other backends using a fresh snapshot each time.
+    # This is a bounded read-only drain, not a retry of a migration, restore,
+    # grant or commit. Do not ignore any backend type or terminate sessions.
+    deadline = monotonic() + 2
+    while True:
+        conn.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+        remaining = conn.execute(
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity"
+            " WHERE datname=pg_catalog.current_database() AND pid<>pg_catalog.pg_backend_pid()"
+        ).fetchone()[0]
+        if remaining == 0:
+            break
+        if monotonic() >= deadline:
+            raise RecoveryError("restore target has other database sessions")
+        sleep(0.05)
 
 
 
