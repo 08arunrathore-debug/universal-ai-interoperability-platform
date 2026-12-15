@@ -77,6 +77,9 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding):
             with test.assertRaises(psycopg.errors.CheckViolation):
                 with conn.transaction():
                     conn.execute(insert_evidence,evalues[:6]+(b"x",)+evalues[7:])
+            with test.assertRaises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(insert_evidence,evalues[:8]+("0"*64,)+evalues[9:])
             conn.execute(insert_evidence,evalues)
             test.assertEqual(conn.execute("""SELECT ciphertext FROM uai_persistence.billing_evidence_bundles
                 WHERE tenant_id=%s AND project_id=%s AND import_id=%s""",scope[:3]).fetchone(),(cipher,))
@@ -108,8 +111,8 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding):
                 # Supply a valid scoped audit marker but no approved parent.
                 # The FK must deny a usage allocation to a disputed decision.
                 conn.execute("""INSERT INTO uai_persistence.audit_events
-                    (event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
-                    VALUES (%s,%s,%s,%s,'billing.settled_usage',%s,1,'success',%s)""",
+                    (seq,event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
+                    VALUES (-1,%s,%s,%s,%s,'billing.settled_usage',%s,1,'success',%s)""",
                     (marker,tenant,project,decision["operator"],settlement,settled))
                 with test.assertRaises(psycopg.errors.ForeignKeyViolation):
                     with conn.transaction():
@@ -119,10 +122,10 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding):
             test.assertEqual(populated.version,20)
             test.assertEqual(capture_candidate_connection(conn,key),populated)
             # Changing only a candidate row must alter the candidate manifest.
-            conn.execute("""UPDATE uai_persistence.billing_evidence_bundles SET ciphertext_sha256=%s
-                WHERE tenant_id=%s AND project_id=%s AND import_id=%s""",("f"*64,*scope[:3]))
+            conn.execute("""UPDATE uai_persistence.billing_evidence_bundles SET retained_at=retained_at+interval '1 second'
+                WHERE tenant_id=%s AND project_id=%s AND import_id=%s""",scope[:3])
             test.assertNotEqual(capture_candidate_connection(conn,key),populated)
-            roles=conn.execute("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'uai_ci_%' AND rolname<>current_user").fetchall()
+            roles=conn.execute("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'uai_ci_%' AND rolname<>current_user AND NOT rolsuper").fetchall()
             test.assertTrue(roles)
             for table in _NEW_TABLES:
                 for (role,) in roles:
