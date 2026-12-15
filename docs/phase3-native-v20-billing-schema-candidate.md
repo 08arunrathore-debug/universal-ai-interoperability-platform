@@ -242,3 +242,43 @@ returns both flags false. Independently signed target-specific recovery
 authorization, durable historical fencing and runtime activation remain
 pending. Continuous external isolation, privileged/inherited role
 fencing and trusted reference provenance are operator responsibilities.
+
+## Signed historical recovery quarantine and durable fencing
+
+The new offline v20 fence helper requires an independent target-specific
+recovery policy, distinct Ed25519 keys from the original migration,
+fresh bounded approval window, and two signatures in a dedicated
+recovery-fence domain. The signed plan binds the reconciled source,
+restored and reference database identities, reference endpoint, original
+upgrade policy, authenticated archive manifest, exact schema and ACL
+fingerprints, sequence state and external evidence digests for old-host
+fencing, effects reconciliation and credential rotation. External
+attestations remain independently verified operator responsibilities.
+
+The helper repeats reconciliation and signature verification before the
+transaction, then locks the fixed v20 table inventory and rechecks
+the signed snapshot and approval window. It applies the existing
+quarantine policy (removes old memberships, denies historical scopes,
+disables execution configuration and cancels eligible unfinished
+intents), preserves historical billing rows, and installs always-enabled
+row and truncate guards for every reviewed project-scoped table,
+including all four dedicated billing tables. The database-wide migration
+receipt is not project-scoped and remains owner-only. The owner-only
+fence sidecar stores a v20 receipt with the canonical approved plan,
+both signatures, evidence digests and completion timestamp. The helper
+verifies the committed receipt, guards and logical manifest after commit
+without granting any runtime permissions or CONNECT. Replay fails closed
+on the presence of the fence or changed archive snapshot.
+
+The disposable TLS integration fixture checks signature purpose and
+expiry, injected failure rollback on a separate restored database,
+persistent receipt, preserved invoices and evidence, write/truncate
+denial and replay rejection. A failed transaction can advance PostgreSQL
+sequences despite rolling back rows and DDL; keep an uncertain target
+offline and inspect rather than resetting a sequence or retrying it.
+
+The v6 ordinary archive deliberately does not back up a newly quarantined
+v20 target or its fence sidecar. A dedicated fence-aware archive,
+recovery re-reconciliation and separately authorized runtime activation
+remain pending. The helper does not transfer historical execution
+authority, verify external effects by itself or permit live deployment.
