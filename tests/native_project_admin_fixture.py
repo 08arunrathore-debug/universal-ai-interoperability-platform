@@ -24,7 +24,7 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_project_admin(test,database,dsn,roles,role_dsns):
+async def verify_project_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
     actor=Principal("admin-fixture","operator")
     other=Principal("admin-other","operator")
     service=Principal("admin-fixture","service")
@@ -33,7 +33,7 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns):
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,%s)",
                 (principal.tenant_id,principal.user_id,kind))
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"project-admin":roles["project-admin"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"project-admin":roles["project-admin"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     store=PostgresProjectAdministration(deployment.runtime_database("project-admin"),frozenset((actor,)))
@@ -66,7 +66,7 @@ async def verify_project_admin(test,database,dsn,roles,role_dsns):
             return str(p)
         target=conninfo_to_dict(role_dsns["project-admin"])
         audience="project-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"project-admin":{"role":target["user"],"password_file":private("db.secret",target["password"])}},

@@ -31,7 +31,7 @@ from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_identity_admin(test,database,dsn,roles,role_dsns):
+async def verify_identity_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="identity-fixture"
     project="identity-project"
     other_project="identity-second"
@@ -56,7 +56,7 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
         conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
             (tenant,other_project,requester.user_id))
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"identity-admin":roles["identity-admin"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"identity-admin":roles["identity-admin"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     admin=PostgresIdentityAdministration(deployment.runtime_database("identity-admin"),frozenset((actor,)))
@@ -78,10 +78,10 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
                 conn.execute(sql)
     context=PostgresContextStore(roles["context"])
     item=context.publish(requester,project,"Identity fixture","Pinned source")
-    models=DeploymentAdmin(database)
+    models=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None)
     models.provision_model(tenant,project,"model",LocalModelTarget("fixture:tag","a"*64,64))
     models.provision_agent(tenant,project,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database).provision(tenant,project,128)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision(tenant,project,128)
     intents=PostgresTaskIntentStore(roles["intent"])
     task=intents.submit(requester,project,"agent","Synthetic approved work","identity-fence",["text.generate"],
         [{"context_id":item["context_id"],"version":1}],max_tokens=32,max_runtime_seconds=90)
@@ -97,7 +97,7 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
             self.calls+=1
             raise AssertionError("revoked task must never invoke provider")
     local=Local()
-    dispatch=PostgresLocalDispatch(roles["dispatch"],client=local)
+    dispatch=PostgresLocalDispatch(roles["dispatch"],client=local,accounting_version=schema_version)
     plan=dispatch.preview(reviewer,project,ident,claim["claim_id"])
     dispatch.approve(reviewer,project,ident,claim["claim_id"],dispatch_binding=plan["dispatch_binding"],consent=True)
     issuer="https://issuer.example"
@@ -111,7 +111,7 @@ async def verify_identity_admin(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["identity-admin"])
         audience="identity-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"identity-admin":{"role":db["user"],"password_file":private("db.secret",db["password"])}},

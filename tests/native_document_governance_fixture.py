@@ -31,7 +31,7 @@ from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_document_governance(test,database,dsn,roles,role_dsns):
+async def verify_document_governance(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="governance-fixture"
     project="governance-project"
     actor=Principal(tenant,"admin")
@@ -70,7 +70,7 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
     historical=contexts.publish(actor,project,"Governance historical fixture",sample)
     repaired=contexts.publish(actor,project,"Governance clean fixture","Safe revision")
     contexts.publish(actor,project,"Governance clean fixture",sample,context_id=repaired["context_id"],expected_version=1)
-    admin_ns=KnowledgeNamespaceAdmin(database)
+    admin_ns=KnowledgeNamespaceAdmin(database,schema_version=19 if schema_version==19 else None)
     namespace=admin_ns.provision(tenant,project,classification="internal")
     admin_ns.set_grant(tenant,project,namespace,actor.user_id,"writer",expected_revision=0)
     knowledge=PostgresKnowledgeStore(roles["knowledge"])
@@ -90,7 +90,7 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
     handoffs.get(low,project,hid)
     tasks.get(low,project,task["task_id"])
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"document-governance":roles["document-governance"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"document-governance":roles["document-governance"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     admin=PostgresDocumentGovernance(deployment.runtime_database("document-governance"),frozenset((actor,)))
@@ -124,7 +124,7 @@ async def verify_document_governance(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["document-governance"])
         audience="document-governance-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"document-governance":{"role":db["user"],"password_file":private("db.secret",db["password"])}},

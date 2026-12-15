@@ -26,7 +26,7 @@ from platform_core.postgres_project_admin import PostgresProjectAdministration
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_membership_admin(test,database,dsn,roles,role_dsns):
+async def verify_membership_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="membership-fixture"
     project="membership-project"
     actor=Principal(tenant,"admin")
@@ -41,7 +41,7 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
                 (p.tenant_id,p.user_id,clearance,kind))
     PostgresProjectAdministration(roles["project-admin"],frozenset((actor,))).create_project(actor,project,1)
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"membership-admin":roles["membership-admin"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"membership-admin":roles["membership-admin"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     store=PostgresMembershipAdministration(deployment.runtime_database("membership-admin"),frozenset((actor,)))
@@ -74,7 +74,7 @@ async def verify_membership_admin(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["membership-admin"])
         audience="membership-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"membership-admin":{"role":db["user"],"password_file":private("db.secret",db["password"])}},

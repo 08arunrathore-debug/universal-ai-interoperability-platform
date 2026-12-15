@@ -27,7 +27,7 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
+async def verify_policy_expansion(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="expansion-fixture"
     project="expansion-project"
     actor=Principal(tenant,"proposer")
@@ -51,7 +51,7 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
     with test.assertRaises(AccessDenied):
         context.get(worker,project,item["context_id"])
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-expansion":roles["policy-expansion"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-expansion":roles["policy-expansion"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     administrators=frozenset((actor,reviewer,other))
@@ -87,7 +87,7 @@ async def verify_policy_expansion(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["policy-expansion"])
         audience="policy-expansion-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"policy-expansion":{"role":db["user"],"password_file":private("db.secret",db["password"])}},

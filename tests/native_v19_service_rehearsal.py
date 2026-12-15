@@ -70,11 +70,10 @@ async def verify_remaining_services(test,database,dsn,roles,role_dsns,writer,rev
             return str(path)
         ca=private("db-ca.pem",Path(params["sslrootcert"]).read_text())
         specs={}
-        for name in ("context","document",*_ADMIN_PROFILES):
+        for name in ("context","document"):
             target=conninfo_to_dict(role_dsns[name])
             specs[name]={"role":target["user"],"password_file":private(name+".secret",target["password"])}
-        for name,profile_names in (("content",("context","document")),
-                *((name,(name,)) for name in _ADMIN_PROFILES)):
+        for name,profile_names in (("content",("context","document")),):
             module=importlib.import_module("platform_core.native_"+name.replace("-","_")+"_service")
             with _listener() as listener:
                 port=listener.getsockname()[1]
@@ -99,4 +98,10 @@ async def verify_remaining_services(test,database,dsn,roles,role_dsns,writer,rev
                         test.assertEqual(response.status_code,200,name)
                         test.assertEqual(response.json(),{"status":"ready"},name)
                         test.assertEqual(response.headers["cache-control"],"no-store",name)
-    print("Native v19 compatibility: MCP, workload, outbox, content and administration TLS readiness verified")
+    # Reuse the full version-18 mutation, authorization, restricted-role
+    # and browser contract, rather than a readiness-only substitute.
+    for profile in _ADMIN_PROFILES:
+        fixture=profile.replace("-","_")
+        module=importlib.import_module("native_"+fixture+"_fixture")
+        await getattr(module,"verify_"+fixture)(test,database,dsn,roles,role_dsns,schema_version=19)
+    print("Native v19 compatibility: MCP, workload, outbox, content and full administration TLS/browser fixtures verified")

@@ -25,7 +25,7 @@ from platform_core.postgres_persistence import PersistenceError
 from platform_core.token_verifier import TokenVerifier
 
 
-async def verify_policy_admin(test,database,dsn,roles,role_dsns):
+async def verify_policy_admin(test,database,dsn,roles,role_dsns,*,schema_version=18):
     tenant="policy-fixture"
     project="policy-project"
     actor=Principal(tenant,"admin")
@@ -46,7 +46,7 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns):
                  "viewer" if principal.user_id=="viewer" else "writer"))
         conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,'legacy',%s,'writer')",(tenant,actor.user_id))
     params=conninfo_to_dict(dsn)
-    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-admin":roles["policy-admin"]})
+    deployment=NativeDeployment(NativeEndpoint(params["host"],int(params["port"])),{"policy-admin":roles["policy-admin"]},schema_version=schema_version)
     test.assertTrue(deployment.verify_owner(database)["verified"])
     test.assertTrue(deployment.verify_runtime()["verified"])
     admin=PostgresPolicyAdministration(deployment.runtime_database("policy-admin"),frozenset((actor,)))
@@ -82,7 +82,7 @@ async def verify_policy_admin(test,database,dsn,roles,role_dsns):
             return str(p)
         db=conninfo_to_dict(role_dsns["policy-admin"])
         audience="policy-admin-fixture"
-        cfg=load_config(private("service.json",json.dumps({"version":1,"port":listener.getsockname()[1],
+        cfg=load_config(private("service.json",json.dumps({"version":1,"schema_version":schema_version,"port":listener.getsockname()[1],
             "database":params["dbname"],"host":params["host"],"db_port":int(params["port"]),
             "db_ca":private("db-ca.pem",Path(params["sslrootcert"]).read_text()),
             "roles":{"policy-admin":{"role":db["user"],"password_file":private("db.secret",db["password"])}},
