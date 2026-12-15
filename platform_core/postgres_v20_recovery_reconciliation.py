@@ -95,6 +95,7 @@ def reconcile_offline_v20(restored,reference,source,key,*,endpoint,reference_end
             reference=reference.target.database,archive_manifest_sha256=meta["digest"],
             schema_sha256=_sha(_canonical(expected_schema)),acl_sha256=expected_acl,
             receipt_sha256=meta["receipt_digest"],target_migration_sha256=CANDIDATE.digest,
+            server_major=meta["major"],sequence_next=meta["sequence_next"],
             reconciled=True,runtime_activated=False,release_authorized=False)
     except RecoveryError:
         raise
