@@ -1,0 +1,141 @@
+"""Real PostgreSQL rollback-only rehearsal of candidate v20 billing storage."""
+import base64
+import hashlib
+import json
+
+import psycopg
+from psycopg import sql
+
+from platform_core.postgres_billing_schema_candidate import CANDIDATE,_NEW_TABLES,capture_candidate_connection
+from platform_core.postgres_billing_evidence import _event_id
+from platform_core.postgres_billing_settlement import _usage_id
+from platform_core.postgres_recovery_verification import RecoveryVerificationError
+from platform_core.postgres_v19_recovery_candidate import _capture_candidate_connection,_verify_candidate_schema
+
+
+class _Rollback(Exception):
+    pass
+
+
+def verify_billing_schema_candidate(test,database,report,recorded,binding):
+    test.assertEqual((database.target.database,database.target.role),("uai_ci_v19_reference","uai_ci_owner"))
+    tenant,project,ident=report["tenant_id"],report["project_id"],report["import_receipt_id"]
+    receipt=report["import_receipt_sha256"]
+    scope=(tenant,project,ident,receipt)
+    key=b"v"*32
+    decision=recorded["decision"]
+    settlement=recorded["settlement_id"]
+    disposition=decision["disposition"]
+    with database.transaction(read_only=True) as conn:
+        before=_capture_candidate_connection(conn,key)
+    with test.assertRaises(_Rollback):
+        with database.transaction() as conn:
+            _verify_candidate_schema(conn)
+            # Copy only reviewed synthetic rows; this is not an automatic
+            # migration/backfill path for legacy production receipts.
+            evidence,retained=conn.execute("""SELECT resource_id,created_at FROM uai_persistence.audit_events
+                WHERE event_id=%s AND tenant_id=%s AND project_id=%s AND operation='billing.evidence_retained'""",
+                (_event_id(ident),tenant,project)).fetchone()
+            envelope=json.loads(evidence)
+            signed,settled=conn.execute("""SELECT resource_id,created_at FROM uai_persistence.audit_events
+                WHERE event_id=%s AND tenant_id=%s AND project_id=%s AND operation='billing.settlement_decision'""",
+                (settlement,tenant,project)).fetchone()
+            test.assertEqual(json.loads(signed),{k:recorded[k] for k in ("decision","operator_signature","reviewer_signature")})
+            for statement in CANDIDATE.statements:
+                conn.execute(statement)
+            conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
+                (CANDIDATE.version,CANDIDATE.digest))
+            with test.assertRaises(RecoveryVerificationError):
+                _verify_candidate_schema(conn)
+            empty=capture_candidate_connection(conn,key)
+            insert_invoice="""INSERT INTO uai_persistence.billing_invoice_imports
+                (tenant_id,project_id,import_id,receipt_sha256,provider,account,source_id,currency,
+                issuer_policy_sha256,tariff_sha256,invoice_sha256,comparison_sha256,
+                period_start,period_end,imported_at,invoice_micro)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+            values=scope+(report["provider"],report["account"],report["invoice_source_id"],report["currency"],
+                report["issuer_policy_sha256"],report["tariff_sha256"],report["invoice_sha256"],
+                report["comparison_sha256"],report["period_start"],report["period_end"],
+                report["imported_at"],int(report["invoice_evidence_micro"]))
+            for invalid in (("other-tenant",)+values[1:],values[:2]+("billing-invoice-"+"0"*64,)+values[3:]):
+                with test.assertRaises(psycopg.errors.ForeignKeyViolation):
+                    with conn.transaction():
+                        conn.execute(insert_invoice,invalid)
+            conn.execute(insert_invoice,values)
+            with test.assertRaises(psycopg.errors.UniqueViolation):
+                with conn.transaction():
+                    conn.execute(insert_invoice,values)
+            insert_evidence="""INSERT INTO uai_persistence.billing_evidence_bundles
+                (tenant_id,project_id,import_id,receipt_sha256,evidence_id,key_id,nonce,ciphertext,
+                ciphertext_sha256,retained_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+            cipher=base64.b64decode(envelope["ciphertext"],validate=True)
+            evalues=scope+(_event_id(ident),envelope["key_id"],base64.b64decode(envelope["nonce"],validate=True),
+                cipher,hashlib.sha256(cipher).hexdigest(),retained)
+            with test.assertRaises(psycopg.errors.ForeignKeyViolation):
+                with conn.transaction():
+                    conn.execute(insert_evidence,evalues[:3]+("0"*64,)+evalues[4:])
+            with test.assertRaises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(insert_evidence,evalues[:6]+(b"x",)+evalues[7:])
+            with test.assertRaises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(insert_evidence,evalues[:8]+("0"*64,)+evalues[9:])
+            conn.execute(insert_evidence,evalues)
+            test.assertEqual(conn.execute("""SELECT ciphertext FROM uai_persistence.billing_evidence_bundles
+                WHERE tenant_id=%s AND project_id=%s AND import_id=%s""",scope[:3]).fetchone(),(cipher,))
+            insert_settlement="""INSERT INTO uai_persistence.billing_settlement_decisions
+                (tenant_id,project_id,import_id,receipt_sha256,settlement_id,disposition,currency,
+                invoice_micro,approved_micro,held_micro,policy_sha256,decision_json,
+                operator_signature,reviewer_signature,recorded_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
+            svalues=scope+(settlement,disposition,decision["currency"],int(decision["invoice_micro"]),
+                int(decision["approved_micro"]),int(decision["held_micro"]),decision["settlement_policy_sha256"],
+                signed,bytes.fromhex(recorded["operator_signature"]),bytes.fromhex(recorded["reviewer_signature"]),settled)
+            with test.assertRaises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(insert_settlement,svalues[:8]+(999,999)+svalues[10:])
+            with test.assertRaises(psycopg.errors.ForeignKeyViolation):
+                with conn.transaction():
+                    conn.execute(insert_settlement,svalues[:6]+("EUR",)+svalues[7:])
+            conn.execute(insert_settlement,svalues)
+            insert_usage="""INSERT INTO uai_persistence.billing_settled_usage
+                (tenant_id,project_id,settlement_id,usage_binding,marker_id) VALUES (%s,%s,%s,%s,%s)"""
+            marker=_usage_id(binding)
+            uvalues=(tenant,project,settlement,binding,marker)
+            if disposition=="approved":
+                conn.execute(insert_usage,uvalues)
+                with test.assertRaises(psycopg.errors.UniqueViolation):
+                    with conn.transaction():
+                        conn.execute(insert_usage,uvalues)
+            else:
+                # Supply a valid scoped audit marker but no approved parent.
+                # The FK must deny a usage allocation to a disputed decision.
+                conn.execute("""INSERT INTO uai_persistence.audit_events
+                    (seq,event_id,tenant_id,project_id,actor_id,operation,resource_id,resource_version,outcome,created_at)
+                    VALUES (-1,%s,%s,%s,%s,'billing.settled_usage',%s,1,'success',%s)""",
+                    (marker,tenant,project,decision["operator"],settlement,settled))
+                with test.assertRaises(psycopg.errors.ForeignKeyViolation):
+                    with conn.transaction():
+                        conn.execute(insert_usage,uvalues)
+            populated=capture_candidate_connection(conn,key)
+            test.assertNotEqual(populated,empty)
+            test.assertEqual(populated.version,20)
+            test.assertEqual(capture_candidate_connection(conn,key),populated)
+            # Changing only a candidate row must alter the candidate manifest.
+            conn.execute("""UPDATE uai_persistence.billing_evidence_bundles SET retained_at=retained_at+interval '1 second'
+                WHERE tenant_id=%s AND project_id=%s AND import_id=%s""",scope[:3])
+            test.assertNotEqual(capture_candidate_connection(conn,key),populated)
+            roles=conn.execute("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'uai_ci_%' AND rolname<>current_user AND NOT rolsuper").fetchall()
+            test.assertTrue(roles)
+            for table in _NEW_TABLES:
+                for (role,) in roles:
+                    for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER"):
+                        test.assertFalse(conn.execute("SELECT pg_catalog.has_table_privilege(%s,%s,%s)",
+                            (role,table,privilege)).fetchone()[0])
+            # No candidate schema, synthetic rows, ledger or ACL changes commit.
+            raise _Rollback()
+    with database.transaction(read_only=True) as conn:
+        test.assertEqual(_capture_candidate_connection(conn,key),before)
+        for table in _NEW_TABLES:
+            test.assertEqual(conn.execute("SELECT pg_catalog.to_regclass(%s)",(table,)).fetchone(),(None,))
+    print("Native v20 billing schema candidate: scoped receipt/evidence/decision constraints, usage uniqueness, manifest and rollback verified")
