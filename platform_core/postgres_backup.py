@@ -227,7 +227,7 @@ def _check_isolated_connection(conn, major, *, require_empty):
     if not owner_only or owner_only[0] is not True:
         raise RecoveryError("restore target requires owner-only direct CONNECT privileges")
     if require_empty:
-        for schema in ("uai_persistence", "uai_recovery_fence", "uai_recovery_hold", "uai_recovery_promotion", "uai_recovery_activation"):
+        for schema in ("uai_persistence", "uai_recovery_fence", "uai_recovery_hold", "uai_recovery_promotion", "uai_recovery_activation", "uai_recovery_v20_release"):
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()[0] is not None:
                 raise RecoveryError("restore target already contains platform or recovery schema")
     # PostgreSQL can retain a transaction-local statistics snapshot, and
