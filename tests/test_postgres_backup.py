@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from platform_core.postgres_backup import backup, restore, PostgresArchiveTools
+from platform_core.postgres_backup import backup, restore, PostgresArchiveTools, _check_isolated_connection
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_recovery_verification import RecoveryManifest
 from platform_core.recovery import RecoveryError
@@ -153,3 +153,46 @@ class ArchiveCommandTests(unittest.TestCase):
                 with self.assertRaises(RecoveryError) as caught:
                     tools.restore(target, root/"dump")
                 self.assertNotIn("secret", str(caught.exception))
+
+
+class IsolationSessionTests(unittest.TestCase):
+    def connection(self, counts, *, owner=True):
+        conn = Mock()
+        conn.info.server_version = 160000
+        responses = iter(counts)
+        def query(statement, params=None):
+            result = Mock()
+            if "pg_catalog.pg_database d" in statement:
+                result.fetchone.return_value = (owner,)
+            elif "pg_catalog.pg_stat_activity" in statement:
+                result.fetchone.return_value = (next(responses),)
+            elif "pg_catalog.pg_stat_clear_snapshot()" not in statement:
+                raise AssertionError("unexpected isolation query")
+            return result
+        conn.execute.side_effect = query
+        return conn
+
+    def test_session_snapshot_refresh_and_bounded_drain(self):
+        conn = self.connection([1, 0])
+        with patch("platform_core.postgres_backup.monotonic", side_effect=[0, 0.1]), patch("platform_core.postgres_backup.sleep") as wait:
+            _check_isolated_connection(conn, 16, require_empty=False)
+        wait.assert_called_once_with(0.05)
+        queries = [call.args[0] for call in conn.execute.call_args_list]
+        self.assertEqual(queries.count("SELECT pg_catalog.pg_stat_clear_snapshot()"), 2)
+        self.assertEqual(sum("pg_catalog.pg_stat_activity" in sql for sql in queries), 2)
+
+    def test_persistent_other_session_denied(self):
+        conn = self.connection([1, 1])
+        with patch("platform_core.postgres_backup.monotonic", side_effect=[0, 0.1, 2.1]), patch("platform_core.postgres_backup.sleep"):
+            with self.assertRaisesRegex(RecoveryError, "restore target has other database sessions"):
+                _check_isolated_connection(conn, 16, require_empty=False)
+        self.assertEqual(sum("pg_catalog.pg_stat_activity" in call.args[0]
+            for call in conn.execute.call_args_list), 2)
+
+    def test_owner_only_gate_remains_immediate(self):
+        conn = self.connection([], owner=False)
+        with patch("platform_core.postgres_backup.sleep") as wait:
+            with self.assertRaisesRegex(RecoveryError, "owner-only"):
+                _check_isolated_connection(conn, 16, require_empty=False)
+        wait.assert_not_called()
+        self.assertEqual(conn.execute.call_count, 1)
