@@ -106,4 +106,6 @@ async def verify_fresh_lifecycle(test,database,dsn,roles,role_dsns,deployment,di
             WHERE tenant_id='t' AND project_id='v19-recovered-supervised-task'""").fetchall(),[(20,4)])
         test.assertEqual(conn.execute("""SELECT count(*) FROM uai_recovery_fence.historical_projects
             WHERE tenant_id='t' AND project_id IN ('v19-recovered-knowledge','v19-recovered-supervised-task')""").fetchone(),(0,))
+    from native_v19_recovered_governance import verify_recovered_governance
+    await verify_recovered_governance(test,database,dsn,guarded,role_dsns,deployment,digest)
     print("Recovered v19 fresh lifecycle: administration, knowledge and retention, supervised execution and FinOps verified")
