@@ -64,4 +64,6 @@ def verify_billing_comparison(test,database,reader,writer,reviewer,worker):
             WHERE tenant_id='t' AND project_id=%s""",(project,)).fetchone(),before)
         test.assertEqual(conn.execute("""SELECT usage_binding FROM uai_persistence.execution_token_usage
             WHERE tenant_id='t' AND project_id=%s""",(project,)).fetchall(),rows)
+    from native_v19_authenticated_invoice_rehearsal import verify_authenticated_import
+    verify_authenticated_import(test,database,reader,writer,reviewer,worker,tariff,invoice,now)
     print("Native v19 billing: synthetic evidence match, incomplete coverage, amount mismatch and restricted read-only access verified")
