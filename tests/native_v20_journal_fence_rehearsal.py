@@ -19,7 +19,7 @@ from platform_core.postgres_v20_durable_import import _sequence
 from platform_core.recovery import RecoveryError
 
 
-def verify_journal_fence(test,target,reference,path,key,*,failed,read_args,endpoint,expected_report):
+def verify_journal_fence(test,target,reference,path,key,*,failed,read_args,endpoint,expected_report,tools):
     op,rev=(Ed25519PrivateKey.generate() for _ in range(2))
     now=datetime.now(timezone.utc)
     approval=BillingUpgradePolicy(target.target,endpoint,"journal-recovery-operator","journal-recovery-reviewer",
@@ -169,3 +169,6 @@ def verify_journal_fence(test,target,reference,path,key,*,failed,read_args,endpo
             conn.execute("REVOKE USAGE ON SCHEMA uai_recovery_hold FROM PUBLIC")
     test.assertEqual(verified,read())
     print("Native v20 fenced journal readback: independent checkpoint, historical signatures, guard and hold drift rejection verified")
+
+    from native_v20_fenced_journal_archive_rehearsal import verify_fenced_journal_archive
+    verify_fenced_journal_archive(test,target,path,key,tools=tools,pins=pins,verified=verified)
