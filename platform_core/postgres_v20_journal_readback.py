@@ -19,7 +19,7 @@ from .postgres_billing_transition_candidate import _verify_import, verify_transi
 from .postgres_billing_upgrade_approval import BillingUpgradePolicy
 from .postgres_knowledge_authorization import _subject
 from .postgres_persistence import PostgresDatabase
-from .postgres_v20_billing_read import verify_dedicated_invoice
+from .postgres_v20_billing_read import _verify_dedicated_invoice
 from .postgres_v20_durable_import import _sequence
 from .postgres_v20_durable_settlement import _prior_row
 from .postgres_v20_import_journal import (
@@ -40,7 +40,7 @@ def _scope(conn,issuer,policy,actor,reviewer):
             raise AccessDenied("human journal review required")
 
 
-def _import_evidence(conn,row,plan,policy,issuer,key,actor,reviewer,settlement,manifest_key,*,root=False):
+def _import_evidence(conn,row,plan,policy,issuer,key,actor,reviewer,settlement,manifest_key,*,root=False,source_database=None):
     _scope(conn,issuer,policy,actor,reviewer)
     if type(key) is not BillingEvidenceKey:
         raise ValueError("independently pinned evidence key required")
@@ -64,15 +64,20 @@ def _import_evidence(conn,row,plan,policy,issuer,key,actor,reviewer,settlement,m
                 plan["tariff_sha256"],plan["invoice_sha256"],plan["tariff_signature_sha256"],
                 plan["invoice_signature_sha256"],plan["tariff_signed_at"],plan["invoice_signed_at"],plan["currency"])):
         raise IntegrityError("historical signed invoice evidence mismatch")
-    result=verify_dedicated_invoice(conn,issuer=issuer,key=key,import_id=ident,settlement_policy=settlement)
+    result=_verify_dedicated_invoice(conn,issuer=issuer,key=key,import_id=ident,settlement_policy=settlement,
+        source_database=source_database)
     if dict(result,disposition="unsettled",approved_micro=0,held_micro=0,settled_usage_count=0)!=json.loads(row[6]):
         raise IntegrityError("historical import summary mismatch")
     return result
 
 
-def _settlement_evidence(conn,row,plan,origin,issuer,key,policy,result):
-    _,_,_,raw,recorded,bindings=verify_transition_evidence(conn,issuer=issuer,key=key,
-        policy=policy,import_id=result["import_receipt_id"])
+def _settlement_evidence(conn,row,plan,origin,issuer,key,policy,result,*,source_database=None):
+    args=dict(issuer=issuer,key=key,policy=policy,import_id=result["import_receipt_id"])
+    if source_database is None:
+        _,_,_,raw,recorded,bindings=verify_transition_evidence(conn,**args)
+    else:
+        from .postgres_billing_transition_candidate import _verify_held_transition_evidence
+        _,_,_,raw,recorded,bindings=_verify_held_transition_evidence(conn,**args,source_database=source_database)
     if (json.loads(raw)["decision"]!=plan["decision"] or list(bindings)!=plan["usage_bindings"]
             or result!=json.loads(row[6])
             or not origin[7]<=_utc(recorded)<=row[7]<=_utc(policy.valid_until)
@@ -84,6 +89,13 @@ def _read(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_se
         root_issuer,root_evidence_key,actor,reviewer,import_pins,settlement_pins,max_rows):
     manifest,approval_keys,initial=_verify_checkpoint(conn,checkpoint,upgrade_policy,manifest_key,
         max_rows,root_import_policy,root_settlement_policy)
+    return _read_evidence(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,
+        root_issuer,root_evidence_key,actor,reviewer,import_pins,settlement_pins,manifest,approval_keys,initial)
+
+
+def _read_evidence(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,
+        root_issuer,root_evidence_key,actor,reviewer,import_pins,settlement_pins,manifest,approval_keys,initial,
+        *,source_database=None):
     old=_read_receipts(conn,"receipt",2,"singleton")[0]
     root=_read_receipts(conn,"settlement_receipt",2,"singleton")[0]
     old_row,old_plan,_,chain=_prior_row(conn,root_import_policy,upgrade_policy,root_issuer,
@@ -101,8 +113,8 @@ def _read(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_se
             or root_issuer.public_key.hex() in approval_keys):
         raise IntegrityError("historical root binding or key independence mismatch")
     root_result=_import_evidence(conn,old,old_plan,root_import_policy,root_issuer,
-        root_evidence_key,actor,reviewer,root_settlement_policy,manifest_key,root=True)
-    _settlement_evidence(conn,root,settled,old,root_issuer,root_evidence_key,root_settlement_policy,root_result)
+        root_evidence_key,actor,reviewer,root_settlement_policy,manifest_key,root=True,source_database=source_database)
+    _settlement_evidence(conn,root,settled,old,root_issuer,root_evidence_key,root_settlement_policy,root_result,source_database=source_database)
     rows=_read_receipts(conn,"operation_journal",129,"ordinal") if checkpoint["ordinal"] else []
     imports={}
     settlements={}
@@ -140,9 +152,9 @@ def _read(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_se
                     or (decision_plan["valid_from"],decision_plan["valid_until"])!=
                         (settlement.valid_from,settlement.valid_until)):
                 raise IntegrityError("historical journal settlement policy mismatch")
-        result=_import_evidence(conn,row,plan,policy,issuer,key,operator,checker,settlement,manifest_key)
+        result=_import_evidence(conn,row,plan,policy,issuer,key,operator,checker,settlement,manifest_key,source_database=source_database)
         if decision_row is not None:
-            _settlement_evidence(conn,decision_row,decision_plan,row,issuer,key,settlement,result)
+            _settlement_evidence(conn,decision_row,decision_plan,row,issuer,key,settlement,result,source_database=source_database)
         results.append(dict(import_ordinal=row[0],settlement_ordinal=decision_row[0] if decision_row else None,
             **result))
     return dict(checkpoint=dict(checkpoint),root=root_result,imports=results,
