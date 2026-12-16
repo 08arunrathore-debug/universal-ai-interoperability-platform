@@ -110,3 +110,7 @@ def verify_durable_settlement(test,database,*,prior,upgrade_policy,manifest_key,
         manifest_key=manifest_key,issuer=issuer,key=key,actor=actor,reviewer=reviewer,
         import_result=import_result,settlement_policy=policy,settlement_result=result)
     print("Native v20 durable settlement: independent signed receipt chain, rollback, approved usage and replay denial verified")
+    from native_v20_import_journal_rehearsal import verify_import_journal
+    verify_import_journal(test,database,prior=prior,upgrade_policy=upgrade_policy,
+        manifest_key=manifest_key,issuer=issuer,key=key,actor=actor,reviewer=reviewer,
+        import_result=import_result,settlement_policy=policy,settlement_result=result)
