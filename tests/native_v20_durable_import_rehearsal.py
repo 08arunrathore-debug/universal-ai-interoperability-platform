@@ -128,3 +128,7 @@ def verify_durable_import(test,database,*,upgrade_policy,manifest_key):
     with test.assertRaises(RecoveryError):
         _snapshot(database,upgrade_policy.endpoint,upgrade_policy,manifest_key,100000)
     print("Native v20 durable import: signed snapshot, atomic receipt, stale authorization denial, committed evidence and legacy archive refusal verified")
+    from native_v20_durable_settlement_rehearsal import verify_durable_settlement
+    verify_durable_settlement(test,database,prior=policy,upgrade_policy=upgrade_policy,
+        manifest_key=manifest_key,issuer=issuer,key=key,actor=actor,reviewer=reviewer,
+        import_result=result,binding=binding,amount=amount)
