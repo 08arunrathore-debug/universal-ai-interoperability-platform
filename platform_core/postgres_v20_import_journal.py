@@ -20,9 +20,9 @@ from .postgres_persistence import LOCK_KEY
 from .postgres_recovery_reconciliation import _ACL, _SCHEMA, _bounded
 from .postgres_v20_billing_read import verify_dedicated_invoice
 from .postgres_v20_billing_write_rehearsal import _Session
-from .postgres_v20_durable_import import _catalog, _sequence, _validate, _window
+from .postgres_v20_durable_import import _catalog, _sequence, _validate, _window, _signatures as _root_import_signatures
 from .postgres_v20_durable_readback import _hash, _receipt_catalog
-from .postgres_v20_durable_settlement import _isolate, _window as _settlement_window
+from .postgres_v20_durable_settlement import _isolate, _window as _settlement_window, _signatures as _root_settlement_signatures
 from .postgres_billing_settlement import SettlementPolicy, _verify_approvals, _usage_id
 from .postgres_v20_offline_archive import _verify_upgrade_receipt
 
@@ -96,7 +96,31 @@ def _read_receipts(conn,table,limit,ordinal):
         FROM uai_billing_v20_write."""+table+" ORDER BY "+ordinal+" LIMIT %s",(limit,)).fetchall()
 
 
-def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows):
+def _validate_root_policies(database,upgrade_policy,root_import_policy,root_settlement_policy):
+    if (type(root_import_policy) is not BillingUpgradePolicy
+            or type(root_settlement_policy) is not SettlementPolicy
+            or root_import_policy.target!=database.target
+            or root_import_policy.endpoint!=upgrade_policy.endpoint
+            or root_settlement_policy.database!=database.target.database):
+        raise ValueError("independently pinned root approval policies required")
+
+
+def _root_keys(old,root,upgrade_policy,root_import_policy,root_settlement_policy):
+    """Reauthenticate historical approval signatures without imposing current expiry."""
+    policies=(upgrade_policy,root_import_policy,root_settlement_policy)
+    keys={key.hex() for p in policies for key in (p.operator_key,p.reviewer_key)}
+    if len(keys)!=6:
+        raise AccessDenied("migration and root approval keys must be independent")
+    for row,policy,verify in ((old,root_import_policy,_root_import_signatures),
+            (root,root_settlement_policy,_root_settlement_signatures)):
+        plan=json.loads(row[2])
+        if plan["policy_sha256"]!=policy.fingerprint():
+            raise IntegrityError("root approval policy mismatch")
+        verify(policy,plan,bytes(row[3]),bytes(row[4]))
+    return keys
+
+
+def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy):
     _isolate(conn,upgrade_policy)
     manifest=capture_candidate_connection(conn,manifest_key,max_rows)
     if manifest.digest!=cp["manifest_sha256"]:
@@ -134,7 +158,7 @@ def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows):
     parent=cp["root_receipt_sha256"]
     source=root[0][5]
     last_sequence=settled["sequence_next"]
-    used_keys={upgrade_policy.operator_key.hex(),upgrade_policy.reviewer_key.hex()}
+    used_keys=_root_keys(old[0],root[0],upgrade_policy,root_import_policy,root_settlement_policy)
     seen={}
     settled_imports=set()
     for index,row in enumerate(rows,1):
@@ -186,18 +210,19 @@ def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows):
     return manifest,used_keys,initial
 
 
-def _verify_checkpoint(conn,cp,upgrade_policy,manifest_key,max_rows):
+def _verify_checkpoint(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy):
     try:
-        return _inventory(conn,cp,upgrade_policy,manifest_key,max_rows)
+        return _inventory(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
     except (ValueError,TypeError,KeyError,AttributeError,RecursionError):
         raise IntegrityError("invalid journal checkpoint evidence") from None
 
 
-def _plan(conn,cp,policy,upgrade_policy,manifest_key,issuer,key,actor,reviewer,tariff,invoice,max_rows):
-    manifest,used_keys,initial=_verify_checkpoint(conn,cp,upgrade_policy,manifest_key,max_rows)
+def _plan(conn,cp,policy,upgrade_policy,manifest_key,issuer,key,actor,reviewer,tariff,invoice,max_rows,
+        root_import_policy,root_settlement_policy):
+    manifest,used_keys,initial=_verify_checkpoint(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
     if cp["ordinal"]>=_MAX_OPERATIONS:
         raise Conflict("offline import journal capacity reached")
-    if {policy.operator_key.hex(),policy.reviewer_key.hex()}&used_keys:
+    if {policy.operator_key.hex(),policy.reviewer_key.hex(),issuer.public_key.hex()}&used_keys:
         raise AccessDenied("journal requires unused independent approval keys")
     now=_window(conn,policy)
     for kind,doc in (("tariff",tariff),("invoice",invoice)):
@@ -229,14 +254,15 @@ def _plan(conn,cp,policy,upgrade_policy,manifest_key,issuer,key,actor,reviewer,t
         currency=report["currency"],invoice_micro=int(report["invoice_evidence_micro"]))
 
 
-def preview_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
+def preview_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,issuer,evidence_key,
         actor,reviewer,tariff,invoice,isolated=False,max_rows=100000):
     _check_checkpoint(checkpoint)
+    _validate_root_policies(database,upgrade_policy,root_import_policy,root_settlement_policy)
     _validate(database,policy,upgrade_policy,manifest_key,issuer,evidence_key,actor,reviewer,
         tariff,invoice,isolated,max_rows)
     with database.transaction(read_only=True) as conn:
-        return _plan(conn,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
-            actor,reviewer,tariff,invoice,max_rows)
+        return _plan(conn,checkpoint,policy,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,issuer,evidence_key,
+            actor,reviewer,tariff,invoice,max_rows,root_import_policy,root_settlement_policy)
 
 
 def _append(conn,policy,plan,op,rev,post,result):
@@ -263,11 +289,12 @@ def _append(conn,policy,plan,op,rev,post,result):
             else _window(conn,policy)))).fetchone()
 
 
-def commit_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
+def commit_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,issuer,evidence_key,
         actor,reviewer,tariff,invoice,plan,operator_signature,reviewer_signature,
         isolated=False,consent=False,max_rows=100000):
     """Append one approved import and return a new independently retainable checkpoint."""
     _check_checkpoint(checkpoint)
+    _validate_root_policies(database,upgrade_policy,root_import_policy,root_settlement_policy)
     _validate(database,policy,upgrade_policy,manifest_key,issuer,evidence_key,actor,reviewer,
         tariff,invoice,isolated,max_rows)
     if consent is not True or type(plan) is not dict:
@@ -279,8 +306,8 @@ def commit_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_k
         if checkpoint["ordinal"]:
             tables+=("uai_billing_v20_write.operation_journal",)
         conn.execute("LOCK TABLE "+", ".join(tables)+" IN ACCESS EXCLUSIVE MODE NOWAIT")
-        approved=_plan(conn,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
-            actor,reviewer,tariff,invoice,max_rows)
+        approved=_plan(conn,checkpoint,policy,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,issuer,evidence_key,
+            actor,reviewer,tariff,invoice,max_rows,root_import_policy,root_settlement_policy)
         if _canonical(approved)!=_canonical(plan):
             raise IntegrityError("approved journal import snapshot changed")
         _verify_signatures(approved,operator_signature,reviewer_signature)
@@ -297,11 +324,11 @@ def commit_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_k
         row=_append(conn,policy,approved,operator_signature,reviewer_signature,post,result)
         next_cp=dict(checkpoint,ordinal=approved["ordinal"],tip_sha256=_receipt_digest(row),
             manifest_sha256=post.digest,catalog_sha256=_receipt_catalog(conn))
-        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows)
+        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
         if verify_dedicated_invoice(conn,issuer=issuer,key=evidence_key,import_id=approved["import_id"])!=result:
             raise IntegrityError("journal import readback mismatch")
     with database.transaction(read_only=True) as conn:
-        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows)
+        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
         if verify_dedicated_invoice(conn,issuer=issuer,key=evidence_key,import_id=approved["import_id"])!=result:
             raise IntegrityError("journal import postcommit mismatch")
     return dict(result,checkpoint=next_cp,approval_sha256=_sha(_canonical(approved)),
