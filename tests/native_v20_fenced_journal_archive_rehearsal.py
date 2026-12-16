@@ -104,4 +104,7 @@ def verify_fenced_journal_archive(test,target,source,original_key,*,tools,pins,v
                 conn.execute("REVOKE USAGE ON SCHEMA uai_recovery_hold FROM PUBLIC")
         from platform_core.postgres_v20_fenced_journal_readback import read_fenced_billing_journal
         test.assertEqual(read_fenced_billing_journal(target,source,original_key,**pins),verified)
+        from native_v20_fenced_journal_restore_rehearsal import verify_fenced_journal_restore
+        verify_fenced_journal_restore(test,target,destination,key,corrupt=corrupt,
+            tools=tools,trust=trust,pins=pins,metadata=metadata)
     print("Native v20 fenced journal archive: authenticated three-schema dump, wrong keys, corruption, nonoverwrite and hold drift verified")
