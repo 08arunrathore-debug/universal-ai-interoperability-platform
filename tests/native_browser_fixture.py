@@ -98,6 +98,28 @@ class Browser:
         return httpx.Response(status, json=json.loads(raw))
 
 
+async def _discover_page(client, port, process):
+    """Poll read-only loopback discovery within the caller's startup deadline.
+
+    DevToolsActivePort can appear before Chromium serves its HTTP endpoint.
+    Only transient connection and timeout errors are retried. HTTP failures,
+    invalid responses, browser exit and the outer deadline remain fatal.
+    """
+    while True:
+        if process.returncode is not None:
+            raise AssertionError("Chromium stopped during page discovery")
+        try:
+            listing = await client.get(f"http://127.0.0.1:{port}/json/list")
+        except (httpx.TimeoutException, httpx.ConnectError):
+            await asyncio.sleep(.1)
+            continue
+        listing.raise_for_status()
+        targets = [x for x in listing.json() if x.get("type") == "page"]
+        if targets:
+            return targets[0]["webSocketDebuggerUrl"]
+        await asyncio.sleep(.05)
+
+
 @asynccontextmanager
 async def browser(root, origin, page):
     from cryptography import x509
@@ -144,16 +166,7 @@ async def browser(root, origin, page):
                         raise AssertionError("Invalid browser debugging port")
                     phase = "DevTools page discovery"
                     async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
-                        while True:
-                            if process.returncode is not None:
-                                raise AssertionError("Chromium stopped during page discovery")
-                            listing = await client.get(f"http://127.0.0.1:{port}/json/list")
-                            listing.raise_for_status()
-                            targets = [x for x in listing.json() if x.get("type") == "page"]
-                            if targets:
-                                break
-                            await asyncio.sleep(.05)
-                    ws = targets[0]["webSocketDebuggerUrl"]
+                        ws = await _discover_page(client, port, process)
                     endpoint = urlsplit(ws)
                     if endpoint.scheme != "ws" or endpoint.hostname != "127.0.0.1" or endpoint.port != port:
                         raise AssertionError("Browser debugger must remain loopback-only")
