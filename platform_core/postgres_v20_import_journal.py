@@ -22,7 +22,8 @@ from .postgres_v20_billing_read import verify_dedicated_invoice
 from .postgres_v20_billing_write_rehearsal import _Session
 from .postgres_v20_durable_import import _catalog, _sequence, _validate, _window
 from .postgres_v20_durable_readback import _hash, _receipt_catalog
-from .postgres_v20_durable_settlement import _isolate
+from .postgres_v20_durable_settlement import _isolate, _window as _settlement_window
+from .postgres_billing_settlement import SettlementPolicy, _verify_approvals, _usage_id
 from .postgres_v20_offline_archive import _verify_upgrade_receipt
 
 _NAMESPACE="uai_billing_v20_write"
@@ -63,7 +64,9 @@ def _receipt_digest(row):
 
 
 def _payload(fingerprint,plan,role):
-    return b"uai-v20-journal-import-v1"+bytes(1)+_canonical(
+    domain={"journal_invoice_import":b"uai-v20-journal-import-v1",
+        "journal_settlement":b"uai-v20-journal-settlement-v1"}[plan["operation"]]
+    return domain+bytes(1)+_canonical(
         dict(policy=fingerprint,role=role,plan=plan))
 
 
@@ -132,28 +135,51 @@ def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows):
     source=root[0][5]
     last_sequence=settled["sequence_next"]
     used_keys={upgrade_policy.operator_key.hex(),upgrade_policy.reviewer_key.hex()}
-    seen=set()
+    seen={}
+    settled_imports=set()
     for index,row in enumerate(rows,1):
         ordinal,digest,raw,op,rev,post,summary,completed=row
         plan=json.loads(raw)
         result=json.loads(summary)
         keys={plan["operator_key"],plan["reviewer_key"]}
-        if (ordinal!=index or plan["ordinal"]!=index or plan["operation"]!="journal_invoice_import"
+        if (ordinal!=index or plan["ordinal"]!=index or plan["operation"] not in ("journal_invoice_import","journal_settlement")
                 or plan["version"]!=1 or plan["parent_receipt_sha256"]!=parent
                 or plan["source_manifest_sha256"]!=source
                 or plan["root_receipt_sha256"]!=cp["root_receipt_sha256"]
                 or _sha(_canonical(plan))!=digest or _canonical(plan).decode("ascii")!=raw
                 or _canonical(result).decode("ascii")!=summary
-                or (result["import_receipt_id"],result["comparison_sha256"],result["invoice_micro"],
-                    result["disposition"])!=(plan["import_id"],plan["comparison_sha256"],plan["invoice_micro"],"unsettled")
-                or plan["import_id"] in seen or not _hash(post)
+                or not _hash(post)
                 or len(keys)!=2 or keys&used_keys or not all(_hash(k) for k in keys)
                 or type(plan["sequence_next"]) is not int or plan["sequence_next"]<=last_sequence
                 or not _utc(plan["valid_from"])<=completed<=_utc(plan["valid_until"])):
             raise IntegrityError("invalid journal entry or parent link")
         _verify_signatures(plan,bytes(op),bytes(rev))
+        ident=plan["import_id"]
+        if plan["operation"]=="journal_invoice_import":
+            if (ident in seen or (result["import_receipt_id"],result["comparison_sha256"],result["invoice_micro"],
+                    result["disposition"])!=(ident,plan["comparison_sha256"],plan["invoice_micro"],"unsettled")):
+                raise IntegrityError("invalid journal import summary")
+            seen[ident]=(_receipt_digest(row),plan,result)
+        else:
+            if ident not in seen or ident in settled_imports:
+                raise IntegrityError("unknown or duplicate journal settlement")
+            origin,import_plan,import_result=seen[ident]
+            decision=plan["decision"]
+            bindings=plan["usage_bindings"]
+            if (plan["import_receipt_sha256"]!=origin
+                    or (plan["tenant_id"],plan["project_id"],plan["issuer_policy_sha256"],plan["key_id"],plan["key_commitment"])!=
+                    tuple(import_plan[k] for k in ("tenant_id","project_id","issuer_policy_sha256","key_id","key_commitment"))
+                    or decision["import_receipt_id"]!=ident or decision["policy_sha256"]!=plan["policy_sha256"]
+                    or type(bindings) is not list or len(bindings)>1000 or bindings!=sorted(set(bindings))
+                    or not all(_hash(b) for b in bindings)
+                    or (decision["disposition"] not in ("approved","disputed"))
+                    or (decision["disposition"]=="disputed" and bindings)
+                    or dict(result,disposition="unsettled",approved_micro=0,held_micro=0,settled_usage_count=0)!=import_result
+                    or (result["disposition"],result["approved_micro"],result["held_micro"],result["settled_usage_count"])!=
+                    (decision["disposition"],int(decision["approved_micro"]),int(decision["held_micro"]),len(bindings))):
+                raise IntegrityError("invalid journal settlement summary or import link")
+            settled_imports.add(ident)
         used_keys.update(keys)
-        seen.add(plan["import_id"])
         parent,source,last_sequence=_receipt_digest(row),post,plan["sequence_next"]
     if parent!=cp["tip_sha256"] or source!=manifest.digest or _sequence(conn)<=last_sequence:
         raise IntegrityError("journal tip or sequence differs from checkpoint")
@@ -233,7 +259,8 @@ def _append(conn,policy,plan,op,rev,post,result):
         RETURNING ordinal,approval_sha256,approval_json,operator_signature,reviewer_signature,
         post_manifest_sha256,result_json,completed_at""",
         (plan["ordinal"],_sha(raw),raw.decode("ascii"),op,rev,post.digest,
-         _canonical(result).decode("ascii"),_window(conn,policy))).fetchone()
+         _canonical(result).decode("ascii"),(_settlement_window(conn,policy) if type(policy) is SettlementPolicy
+            else _window(conn,policy)))).fetchone()
 
 
 def commit_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
