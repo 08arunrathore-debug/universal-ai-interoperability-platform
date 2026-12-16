@@ -2,6 +2,10 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest.mock import patch
+from time import monotonic, sleep
+import os
+
+import psycopg
 
 from psycopg.conninfo import conninfo_to_dict
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -13,6 +17,29 @@ from platform_core.postgres_v19_promotion import prepare_runtime_grants
 from platform_core.postgres_v19_fenced_archive import _backup_candidate
 from platform_core.recovery import RecoveryError
 from test_postgres_v19_promotion import signed_policy
+
+
+def _await_promotion_isolation(control_dsn,target):
+    """Wait for all backends to leave the disposable target before promotion.
+
+    Observe from the separate CI control database, without creating a
+    target session or terminating any backend. The production isolation
+    gate still independently requires zero other sessions in its transaction.
+    """
+    if (os.environ.get("GITHUB_ACTIONS")!="true" or target!="uai_ci_v19_fenced"
+            or conninfo_to_dict(control_dsn).get("dbname")!="uai_ci_test"):
+        raise AssertionError("disposable promotion fixture only")
+    with psycopg.connect(control_dsn,autocommit=True) as observer:
+        deadline=monotonic()+15
+        while True:
+            observer.execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+            rows=observer.execute("""SELECT backend_type,state FROM pg_catalog.pg_stat_activity
+                WHERE datname=%s""",(target,)).fetchall()
+            if not rows:
+                return
+            if monotonic()>=deadline:
+                raise AssertionError("promotion fixture did not become isolated: "+repr(rows))
+            sleep(.05)
 
 
 def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns,prepared_restore,reference,prior):
@@ -28,6 +55,7 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns,prepared_
             "management-dashboard","membership-admin","organization","policy-admin","policy-expansion","project-admin","promotion")),now,keys=keys)
 
     def prepare(policy=policy,approvals=approvals,key=key):
+        _await_promotion_isolation(dsn,database.target.database)
         return prepare_runtime_grants(database,policy,approvals,key,now=now,
             isolated=True,consent=True)
 
