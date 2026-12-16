@@ -803,3 +803,28 @@ hold ACL drift. It preserves all holds and grants no runtime or payment
 authority. Authenticated archival and subsequent restore of the fenced
 journal are separate pending tasks. Earlier fencing results without this
 independently retained checkpoint are not retroactively certified.
+
+## Authenticated three-schema archive of the fenced billing journal
+
+UAIPPG09 uses a separate derived encryption key and strictly validated
+metadata to bind the independently retained original journal and committed
+fence checkpoints, original authenticated archive metadata, both historical
+policy fingerprints, signed recovery approval, verified readback and audit
+sequence. The trusted fixed pg_dump command captures the platform, billing
+write receipt and recovery fence schemas with vector dependencies and no
+source ownership, runtime ACLs or tablespaces. The hold schema is deliberately
+excluded: any subsequent restore must establish its own committed hold
+before invoking pg_restore. Independently verified readback and authenticated
+original metadata must match before and after the dump. The operator must
+keep the writers fenced throughout. Temporary plaintext is private and the
+encrypted file is published atomically without overwriting an existing file.
+
+Disposable acceptance exercises actual three-schema archive contents,
+missing consent, incorrect keys and checkpoints, corruption, nonoverwrite,
+and a source hold ACL change during backup. Authentication is evidence only;
+it does not authorize a restore, release, runtime connection or payment.
+The original UAIPPG08 archive, its key and independently retained trust
+remain required. The archive commitment binds original authenticated metadata,
+not the original ciphertext bytes. Independent restoration into a new held
+target, ACL reconstruction, verification of historical source identity and
+subsequent recovery authorization remain separate pending operations.
