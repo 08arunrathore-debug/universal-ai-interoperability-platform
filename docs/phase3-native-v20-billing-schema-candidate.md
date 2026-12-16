@@ -744,3 +744,36 @@ by the archive/checkpoint rather than independently migrated reference DDL.
 Pre-migration invoices outside the journal are not independently decrypted.
 No hold removal, new grants, payment or runtime activation is authorized.
 A new independently signed recovery fencing operation remains pending.
+
+## Independently signed historical fencing of the held billing journal
+
+A fresh recovery policy binds two independent Ed25519 approval keys and
+external evidence attestations to the exact reconciled held target,
+original migration policy, reference identity and retained journal checkpoint.
+Recovery signing keys must differ from every pinned historical migration,
+root and journal approval key and issuer key. The signature domain is
+specific to held journal fencing, not ordinary recovery or billing writes.
+A fresh independent reconciliation precedes approval comparison. Under
+fixed platform and journal table locks, the exact restored manifest,
+receipt chain, catalog, ACL and audit sequence are rechecked before the
+atomic quarantine and historical guard installation. All historical project
+memberships are removed, policies deny access, execution configuration is
+disabled, and unfinished approval states are cancelled using the existing
+quarantine semantics. Billing records, measured usage and original journal
+receipts are preserved exactly. A separately signed recovery receipt and
+postcommit manifest/sequence are verified in a fresh owner connection.
+The original recovery hold is deliberately retained, including after success.
+
+Disposable PostgreSQL acceptance covers invalid signatures, tampered plans,
+expired approvals, historical key reuse, injected rollback on a separate
+held target, stale approval denial, preserved billing evidence, permanent
+project write/truncate barriers and no runtime CONNECT. An aborted
+quarantine can advance the nontransactional audit sequence; do not reset it
+or retry the old authorization. External host fencing, effects reconciliation
+and credential rotation are attestations, not actions performed by this code.
+The receipt sidecar remains owner-only and checkpoint-verified; the scoped
+historical guards apply to platform tables, not the receipt sidecar. No
+production activation, payment, new project grants or hold removal occurs.
+Independent post-fence historical verification, fenced journal archival and
+subsequent recovery remain separate work. Original pre-migration invoices
+outside the root and journal are not independently decrypted by this path.

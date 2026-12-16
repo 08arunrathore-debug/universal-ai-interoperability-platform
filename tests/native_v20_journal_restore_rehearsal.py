@@ -16,7 +16,7 @@ from platform_core.recovery import RecoveryError
 def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key,tools,metadata,read_args):
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
     test.assertEqual(source.target.database,"uai_ci_v19_reference")
-    names=("uai_ci_v20_journal_held","uai_ci_v20_journal_failed","uai_ci_v20_journal_reference")
+    names=("uai_ci_v20_journal_held","uai_ci_v20_journal_failed","uai_ci_v20_journal_reference","uai_ci_v20_journal_fence_failed")
     with psycopg.connect(tools.control_dsn,autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -24,7 +24,7 @@ def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key
     def clone(name):
         return PostgresDatabase(PostgresTarget(name,source.target.role),
             lambda: _fixture_connect(tools.control_dsn,name))
-    held,failed,reference=map(clone,names)
+    held,failed,reference,fence_failed=map(clone,names)
     endpoint=policy.endpoint
     args=dict(endpoint=endpoint,checkpoint=checkpoint,upgrade_policy=policy,manifest_key=manifest_key,
         tools=tools,isolated=True,consent=True)
@@ -154,3 +154,8 @@ def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key
             conn.execute("REVOKE SELECT ON uai_billing_v20_write.operation_journal FROM PUBLIC")
     test.assertEqual(report,reconcile())
     print("Native v20 held journal reconciliation: independent migrated reference, original signed evidence, hold and ACL denial verified")
+
+    restore(fence_failed)
+    from native_v20_journal_fence_rehearsal import verify_journal_fence
+    verify_journal_fence(test,held,reference,path,key,failed=fence_failed,
+        read_args=read_args,endpoint=endpoint,expected_report=report)
