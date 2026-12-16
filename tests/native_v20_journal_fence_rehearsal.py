@@ -114,3 +114,58 @@ def verify_journal_fence(test,target,reference,path,key,*,failed,read_args,endpo
     with test.assertRaises(RecoveryError):
         fence()
     print("Native v20 held journal fence: independent signatures, retained hold, rollback, preserved billing and historical mutation denial verified")
+
+    from platform_core.postgres_v20_fenced_journal_readback import read_fenced_billing_journal
+    cp=result["fence_checkpoint"]
+    pins=dict(policy=policy,checkpoint=read_args["checkpoint"],fence_checkpoint=cp,
+        upgrade_policy=read_args["upgrade_policy"],manifest_key=manifest_key,isolated=True,consent=True)
+    def read(**changes):
+        return read_fenced_billing_journal(target,path,key,**dict(pins,**changes))
+    verified=read()
+    test.assertTrue(verified["verified"])
+    test.assertTrue(verified["held"])
+    test.assertFalse(verified["release_authorized"])
+    test.assertFalse(verified["runtime_activated"])
+    test.assertEqual(verified["checkpoint"],cp)
+    test.assertEqual(verified,read())
+    with test.assertRaises(AccessDenied):
+        read(consent=False)
+    with test.assertRaises(ValueError):
+        read(fence_checkpoint={})
+    for field in ("manifest_sha256","approval_sha256","preserved_sha256","fence_sha256",
+            "fence_acl_sha256","hold_acl_sha256","journal_checkpoint_sha256"):
+        with test.assertRaises(RecoveryError):
+            read(fence_checkpoint=dict(cp,**{field:"0"*64}))
+    with test.assertRaises(RecoveryError):
+        read(fence_checkpoint=dict(cp,sequence_next=cp["sequence_next"]+1))
+    with test.assertRaises(RecoveryError):
+        read(manifest_key=b"x"*32)
+    with test.assertRaises(RecoveryError):
+        read(policy=replace(policy,evidence=replace(policy.evidence,old_hosts_fenced="a"*64)))
+    # Receipt and guard alterations are detectable despite intact platform rows.
+    with target.transaction() as conn:
+        conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports DISABLE TRIGGER recovery_guard_row")
+    try:
+        with test.assertRaises(RecoveryError):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ENABLE ALWAYS TRIGGER recovery_guard_row")
+    with target.transaction() as conn:
+        conn.execute("UPDATE uai_recovery_fence.release_receipt SET reviewer_signature=%s",(b"x"*64,))
+    try:
+        with test.assertRaises(RecoveryError):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("UPDATE uai_recovery_fence.release_receipt SET reviewer_signature=%s",(sig["reviewer_signature"],))
+    with target.transaction() as conn:
+        conn.execute("GRANT USAGE ON SCHEMA uai_recovery_hold TO PUBLIC")
+    try:
+        with test.assertRaises(RecoveryError):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("REVOKE USAGE ON SCHEMA uai_recovery_hold FROM PUBLIC")
+    test.assertEqual(verified,read())
+    print("Native v20 fenced journal readback: independent checkpoint, historical signatures, guard and hold drift rejection verified")
