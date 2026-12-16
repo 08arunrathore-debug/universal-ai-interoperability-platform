@@ -70,8 +70,13 @@ def verify_second_journal_release(test,target,reference,source,key,*,failed,trus
     with reference.transaction() as conn:
         conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ADD CONSTRAINT unexpected CHECK (true)")
     try:
-        with test.assertRaises(RecoveryError):
+        # Reference drift changes the signed plan before any release write.
+        with test.assertRaisesRegex(IntegrityError,"approved second journal recovery snapshot changed"):
             release()
+        with target.transaction(read_only=True) as conn:
+            _verify_hold(conn)
+            test.assertEqual(snapshot(conn),before)
+            test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_recovery_v20_release')").fetchone(),(None,))
     finally:
         with reference.transaction() as conn:
             conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports DROP CONSTRAINT unexpected")
