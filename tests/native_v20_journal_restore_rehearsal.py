@@ -76,10 +76,18 @@ def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key
         restore(tools=rejected)
     rejected.restore.assert_not_called()
     with held.transaction() as conn:
+        original=conn.execute("SELECT result_json FROM uai_billing_v20_write.operation_journal WHERE ordinal=1").fetchone()[0]
         conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=1",
             ('{"changed":true}',))
+    try:
+        with held.transaction(read_only=True) as conn:
+            with test.assertRaises(RecoveryError):
+                _restored_snapshot(conn,endpoint,metadata,checkpoint,policy,manifest_key,100000)
+            _verify_hold(conn)
+    finally:
+        with held.transaction() as conn:
+            conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=1",(original,))
     with held.transaction(read_only=True) as conn:
-        with test.assertRaises(RecoveryError):
-            _restored_snapshot(conn,endpoint,metadata,checkpoint,policy,manifest_key,100000)
-        _verify_hold(conn)
+        test.assertEqual(_restored_snapshot(conn,endpoint,metadata,checkpoint,policy,manifest_key,100000),
+            result["restored_acl_digest"])
     print("Native v20 journal restore: authenticated physical state, committed hold, replay and drift denial, grant stripping verified")
