@@ -668,3 +668,28 @@ the root and journal, not independently decrypted pre-migration imports
 outside that chain. Full historical issuer enforcement at write time,
 new-state archive/recovery and production runtime activation remain pending.
 No payment, new grant, mutation or recovery release is authorized.
+
+## Authenticated complete billing journal archive
+
+The UAIPPG08 format uses a separate AES-GCM encryption domain and a
+fixed physical dump of both uai_persistence and uai_billing_v20_write,
+including extension dependencies. The owner-only source is independently
+verified before and after the dump with exact historical trust pins and
+current authorized reviewers. Authenticated metadata binds the original
+migration policy, independently retained journal checkpoint, verified
+readback, platform manifest/catalog, source ACLs and safe audit sequence.
+Writers must remain externally fenced throughout; before/after comparison
+is not proof of continuous fencing. The CLI connection configuration must
+independently identify the same trusted source. Old privileges are omitted
+from the dump; the source ACL digest is evidence, not restore authority.
+
+The backup is private and published without overwrite. Archive inspection
+authenticates the entire ciphertext and checks the retained checkpoint and
+original policy without invoking a restore tool. Disposable acceptance
+checks actual pg_dump table-of-contents entries, incorrect keys, corrupt
+ciphertext, stale checkpoints, nonoverwrite and intervening receipt drift.
+This step does not restore a target. A held, grant-free restore with
+independent catalog/ACL reconciliation and historical database identity
+verification remains a separate task; no runtime or recovery authority
+is transferred. Pre-migration invoices outside the journal are not
+independently decrypted by the archive verifier.
