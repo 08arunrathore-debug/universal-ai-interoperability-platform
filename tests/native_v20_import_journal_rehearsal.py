@@ -41,11 +41,11 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
     issuer=replace(issuer,public_key=signer.public_key().public_bytes_raw(),
         valid_from=start,valid_until=end)
     key=BillingEvidenceKey("journal-fixture",os.urandom(32))
-    def signed(kind,doc):
+    def signed(kind,doc,scope=issuer):
         raw=json.dumps(doc,sort_keys=True,separators=(",",":")).encode()
         value=SignedBillingEvidence(raw,now.isoformat(),b"x"*64)
         return replace(value,signature=signer.sign(billing_evidence_payload(
-            issuer,kind,value.digest(),signed_at=value.signed_at)))
+            scope,kind,value.digest(),signed_at=value.signed_at)))
     tariff=signed("tariff",json.loads(tariff.raw))
     template=json.loads(invoice.raw)
     def operation(cp,index):
@@ -149,3 +149,40 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
         issuer=issuer,key=key,actor=actor,reviewer=reviewer,imports=((first,policy),(second,policy2)))
     preview4,_,_,_=operation(settled,4)
     test.assertEqual(preview4()["parent_receipt_sha256"],settled["tip_sha256"])
+
+    # Use a separate genuine measured execution generated before the
+    # migration. No historical usage or settled marker is removed.
+    project="native-journal-approved"
+    with database.transaction(read_only=True) as conn:
+        rows=conn.execute("""SELECT usage_binding,model,model_digest,prompt_tokens,completion_tokens
+            FROM uai_persistence.execution_token_usage WHERE tenant_id=%s AND project_id=%s""",
+            (issuer.tenant_id,project)).fetchall()
+        test.assertEqual(len(rows),1)
+        binding,model,digest,prompt,completion=rows[0]
+        test.assertEqual(conn.execute("""SELECT count(*) FROM uai_persistence.execution_outcomes
+            WHERE tenant_id=%s AND project_id=%s""",(issuer.tenant_id,project)).fetchone(),(1,))
+        test.assertIsNone(conn.execute("SELECT 1 FROM uai_persistence.billing_settled_usage WHERE usage_binding=%s",
+            (binding,)).fetchone())
+    positive_issuer=replace(issuer,project_id=project)
+    amount=prompt*2+completion*5
+    header=dict(version=1,tenant_id=issuer.tenant_id,project_id=project,
+        provider=positive_issuer.provider,account=positive_issuer.account,currency=positive_issuer.currency,
+        period_start=(now-timedelta(days=1)).isoformat(),period_end=now.isoformat())
+    positive_tariff=signed("tariff",dict(header,source_id="journal-approved-tariff",rates=[
+        dict(model=model,model_digest=digest,prompt_micro_per_million=2000000,
+            completion_micro_per_million=5000000)]),positive_issuer)
+    def positive_import(cp,index):
+        p,c,policy,_=operation(cp,index)
+        invoice=signed("invoice",dict(header,source_id="journal-approved-"+str(index),lines=[
+            dict(line_id="measured",usage_binding=binding,prompt_tokens=prompt,
+                completion_tokens=completion,amount_micro=amount)]),positive_issuer)
+        overrides=dict(issuer=positive_issuer,tariff=positive_tariff,invoice=invoice)
+        return c(p(**overrides),**overrides),policy
+    approved_import,approved_policy=positive_import(settled,5)
+    overlap,overlap_policy=positive_import(approved_import["checkpoint"],6)
+    from native_v20_settlement_journal_rehearsal import verify_approved_journal_settlement
+    verify_approved_journal_settlement(test,database,checkpoint=overlap["checkpoint"],
+        root_import_policy=prior,root_settlement_policy=settlement_policy,
+        upgrade_policy=upgrade_policy,manifest_key=manifest_key,issuer=positive_issuer,
+        key=key,actor=actor,reviewer=reviewer,entry=approved_import,import_policy=approved_policy,
+        overlap=overlap,overlap_policy=overlap_policy,binding=binding,amount=amount)
