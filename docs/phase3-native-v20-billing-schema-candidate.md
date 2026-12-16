@@ -624,3 +624,21 @@ independence from every historical issuer key, which is not explicitly
 recorded in older journal plans. Complete historical issuer trust inventory,
 positive approved journal settlement acceptance, standalone readback and
 archive/recovery remain pending. No new privileges or payment authority.
+
+## Positive approved journal settlement acceptance
+
+The disposable v19 native task HTTP fixture now executes a separate
+`native-journal-approved` project through the normal consent, claim,
+dispatch and measured-usage path before the signed v20 migration. The
+new scope remains unconsumed through migration, archive/recovery drills
+and the settled journal root. Two independently approved journal imports
+cover the same closed period and genuinely measured execution. A positive
+journal settlement must record the exact approved microunits and one
+usage marker, preserve earlier receipts and measured usage, and verify
+its checkpoint in a fresh owner-only transaction. An injected failure
+after append must roll back the decision, marker, audit and journal rows;
+sequence gaps require a new signed approval. The second invoice remains
+unsettled, and approval of it or replay of the first is rejected. This
+extends disposable acceptance, not runtime activation or payment authority.
+Historical issuer trust inventory, standalone journal readback and journal
+archive/recovery remain pending.
