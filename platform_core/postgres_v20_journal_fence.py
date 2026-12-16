@@ -103,9 +103,22 @@ def _fence_checkpoint(conn,plan,post,post_sequence,preserved,key,max_rows):
         fence_acl_sha256=acl,hold_acl_sha256=hold_acl)
 
 
-def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows):
+def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows,*,restored_endpoint=None):
     report=plan["reconciliation"]
-    policy.approval.endpoint.check(conn)
+    if restored_endpoint is None:
+        policy.approval.endpoint.check(conn)
+        if conn.execute("SELECT pg_catalog.current_database()").fetchone()!=(policy.approval.target.database,):
+            raise RecoveryError("original fenced journal database required")
+    else:
+        from .native_deployment import NativeEndpoint
+        if (type(restored_endpoint) is not NativeEndpoint
+                or conn.execute("SELECT pg_catalog.current_database()").fetchone()[0] in
+                    (report["source"],report["target"],report["reference"])):
+            raise RecoveryError("distinct trusted restored fenced journal required")
+        restored_endpoint.check(conn)
+    for schema in ("uai_recovery_promotion","uai_recovery_activation","uai_recovery_v20_release"):
+        if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
+            raise RecoveryError("unexpected fenced journal activation authority")
     _check_isolated_connection(conn,report["server_major"],require_empty=False)
     _verify_hold(conn)
     if conn.execute("SELECT session_user=current_user").fetchone()!=(True,):
