@@ -1,5 +1,6 @@
 """Disposable PostgreSQL held journal restoration acceptance."""
 import os
+from dataclasses import replace
 from unittest.mock import Mock
 
 import psycopg
@@ -7,15 +8,15 @@ from psycopg import sql
 
 from native_v19_backup_rehearsal import _fixture_connect
 from platform_core.postgres_fence_backup import _verify_hold, _hold_present
-from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget, SchemaMigrator
 from platform_core.postgres_v20_journal_restore import restore_billing_journal, _restored_snapshot
 from platform_core.recovery import RecoveryError
 
 
-def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key,tools,metadata):
+def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key,tools,metadata,read_args):
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
     test.assertEqual(source.target.database,"uai_ci_v19_reference")
-    names=("uai_ci_v20_journal_held","uai_ci_v20_journal_failed")
+    names=("uai_ci_v20_journal_held","uai_ci_v20_journal_failed","uai_ci_v20_journal_reference")
     with psycopg.connect(tools.control_dsn,autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -23,7 +24,7 @@ def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key
     def clone(name):
         return PostgresDatabase(PostgresTarget(name,source.target.role),
             lambda: _fixture_connect(tools.control_dsn,name))
-    held,failed=map(clone,names)
+    held,failed,reference=map(clone,names)
     endpoint=policy.endpoint
     args=dict(endpoint=endpoint,checkpoint=checkpoint,upgrade_policy=policy,manifest_key=manifest_key,
         tools=tools,isolated=True,consent=True)
@@ -91,3 +92,65 @@ def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key
         test.assertEqual(_restored_snapshot(conn,endpoint,metadata,checkpoint,policy,manifest_key,100000),
             result["restored_acl_digest"])
     print("Native v20 journal restore: authenticated physical state, committed hold, replay and drift denial, grant stripping verified")
+
+    from platform_core.postgres_billing_schema_candidate import CANDIDATE
+    from platform_core.postgres_v20_journal_reconciliation import reconcile_billing_journal
+    from platform_core.postgres_v20_journal_readback import read_billing_journal
+    from platform_core.postgres_billing_transition_candidate import verify_transition_evidence
+    from platform_core.context_store import IntegrityError,AccessDenied
+    SchemaMigrator(reference,target_version=19).migrate(expected_version=0,execute=True)
+    with reference.transaction() as conn:
+        for statement in CANDIDATE.statements:
+            conn.execute(statement)
+        conn.execute("INSERT INTO uai_persistence.schema_migrations(version,digest) VALUES (%s,%s)",
+            (CANDIDATE.version,CANDIDATE.digest))
+    trust=dict(read_args,endpoint=endpoint,reference_endpoint=endpoint)
+    def reconcile(**changes):
+        return reconcile_billing_journal(held,reference,path,key,**dict(trust,**changes))
+    report=reconcile()
+    test.assertEqual(report,reconcile())
+    test.assertTrue(report["reconciled"])
+    test.assertTrue(report["held"])
+    test.assertFalse(report["release_authorized"])
+    test.assertFalse(report["runtime_activated"])
+    test.assertEqual(report["readback_digest"],metadata["readback_digest"])
+    test.assertEqual(report["verified_operations"],checkpoint["ordinal"])
+    test.assertEqual(report["restored_acl_digest"],result["restored_acl_digest"])
+    with test.assertRaises(AccessDenied):
+        reconcile(consent=False)
+    with test.assertRaises(ValueError):
+        reconcile_billing_journal(held,held,path,key,**trust)
+    with test.assertRaises(RecoveryError):
+        reconcile(root_evidence_key=replace(read_args["root_evidence_key"],key=b"x"*32))
+    with test.assertRaises(RecoveryError):
+        reconcile(reviewer=read_args["actor"])
+    with test.assertRaises(ValueError):
+        read_billing_journal(held,**read_args)
+    # Ordinary settlement verification must still reject the historical name
+    # on the new target. Only the private held reconciliation path may read it.
+    with held.transaction(read_only=True) as conn:
+        ident=conn.execute("SELECT approval_json FROM uai_billing_v20_write.receipt").fetchone()[0]
+        import json
+        with test.assertRaises(IntegrityError):
+            verify_transition_evidence(conn,issuer=read_args["root_issuer"],
+                key=read_args["root_evidence_key"],policy=read_args["root_settlement_policy"],
+                import_id=json.loads(ident)["import_id"])
+        _verify_hold(conn)
+    with reference.transaction() as conn:
+        conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ADD CONSTRAINT unexpected CHECK (true)")
+    try:
+        with test.assertRaises(RecoveryError):
+            reconcile()
+    finally:
+        with reference.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports DROP CONSTRAINT unexpected")
+    with held.transaction() as conn:
+        conn.execute("GRANT SELECT ON uai_billing_v20_write.operation_journal TO PUBLIC")
+    try:
+        with test.assertRaises(RecoveryError):
+            reconcile()
+    finally:
+        with held.transaction() as conn:
+            conn.execute("REVOKE SELECT ON uai_billing_v20_write.operation_journal FROM PUBLIC")
+    test.assertEqual(report,reconcile())
+    print("Native v20 held journal reconciliation: independent migrated reference, original signed evidence, hold and ACL denial verified")
