@@ -99,4 +99,7 @@ def verify_journal_archive(test,database,*,read_args,verified,tools):
             with database.transaction() as conn:
                 conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=1",(summary,))
         test.assertEqual(read_billing_journal(database,**read_args),verified)
+        from native_v20_journal_restore_rehearsal import verify_journal_restore
+        verify_journal_restore(test,database,path,key,checkpoint=checkpoint,policy=policy,
+            manifest_key=read_args["manifest_key"],tools=tools,metadata=metadata)
     print("Native v20 journal archive: actual two-schema dump, authenticated checkpoint, wrong key, tamper, nonoverwrite and source drift verified")

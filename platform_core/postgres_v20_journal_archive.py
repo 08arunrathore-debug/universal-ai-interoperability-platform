@@ -70,6 +70,13 @@ def backup_billing_journal(database,destination,key,*,checkpoint,upgrade_policy,
         raise RecoveryError("v20 journal backup rejected or publication outcome unknown") from None
 
 
+def _verify_metadata(meta,checkpoint,upgrade_policy):
+    if (meta["source"]!=upgrade_policy.target.database or meta["digest"]!=checkpoint["manifest_sha256"]
+            or meta["checkpoint_digest"]!=_sha(_canonical(checkpoint))
+            or meta["upgrade_policy_digest"]!=upgrade_policy.fingerprint()):
+        raise RecoveryError("v20 journal archive checkpoint mismatch")
+
+
 def authenticate_journal_archive(source,key,*,checkpoint,upgrade_policy):
     """Authenticate archive bytes and external checkpoint without invoking tools.
 
@@ -87,10 +94,7 @@ def authenticate_journal_archive(source,key,*,checkpoint,upgrade_policy):
             plain=_private_file(Path(tmp)/"plain")
             archive=_private_file(Path(tmp)/"archive")
             meta=_open_archive(source,plain,archive,_archive_key(key),magic=_MAGIC_V8)
-        if (meta["source"]!=upgrade_policy.target.database or meta["digest"]!=checkpoint["manifest_sha256"]
-                or meta["checkpoint_digest"]!=_sha(_canonical(checkpoint))
-                or meta["upgrade_policy_digest"]!=upgrade_policy.fingerprint()):
-            raise RecoveryError("v20 journal archive checkpoint mismatch")
+        _verify_metadata(meta,checkpoint,upgrade_policy)
         return dict(meta,authenticated=True,restore_authorized=False,runtime_activated=False)
     except RecoveryError:
         raise
