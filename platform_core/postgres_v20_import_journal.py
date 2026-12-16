@@ -169,7 +169,7 @@ def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows):
             if (plan["import_receipt_sha256"]!=origin
                     or (plan["tenant_id"],plan["project_id"],plan["issuer_policy_sha256"],plan["key_id"],plan["key_commitment"])!=
                     tuple(import_plan[k] for k in ("tenant_id","project_id","issuer_policy_sha256","key_id","key_commitment"))
-                    or decision["import_receipt_id"]!=ident or decision["policy_sha256"]!=plan["policy_sha256"]
+                    or decision["import_receipt_id"]!=ident or decision["settlement_policy_sha256"]!=plan["policy_sha256"]
                     or type(bindings) is not list or len(bindings)>1000 or bindings!=sorted(set(bindings))
                     or not all(_hash(b) for b in bindings)
                     or (decision["disposition"] not in ("approved","disputed"))
