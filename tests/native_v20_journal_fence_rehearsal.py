@@ -171,4 +171,4 @@ def verify_journal_fence(test,target,reference,path,key,*,failed,read_args,endpo
     print("Native v20 fenced journal readback: independent checkpoint, historical signatures, guard and hold drift rejection verified")
 
     from native_v20_fenced_journal_archive_rehearsal import verify_fenced_journal_archive
-    verify_fenced_journal_archive(test,target,path,key,tools=tools,pins=pins,verified=verified)
+    verify_fenced_journal_archive(test,target,path,key,tools=tools,pins=pins,verified=verified,reference=reference,read_args=read_args)
