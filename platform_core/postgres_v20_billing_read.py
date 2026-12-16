@@ -29,6 +29,11 @@ def _match(conn,sql,params,expected,label):
 
 
 def verify_dedicated_invoice(conn,*,issuer,key,import_id,settlement_policy=None):
+    return _verify_dedicated_invoice(conn,issuer=issuer,key=key,import_id=import_id,
+        settlement_policy=settlement_policy)
+
+
+def _verify_dedicated_invoice(conn,*,issuer,key,import_id,settlement_policy=None,source_database=None):
     """Internal scoped projection verifier in the caller's authorized snapshot."""
     if type(issuer) is not BillingIssuerPolicy or type(key) is not BillingEvidenceKey:
         raise ValueError("explicit pinned issuer and evidence key required")
@@ -41,8 +46,14 @@ def verify_dedicated_invoice(conn,*,issuer,key,import_id,settlement_policy=None)
     else:
         if type(settlement_policy) is not SettlementPolicy:
             raise ValueError("explicit pinned settlement policy required")
-        report,envelope,retained,raw,recorded,bindings=verify_transition_evidence(
-            conn,issuer=issuer,key=key,policy=settlement_policy,import_id=import_id)
+        if source_database is None:
+            report,envelope,retained,raw,recorded,bindings=verify_transition_evidence(
+                conn,issuer=issuer,key=key,policy=settlement_policy,import_id=import_id)
+        else:
+            from .postgres_billing_transition_candidate import _verify_held_transition_evidence
+            report,envelope,retained,raw,recorded,bindings=_verify_held_transition_evidence(
+                conn,issuer=issuer,key=key,policy=settlement_policy,import_id=import_id,
+                source_database=source_database)
     digest=report["import_receipt_sha256"]
     _match(conn,"""SELECT receipt_sha256,provider,account,source_id,currency,
         issuer_policy_sha256,tariff_sha256,invoice_sha256,comparison_sha256,
