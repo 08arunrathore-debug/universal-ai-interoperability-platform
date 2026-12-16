@@ -828,3 +828,29 @@ remain required. The archive commitment binds original authenticated metadata,
 not the original ciphertext bytes. Independent restoration into a new held
 target, ACL reconstruction, verification of historical source identity and
 subsequent recovery authorization remain separate pending operations.
+
+## Second held restoration of the authenticated fenced journal
+
+The UAIPPG09 restore authenticates both archive generations and binds the
+original and fenced checkpoints before any destination mutation or tool
+invocation. A distinct pinned TLS database receives a committed owner-only
+hold before the three-schema restore. Only the fixed reviewed PUBLIC
+function denials are reconstructed; source runtime grants are never copied.
+Historical recovery signatures still bind their original database identities.
+The destination identity is checked separately, and the complete fenced
+checkpoint, guard inventory, preserved billing/usage rows, receipt chain,
+ACLs, sequence, and authenticated historical readback must match in both
+restore and fresh postcommit transactions. Standalone restored verification
+repeats this check in independent read-only transactions. Historical
+approval is inert evidence, not permission to activate a new database.
+
+Disposable PostgreSQL acceptance covers both archive keys, corrupt archive,
+wrong checkpoint, consent, original database refusal, tool failure leaving
+a committed hold, actual second restore, historical mutation/truncate denial,
+no runtime CONNECT or schema access, replay refusal and disabled guard drift.
+The original source-only readback remains bound to its original target.
+This verifies retained commitments, not fresh historical invoice decryption
+or independent production recovery acceptance. The second hold remains in
+place. No grants, payment, new project provisioning or activation occur.
+Any future recovery release requires a distinct independently approved
+operation; no existing v20 gate is broadened to permit it.
