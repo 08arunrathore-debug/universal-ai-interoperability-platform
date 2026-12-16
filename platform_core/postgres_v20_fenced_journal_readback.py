@@ -11,8 +11,10 @@ from .postgres_authenticated_invoice import _canonical, _sha
 from .postgres_billing_schema_candidate import CANDIDATE
 from .postgres_recovery_verification import RecoveryManifest
 from .postgres_v20_journal_archive import authenticate_journal_archive
-from .postgres_v20_journal_fence import _validate, _postcheck
-from .postgres_v20_recovery_fence import _SCOPED_V20
+from .context_store import AccessDenied
+from .postgres_v20_import_journal import _check_checkpoint
+from .postgres_v20_journal_fence import _postcheck
+from .postgres_v20_recovery_fence import _SCOPED_V20, _check_policy
 from .recovery import RecoveryError
 
 
@@ -70,9 +72,7 @@ def _read_connection(conn,policy,meta,checkpoint,fence_checkpoint,upgrade_policy
 
 
 def read_fenced_billing_journal(database,source,key,*,policy,checkpoint,fence_checkpoint,
-        upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,
-        root_issuer,root_evidence_key,actor,reviewer,import_pins,settlement_pins,
-        isolated=False,consent=False,max_rows=100000):
+        upgrade_policy,manifest_key,isolated=False,consent=False,max_rows=100000):
     """Verify exact historical approval and committed state in fresh read-only transactions.
 
     Historical membership was removed by fencing. This is an isolated owner
@@ -80,11 +80,13 @@ def read_fenced_billing_journal(database,source,key,*,policy,checkpoint,fence_ch
     Original evidence is authenticated by the signed reconciliation and exact
     preserved-row commitments; it is not decrypted again on this fenced target.
     """
-    trust=dict(checkpoint=checkpoint,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
-        root_import_policy=root_import_policy,root_settlement_policy=root_settlement_policy,
-        root_issuer=root_issuer,root_evidence_key=root_evidence_key,actor=actor,reviewer=reviewer,
-        import_pins=import_pins,settlement_pins=settlement_pins,max_rows=max_rows)
-    _validate(database,policy,trust,isolated,consent)
+    _check_policy(database,policy,upgrade_policy)
+    _check_checkpoint(checkpoint)
+    if (type(manifest_key) is not bytes or len(manifest_key)!=32
+            or type(max_rows) is not int or not 1<=max_rows<=1000000):
+        raise ValueError("independent manifest key and bounded verification required")
+    if isolated is not True or consent is not True:
+        raise AccessDenied("explicit isolated fenced journal verification consent required")
     _check_fence_checkpoint(fence_checkpoint)
     if fence_checkpoint["journal_checkpoint_sha256"]!=_sha(_canonical(checkpoint)):
         raise RecoveryError("fenced checkpoint does not bind original journal")
