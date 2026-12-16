@@ -777,3 +777,29 @@ production activation, payment, new project grants or hold removal occurs.
 Independent post-fence historical verification, fenced journal archival and
 subsequent recovery remain separate work. Original pre-migration invoices
 outside the root and journal are not independently decrypted by this path.
+
+## Independent committed fenced journal readback
+
+Successful journal fencing now exports a separately retainable checkpoint
+that binds the approved plan, original journal checkpoint, post-fence
+logical manifest and sequence, preserved billing/usage rows, fence rows
+and catalog, fence ACL and hold ACL. It is compared before and after the
+fencing commit. Retain this checkpoint independently; do not reconstruct
+it from the database under verification. The standalone readback checks
+both the original authenticated UAIPPG08 archive and the original signed
+recovery receipt against that checkpoint and pinned recovery policy. It
+checks the historical receipt chain, exact committed manifest, preserved
+billing commitments, guard inventory, hold and ACL in two independent
+read-only transactions. Approval expiry does not invalidate a historical
+signature recorded within its approved window.
+
+No historical project membership is reinstated. This verifies the exact
+previously reconciled state and preserved evidence commitments, not a new
+decryption or live project-authorized invoice retrieval. The original
+pre-migration evidence outside the journal was not independently decrypted.
+Disposable acceptance covers stale or modified checkpoints, wrong manifest
+key, mismatched policy, invalid receipt signatures, disabled guards and
+hold ACL drift. It preserves all holds and grants no runtime or payment
+authority. Authenticated archival and subsequent restore of the fenced
+journal are separate pending tasks. Earlier fencing results without this
+independently retained checkpoint are not retroactively certified.
