@@ -642,3 +642,29 @@ unsettled, and approval of it or replay of the first is rejected. This
 extends disposable acceptance, not runtime activation or payment authority.
 Historical issuer trust inventory, standalone journal readback and journal
 archive/recovery remain pending.
+
+## Independent standalone journal readback
+
+The owner-only read-only verifier accepts an independently retained final
+checkpoint, original migration/root policies and issuer/evidence key, plus
+an exact ordinal-indexed trust inventory for each journal import and
+settlement. Each import pin includes the original approval policy,
+issuer policy, evidence key and independent current human reviewers.
+Settlement pins must match the original scoped decision policy. The
+verifier checks the authenticated root and complete journal chain,
+revalidates historical signing windows and encrypted invoice evidence,
+compares dedicated projections and signed decisions with historical
+receipts, and requires current task/audit read access in every scope.
+All pinned issuer keys must be disjoint from migration, root and journal
+approval keys, even across different journal operations. Repeated issuer
+keys are allowed. Missing or extra trust pins, stale checkpoints, incorrect
+evidence keys, changed summaries and issuer/approval overlap fail closed.
+
+The bounded response contains verified summaries only, not raw invoice
+contents, ciphertext, signatures or key material. Disposable acceptance
+covers the settled root and seven subsequent operations across two scopes,
+including disputed, approved and still-unsettled invoices. This verifies
+the root and journal, not independently decrypted pre-migration imports
+outside that chain. Full historical issuer enforcement at write time,
+new-state archive/recovery and production runtime activation remain pending.
+No payment, new grant, mutation or recovery release is authorized.

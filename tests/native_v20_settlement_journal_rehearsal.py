@@ -100,7 +100,7 @@ def verify_settlement_journal(test,database,*,checkpoint,root_import_policy,root
             test.assertEqual({k:item[k] for k in verified},verified)
         test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_dispatch',current_database(),'CONNECT')").fetchone()[0])
     print("Native v20 settlement journal: two durable disputes, mixed receipt chain, rollback, fresh keys and overlapping approval denial verified")
-    return final
+    return final,{3:policy,4:policy2}
 
 
 def verify_approved_journal_settlement(test,database,*,checkpoint,root_import_policy,root_settlement_policy,
@@ -195,4 +195,4 @@ def verify_approved_journal_settlement(test,database,*,checkpoint,root_import_po
     with test.assertRaisesRegex(Conflict,"usage already settled"):
         overlapping()
     print("Native v20 approved journal settlement: positive usage, durable marker, rollback, stale approval and overlap denial verified")
-    return final
+    return final,policy
