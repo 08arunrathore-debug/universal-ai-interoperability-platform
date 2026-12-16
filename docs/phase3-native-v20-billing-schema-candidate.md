@@ -534,3 +534,42 @@ and unexpected table denial, and unchanged final platform manifest.
 This is fresh-connection readback, not a full PostgreSQL server restart
 test. Generalized repeatable writes, new-state archives and recovery,
 restricted runtime roles and activation remain separate pending tasks.
+
+## Repeatable offline invoice authorization journal
+
+The journal extends a verified settled two-transition root. An operator
+must independently retain the root readback checkpoint and each later
+successful commit checkpoint outside the database. Conversion of a
+readback result to a checkpoint is not itself authentication. The
+checkpoint binds the original import and settlement receipts, latest
+full receipt digest, logical platform manifest, exact receipt catalog
+and append ordinal. The verifier compares the entire current snapshot,
+owner-only receipt inventory/ACL, original migration signature, root
+receipt hashes and bounded journal chain before every preview or commit.
+Historical journal signatures are revalidated using their pinned
+receipt-committed public keys; the root receipts rely on the independently
+verified and retained root checkpoint.
+
+Each subsequent import uses a signed plan binding its predecessor,
+checkpoint, exact input documents, issuer, comparison, evidence key
+commitment and audit sequence. The transaction rechecks the plan under
+fixed locks, uses the reviewed scoped import routine and appends the
+invoice/evidence and new receipt atomically. Approval keys must be
+independent of the current issuer and migration keys, and cannot be
+reused between journal entries. The original single-use root receipts
+are preserved. The new checkpoint is reverified before and after commit.
+Capacity is deliberately limited to 128 additional imports. The journal
+is append-only through this API; the trusted offline database owner
+can still mutate tables, which independently pinned checkpoints detect.
+
+Disposable PostgreSQL acceptance covers two successive durable imports,
+wrong keys and checkpoints, missing consent, injected failure after
+journal append, stale sequence denial, duplicate invoice and journal key
+replay, earlier receipt preservation, deliberate historical summary
+tampering and a third preview from the final independently retained
+checkpoint. This is not a general multi-operation runtime ledger: journal
+settlement entries, root approval-key nonreuse across subsequent stages,
+standalone historical journal readback, archive/recovery for journal
+states, and restricted runtime profiles remain pending. No payment or
+runtime permission is granted, and ambiguous outcomes must not be
+automatically retried.
