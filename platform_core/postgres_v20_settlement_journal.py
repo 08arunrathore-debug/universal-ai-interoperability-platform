@@ -18,8 +18,8 @@ from .postgres_billing_upgrade_approval import BillingUpgradePolicy
 from .postgres_persistence import LOCK_KEY, PostgresDatabase
 from .postgres_v20_billing_read import verify_dedicated_invoice
 from .postgres_v20_billing_write_rehearsal import _Session
-from .postgres_v20_durable_import import _sequence, _signatures as _root_import_signatures
-from .postgres_v20_durable_settlement import _isolate, _window, _signatures as _root_settlement_signatures
+from .postgres_v20_durable_import import _sequence
+from .postgres_v20_durable_settlement import _isolate, _window
 from .postgres_v20_import_journal import (
     _MAX_OPERATIONS, _append, _check_checkpoint, _payload, _read_receipts,
     _receipt_digest, _verify_checkpoint, _verify_signatures,
@@ -56,19 +56,11 @@ def _validate(database,policy,import_policy,root_import_policy,root_settlement_p
 
 def _plan(conn,cp,policy,import_policy,root_import_policy,root_settlement_policy,upgrade_policy,
         manifest_key,issuer,key,actor,reviewer,import_id,disposition,max_rows):
-    manifest,used_keys,initial=_verify_checkpoint(conn,cp,upgrade_policy,manifest_key,max_rows)
+    manifest,used_keys,initial=_verify_checkpoint(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
     if cp["ordinal"]==0 or cp["ordinal"]>=_MAX_OPERATIONS:
         raise Conflict("journal settlement requires an existing import and available capacity")
-    if {policy.operator_key.hex(),policy.reviewer_key.hex()}&used_keys:
+    if {policy.operator_key.hex(),policy.reviewer_key.hex(),issuer.public_key.hex()}&used_keys:
         raise AccessDenied("journal requires unused independent approval keys")
-    roots=(_read_receipts(conn,"receipt",2,"singleton")[0],
-        _read_receipts(conn,"settlement_receipt",2,"singleton")[0])
-    for root,p,verify in zip(roots,(root_import_policy,root_settlement_policy),
-            (_root_import_signatures,_root_settlement_signatures)):
-        plan=json.loads(root[2])
-        if plan["policy_sha256"]!=p.fingerprint():
-            raise IntegrityError("root approval policy mismatch")
-        verify(p,plan,bytes(root[3]),bytes(root[4]))
     _window(conn,policy)
     rows=_read_receipts(conn,"operation_journal",_MAX_OPERATIONS+1,"ordinal")
     matches=[(row,json.loads(row[2])) for row in rows if json.loads(row[2])["import_id"]==import_id]
@@ -165,12 +157,12 @@ def commit_journal_settlement(database,*,checkpoint,policy,import_policy,root_im
         row=_append(conn,policy,approved,operator_signature,reviewer_signature,post,result)
         next_cp=dict(checkpoint,ordinal=approved["ordinal"],tip_sha256=_receipt_digest(row),
             manifest_sha256=post.digest)
-        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows)
+        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
         if verify_dedicated_invoice(conn,issuer=issuer,key=evidence_key,import_id=import_id,
                 settlement_policy=policy)!=result:
             raise IntegrityError("journal settlement readback mismatch")
     with database.transaction(read_only=True) as conn:
-        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows)
+        _verify_checkpoint(conn,next_cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy)
         if verify_dedicated_invoice(conn,issuer=issuer,key=evidence_key,import_id=import_id,
                 settlement_policy=policy)!=result:
             raise IntegrityError("journal settlement postcommit mismatch")

@@ -600,6 +600,27 @@ approval denial, distinct approval domains, root key separation,
 injected append rollback, replay denial, original receipt preservation
 and a subsequent import preview. Positive approved journal settlement
 with independently unconsumed usage remains a separate acceptance
-case. Global signing-key independence for subsequent imports, standalone
+case. Full historical issuer-key independence, standalone
 journal readback, archive/recovery and runtime profiles remain pending.
 No payment, automatic retry or runtime privileges are introduced.
+
+## Root approval key separation throughout the journal
+
+Import preview and commit now require independently retained
+`root_import_policy` and `root_settlement_policy`, just as the settlement
+path does. Both root receipt signatures are reauthenticated against the
+original policies during every checkpoint verification, including fresh
+postcommit readback. The six migration and root approval keys must be
+distinct. Every historical journal approval pair must be disjoint from
+these root keys and all preceding journal approval pairs. New import and
+settlement operations also reject an active issuer key matching any of
+these approval keys. Historical policy validity is not treated as a new
+approval window; new approvals still require current server-clock validity.
+
+The original journal receipt format remains unchanged. Callers must supply
+both root policies; previously accepted journals with reused root approval
+keys are rejected rather than silently repaired. This does not prove
+independence from every historical issuer key, which is not explicitly
+recorded in older journal plans. Complete historical issuer trust inventory,
+positive approved journal settlement acceptance, standalone readback and
+archive/recovery remain pending. No new privileges or payment authority.

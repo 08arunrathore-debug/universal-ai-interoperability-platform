@@ -107,10 +107,13 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=uaip-untrusted-ca \
             -keyout "$tls_dir/wrong.key" -out "$tls_dir/wrong.pem"
           rm -f "$tls_dir/ca.key" "$tls_dir/wrong.key"
+          # This short-lived isolation rehearsal needs deterministic backend inventory.
+          # Disable scheduled autovacuum only in this disposable CI container;
+          # the recovery gate must still reject every competing backend.
           docker run --detach --name uai-postgres-ci \
             --env POSTGRES_PASSWORD --env POSTGRES_USER=uai_ci_owner \
             --env POSTGRES_DB=uai_ci_test --publish 127.0.0.1::5432 \
-            pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
+            pgvector/pgvector:0.8.2-pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc -c autovacuum=off
           ready=0
           for attempt in $(seq 1 60); do
             if docker exec uai-postgres-ci pg_isready -h 127.0.0.1 -U uai_ci_owner -d uai_ci_test >/dev/null; then
@@ -140,6 +143,7 @@ jobs:
           test "$ready" = 1
           port="$(docker port uai-postgres-ci 5432/tcp | sed -n 's/^127\.0\.0\.1://p')"
           [[ "$port" =~ ^[0-9]+$ ]]
+          test "$(docker exec uai-postgres-ci psql -X -A -t -v ON_ERROR_STOP=1 -U uai_ci_owner -d uai_ci_test -c 'SHOW autovacuum')" = off
           export UAI_TEST_POSTGRES_DB=uai_ci_test UAI_TEST_POSTGRES_ROLE=uai_ci_owner
           export UAI_TEST_POSTGRES_TLS=1 UAI_TEST_POSTGRES_WRONG_CA="$tls_dir/wrong.pem"
           export UAI_TEST_POSTGRES_DSN="host=127.0.0.1 port=$port dbname=uai_ci_test user=uai_ci_owner password=$POSTGRES_PASSWORD sslmode=verify-full sslrootcert=$tls_dir/ca.pem connect_timeout=5"

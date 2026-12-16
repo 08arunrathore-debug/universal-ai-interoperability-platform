@@ -54,6 +54,7 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
             op.public_key().public_bytes_raw(),rev.public_key().public_bytes_raw(),start,end)
         invoice=signed("invoice",dict(template,source_id="journal-invoice-"+str(index)))
         args=dict(checkpoint=cp,policy=policy,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
+            root_import_policy=prior,root_settlement_policy=settlement_policy,
             issuer=issuer,evidence_key=key,actor=actor,reviewer=reviewer,tariff=tariff,invoice=invoice,isolated=True)
         def preview(**changes):
             return preview_journal_import(database,**dict(args,**changes))
@@ -65,6 +66,18 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
     preview,commit,policy,invoice=operation(checkpoint,1)
     plan=preview()
     test.assertEqual(preview(),plan)
+    for pinned in (prior,settlement_policy):
+        for reused in (pinned.operator_key,pinned.reviewer_key):
+            with test.assertRaises(AccessDenied):
+                preview(policy=replace(policy,operator_key=reused))
+            with test.assertRaises(AccessDenied):
+                commit(plan,policy=replace(policy,reviewer_key=reused))
+    with test.assertRaises(IntegrityError):
+        preview(root_import_policy=replace(prior,operator_key=policy.operator_key))
+    with test.assertRaises(IntegrityError):
+        commit(plan,root_settlement_policy=replace(settlement_policy,reviewer_key=policy.reviewer_key))
+    with test.assertRaises(AccessDenied):
+        preview(issuer=replace(issuer,public_key=prior.operator_key))
     with test.assertRaises(AccessDenied):
         commit(plan,consent=False)
     with test.assertRaises(IntegrityError):
@@ -94,6 +107,8 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
     with test.assertRaises(AccessDenied):
         preview(checkpoint=cp)
     preview2,commit2,policy2,_=operation(cp,2)
+    with test.assertRaises(AccessDenied):
+        preview2(issuer=replace(issuer,public_key=policy.operator_key))
     with test.assertRaises(Conflict):
         preview2(invoice=invoice)
     second=commit2(preview2())
