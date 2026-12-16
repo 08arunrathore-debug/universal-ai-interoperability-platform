@@ -158,4 +158,4 @@ def verify_journal_restore(test,source,path,key,*,checkpoint,policy,manifest_key
     restore(fence_failed)
     from native_v20_journal_fence_rehearsal import verify_journal_fence
     verify_journal_fence(test,held,reference,path,key,failed=fence_failed,
-        read_args=read_args,endpoint=endpoint,expected_report=report)
+        read_args=read_args,endpoint=endpoint,expected_report=report,tools=tools)
