@@ -59,6 +59,12 @@ def verify_transition_evidence(conn, *, issuer, policy, key, import_id):
     tenant,project=policy.tenant_id,policy.project_id
     if conn.execute("SELECT pg_catalog.current_database()").fetchone()!=(policy.database,):
         raise IntegrityError("legacy settlement database mismatch")
+    return _verify_transition_records(conn,issuer=issuer,policy=policy,key=key,import_id=import_id)
+
+
+def _verify_transition_records(conn,*,issuer,policy,key,import_id):
+    """Private evidence-only verifier; caller must enforce database identity."""
+    tenant,project=policy.tenant_id,policy.project_id
     settlement_id=_settlement_id(import_id)
     report,envelope,retained,tariff,invoice,imported,operator=_verify_import(
         conn,issuer=issuer,key=key,import_id=import_id)
@@ -192,3 +198,20 @@ def verify_transition_inventory(conn, *, pins, scope=None, max_events=10000):
     payload={"version":1,"database":database,"scope":scope,"counts":counts,"records":commitments}
     return {"database":database,"scope":scope,"counts":counts,
         "sha256":hashlib.sha256(b"uai-billing-transition-inventory-v1\0"+_canonical(payload)).hexdigest()}
+
+
+def _verify_held_transition_evidence(conn,*,issuer,policy,key,import_id,source_database):
+    """Historical evidence only, on an isolated distinct held owner snapshot."""
+    from .postgres_backup import _check_isolated_connection
+    from .postgres_fence_backup import _verify_hold
+    if (type(issuer) is not BillingIssuerPolicy or type(policy) is not SettlementPolicy
+            or type(key) is not BillingEvidenceKey
+            or (issuer.tenant_id,issuer.project_id)!=(policy.tenant_id,policy.project_id)
+            or policy.database!=source_database
+            or conn.execute("SELECT pg_catalog.current_database()").fetchone()==(source_database,)
+            or conn.execute("SHOW transaction_read_only").fetchone()!=("on",)
+            or conn.execute("SELECT session_user=current_user").fetchone()!=(True,)):
+        raise IntegrityError("distinct held historical settlement identity required")
+    _check_isolated_connection(conn,conn.info.server_version//10000,require_empty=False)
+    _verify_hold(conn)
+    return _verify_transition_records(conn,issuer=issuer,policy=policy,key=key,import_id=import_id)

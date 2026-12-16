@@ -101,5 +101,5 @@ def verify_journal_archive(test,database,*,read_args,verified,tools):
         test.assertEqual(read_billing_journal(database,**read_args),verified)
         from native_v20_journal_restore_rehearsal import verify_journal_restore
         verify_journal_restore(test,database,path,key,checkpoint=checkpoint,policy=policy,
-            manifest_key=read_args["manifest_key"],tools=tools,metadata=metadata)
+            manifest_key=read_args["manifest_key"],tools=tools,metadata=metadata,read_args=read_args)
     print("Native v20 journal archive: actual two-schema dump, authenticated checkpoint, wrong key, tamper, nonoverwrite and source drift verified")

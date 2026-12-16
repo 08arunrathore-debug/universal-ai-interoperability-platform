@@ -123,6 +123,18 @@ def _root_keys(old,root,upgrade_policy,root_import_policy,root_settlement_policy
 def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,root_settlement_policy):
     _isolate(conn,upgrade_policy)
     manifest=capture_candidate_connection(conn,manifest_key,max_rows)
+    return _inventory_rows(conn,cp,upgrade_policy,manifest,root_import_policy,root_settlement_policy)
+
+
+def _inventory_rows(conn,cp,upgrade_policy,manifest,root_import_policy,root_settlement_policy,*,held=False):
+    # Held callers must first verify the restored physical snapshot and ACL.
+    # Never compare a stripped restore ACL to historical source permissions.
+    if held:
+        from .postgres_fence_backup import _verify_hold
+        _verify_hold(conn)
+        if (conn.execute("SHOW transaction_read_only").fetchone()!=("on",)
+                or conn.execute("SELECT pg_catalog.current_database()").fetchone()==(upgrade_policy.target.database,)):
+            raise IntegrityError("distinct read-only held journal required")
     if manifest.digest!=cp["manifest_sha256"]:
         raise IntegrityError("journal platform checkpoint changed")
     names={"receipt","settlement_receipt"}|({"operation_journal"} if cp["ordinal"] else set())
@@ -146,7 +158,8 @@ def _inventory(conn,cp,upgrade_policy,manifest_key,max_rows,root_import_policy,r
     if (initial["upgrade_policy_sha256"]!=upgrade_policy.fingerprint()
             or initial["upgrade_receipt_sha256"]!=upgrade_digest
             or initial["server_major"]!=manifest.server_major
-            or _catalog(conn)!=(initial["schema_sha256"],initial["acl_sha256"])
+            or _catalog(conn)[0]!=initial["schema_sha256"]
+            or (not held and _catalog(conn)[1]!=initial["acl_sha256"])
             or settled["prior_receipt_sha256"]!=cp["root_import_sha256"]
             or settled["source_manifest_sha256"]!=old[0][5]):
         raise IntegrityError("journal migration or root binding changed")
