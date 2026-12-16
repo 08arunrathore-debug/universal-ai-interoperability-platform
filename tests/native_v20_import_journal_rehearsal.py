@@ -22,7 +22,7 @@ from platform_core.postgres_v20_import_journal import (
 
 
 def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issuer,key,
-        actor,reviewer,import_result,settlement_policy,settlement_result):
+        actor,reviewer,import_result,settlement_policy,settlement_result,tools):
     root=read_durable_billing_chain(database,prior=prior,upgrade_policy=upgrade_policy,
         manifest_key=manifest_key,issuer=issuer,evidence_key=key,actor=actor,reviewer=reviewer,
         prior_approval=import_result["approval_sha256"],prior_manifest=import_result["post_manifest_sha256"],
@@ -241,3 +241,6 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
             conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=7",(stored,))
     test.assertEqual(read(),verified)
     print("Native v20 standalone journal readback: seven operations, exact trust pins, signed evidence and tamper rejection verified")
+
+    from native_v20_journal_archive_rehearsal import verify_journal_archive
+    verify_journal_archive(test,database,read_args=read_args,verified=verified,tools=tools)
