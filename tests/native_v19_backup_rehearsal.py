@@ -87,6 +87,16 @@ class _Tools:
                 stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
         _drain_fixture_backend(self.control_dsn,target.database,application="pg_dump")
 
+    def dump_fenced_journal(self, target, archive):
+        with archive.open("wb") as output:
+            subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
+                "--no-password", "--username="+target.role, "--dbname="+target.database,
+                "--format=custom", "--schema=uai_persistence", "--schema=uai_billing_v20_write",
+                "--schema=uai_recovery_fence",
+                "--extension=vector", "--no-owner", "--no-privileges", "--no-tablespaces"],
+                stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+        _drain_fixture_backend(self.control_dsn,target.database,application="pg_dump")
+
     def restore(self, target, archive):
         with archive.open("rb") as source:
             subprocess.run(["docker", "exec", "-i", "uai-postgres-ci", "pg_restore",
