@@ -103,7 +103,7 @@ def _fence_checkpoint(conn,plan,post,post_sequence,preserved,key,max_rows):
         fence_acl_sha256=acl,hold_acl_sha256=hold_acl)
 
 
-def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows,*,restored_endpoint=None):
+def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows,*,restored_endpoint=None,released=False):
     report=plan["reconciliation"]
     if restored_endpoint is None:
         policy.approval.endpoint.check(conn)
@@ -116,11 +116,21 @@ def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows
                     (report["source"],report["target"],report["reference"])):
             raise RecoveryError("distinct trusted restored fenced journal required")
         restored_endpoint.check(conn)
-    for schema in ("uai_recovery_promotion","uai_recovery_activation","uai_recovery_v20_release"):
+    if released and restored_endpoint is None:
+        raise RecoveryError("separate released destination verification required")
+    forbidden=("uai_recovery_promotion","uai_recovery_activation")
+    if not released:
+        forbidden+=("uai_recovery_v20_release",)
+    for schema in forbidden:
         if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",(schema,)).fetchone()!=(None,):
             raise RecoveryError("unexpected fenced journal activation authority")
     _check_isolated_connection(conn,report["server_major"],require_empty=False)
-    _verify_hold(conn)
+    if released:
+        from .postgres_fence_backup import _hold_present
+        if _hold_present(conn) or conn.execute("SELECT pg_catalog.to_regclass('uai_recovery_v20_release.receipt')").fetchone()==(None,):
+            raise RecoveryError("released journal requires separate recovery receipt and no hold")
+    else:
+        _verify_hold(conn)
     if conn.execute("SELECT session_user=current_user").fetchone()!=(True,):
         raise RecoveryError("direct held journal owner required")
     if (capture_candidate_connection(conn,key,max_rows)!=post or _sequence(conn)!=post_sequence):
