@@ -501,3 +501,36 @@ still intentionally rejected by older archive paths. This is a bounded
 two-transition chain; generalized repeatable operation receipts, durable
 readback after restart, new-state archive/recovery and runtime privilege
 profiles remain pending.
+
+## Durable billing readback and receipt-chain checkpoint
+
+The read_durable_billing_chain helper reconstructs either the single
+durable import or the bounded import-to-settlement chain in a fresh
+read-only owner connection. Callers must independently retain the
+approval and post-write manifest digests for each completed operation,
+the original policies, issuer and encryption key. Both currently
+authorized human reviewers and explicit isolation and retrieval consent
+are mandatory. Historical approval windows are verified against recorded
+completion and evidence timestamps, not interpreted as live authorization.
+
+The verifier authenticates the historical migration/import/settlement
+signatures, checks the exact platform catalog and latest independently
+pinned logical manifest, and verifies the stored import documents,
+comparison, settlement, usage markers and reconstructed result against
+the signed plans. The settlement plan binds the entire prior receipt.
+Unexpected receipt relations, nonowner ACLs, triggers, routines and
+other executable receipt-schema objects are rejected. The result exposes
+only a verified summary and checkpoint commitments, including a full
+receipt digest and receipt catalog fingerprint for future chain
+extension. Neither ciphertext, signatures nor secret keys are returned.
+These newly returned catalog and receipt digests must be retained
+independently before being used as trust pins by subsequent operations;
+they are not independently authenticated solely by reading them.
+
+Disposable PostgreSQL acceptance exercises both persisted states,
+repeated fresh-connection reads, wrong checkpoint/key inputs, absent
+settlement trust, consent/reviewer denial, deliberate receipt corruption
+and unexpected table denial, and unchanged final platform manifest.
+This is fresh-connection readback, not a full PostgreSQL server restart
+test. Generalized repeatable writes, new-state archives and recovery,
+restricted runtime roles and activation remain separate pending tasks.
