@@ -16,10 +16,10 @@ from platform_core.postgres_v20_fenced_journal_restore import (
 from platform_core.recovery import RecoveryError
 
 
-def verify_fenced_journal_restore(test,source,path,key,*,corrupt,tools,trust,pins,metadata):
+def verify_fenced_journal_restore(test,source,path,key,*,corrupt,tools,trust,pins,metadata,reference,read_args):
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
     test.assertEqual(source.target.database,"uai_ci_v20_journal_held")
-    names=("uai_ci_v20_journal_second","uai_ci_v20_journal_second_failed")
+    names=("uai_ci_v20_journal_second","uai_ci_v20_journal_second_failed","uai_ci_v20_journal_release_failed")
     with psycopg.connect(tools.control_dsn,autocommit=True) as conn:
         for name in names:
             conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -27,7 +27,7 @@ def verify_fenced_journal_restore(test,source,path,key,*,corrupt,tools,trust,pin
     def clone(name):
         return PostgresDatabase(PostgresTarget(name,source.target.role),
             lambda: _fixture_connect(tools.control_dsn,name))
-    held,failed=map(clone,names)
+    held,failed,release_failed=map(clone,names)
     endpoint=pins["policy"].approval.endpoint
     args=dict(trust,endpoint=endpoint,manifest_key=pins["manifest_key"],isolated=True,consent=True)
     def restore(db=held,archive=path,archive_key=key,**changes):
@@ -105,3 +105,8 @@ def verify_fenced_journal_restore(test,source,path,key,*,corrupt,tools,trust,pin
             conn.execute("ALTER TABLE uai_persistence.billing_invoice_imports ENABLE ALWAYS TRIGGER recovery_guard_row")
     test.assertEqual(verified,verify())
     print("Native v20 second held journal restoration: authenticated archive, fresh hold, original signed fence, replay and drift denial verified")
+
+    restore(release_failed)
+    from native_v20_journal_second_release_rehearsal import verify_second_journal_release
+    verify_second_journal_release(test,held,reference,path,key,failed=release_failed,
+        trust=trust,pins=pins,read_args=read_args)
