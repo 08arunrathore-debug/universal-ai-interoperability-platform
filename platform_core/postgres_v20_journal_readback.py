@@ -23,7 +23,7 @@ from .postgres_v20_billing_read import _verify_dedicated_invoice
 from .postgres_v20_durable_import import _sequence
 from .postgres_v20_durable_settlement import _prior_row
 from .postgres_v20_import_journal import (
-    _check_checkpoint, _read_receipts, _validate_root_policies, _verify_checkpoint,
+    _check_checkpoint, _read_receipts, _verify_checkpoint,
 )
 
 
@@ -161,12 +161,12 @@ def _read_evidence(conn,checkpoint,upgrade_policy,manifest_key,root_import_polic
         verified_operations=checkpoint["ordinal"],verified=True,runtime_activated=False,payment_performed=False)
 
 
-def _validate_readback(database,*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
+def _validate_pins(*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
         root_settlement_policy,root_issuer,root_evidence_key,actor,reviewer,
         import_pins,settlement_pins,isolated=False,consent=False,max_rows=100000):
     _check_checkpoint(checkpoint)
-    if (not isinstance(database,PostgresDatabase) or type(upgrade_policy) is not BillingUpgradePolicy
-            or database.target!=upgrade_policy.target or type(manifest_key) is not bytes or len(manifest_key)!=32
+    if (type(upgrade_policy) is not BillingUpgradePolicy
+            or type(manifest_key) is not bytes or len(manifest_key)!=32
             or type(max_rows) is not int or not 1<=max_rows<=1000000
             or type(root_issuer) is not BillingIssuerPolicy or type(root_evidence_key) is not BillingEvidenceKey
             or type(import_pins) is not dict or type(settlement_pins) is not dict
@@ -174,9 +174,25 @@ def _validate_readback(database,*,checkpoint,upgrade_policy,manifest_key,root_im
             or any(type(i) is not int or not 1<=i<=checkpoint["ordinal"]
                 for i in (*import_pins,*settlement_pins))):
         raise ValueError("explicit bounded journal checkpoint and external trust pins required")
-    _validate_root_policies(database,upgrade_policy,root_import_policy,root_settlement_policy)
+    if (type(root_import_policy) is not BillingUpgradePolicy
+            or root_import_policy.target!=upgrade_policy.target
+            or root_import_policy.endpoint!=upgrade_policy.endpoint
+            or type(root_settlement_policy) is not SettlementPolicy
+            or root_settlement_policy.database!=upgrade_policy.target.database):
+        raise ValueError("independently pinned original root policies required")
     if isolated is not True or consent is not True:
         raise AccessDenied("explicit offline journal read consent required")
+
+
+def _validate_readback(database,*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
+        root_settlement_policy,root_issuer,root_evidence_key,actor,reviewer,
+        import_pins,settlement_pins,isolated=False,consent=False,max_rows=100000):
+    _validate_pins(checkpoint=checkpoint,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
+        root_import_policy=root_import_policy,root_settlement_policy=root_settlement_policy,
+        root_issuer=root_issuer,root_evidence_key=root_evidence_key,actor=actor,reviewer=reviewer,
+        import_pins=import_pins,settlement_pins=settlement_pins,isolated=isolated,consent=consent,max_rows=max_rows)
+    if not isinstance(database,PostgresDatabase) or database.target!=upgrade_policy.target:
+        raise ValueError("original journal readback target required")
 
 
 def read_billing_journal(database,*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
