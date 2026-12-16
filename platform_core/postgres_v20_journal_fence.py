@@ -22,6 +22,7 @@ from .postgres_v20_journal_reconciliation import reconcile_billing_journal
 from .postgres_v20_journal_restore import _receipts, _restored_snapshot
 from .postgres_v20_recovery_fence import _check_policy, _window, _SCOPED_V20, _UNSCOPED, RecoveryApprovalPolicy
 from .postgres_recovery_reconciliation import _ACL, _bounded, _fingerprint
+from .postgres_recovery_verification import _capture_rows
 from .recovery import RecoveryError
 
 
@@ -87,7 +88,11 @@ def preview_journal_recovery(restored,reference,source,key,*,policy,reference_en
         checkpoint=dict(checkpoint),reconciliation=report)
 
 
-def _postcheck(conn,policy,plan,op,rev,post,post_sequence,key,max_rows):
+_PRESERVED=tuple(t for t in _TABLES if t.startswith("uai_persistence.billing_")
+    or t=="uai_persistence.execution_token_usage")
+
+
+def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows):
     report=plan["reconciliation"]
     policy.approval.endpoint.check(conn)
     _check_isolated_connection(conn,report["server_major"],require_empty=False)
@@ -96,6 +101,8 @@ def _postcheck(conn,policy,plan,op,rev,post,post_sequence,key,max_rows):
         raise RecoveryError("direct held journal owner required")
     if (capture_candidate_connection(conn,key,max_rows)!=post or _sequence(conn)!=post_sequence):
         raise RecoveryError("committed journal recovery state changed")
+    if _capture_rows(conn,20,key,max_rows,_PRESERVED)!=preserved:
+        raise RecoveryError("historical billing or measured usage changed during fencing")
     _verify_fence(conn)
     if _verify_release_inventory(conn,_SCOPED_V20)!=len(_SCOPED_V20):
         raise RecoveryError("journal historical guard inventory changed")
@@ -158,6 +165,7 @@ def fence_held_billing_journal(restored,reference,source,key,*,policy,reference_
             conn.execute("LOCK TABLE "+", ".join(tables)+" IN ACCESS EXCLUSIVE MODE NOWAIT")
             _window(conn,policy)
             before=_snapshot(conn,policy,report,trust)
+            preserved=_capture_rows(conn,20,manifest_key,max_rows,_PRESERVED)
             summary=_quarantine(conn,before)
             _verify_fence(conn)
             post=capture_candidate_connection(conn,manifest_key,max_rows)
@@ -179,9 +187,9 @@ def fence_held_billing_journal(restored,reference,source,key,*,policy,reference_
                 _window(conn,policy),post_sequence))
             for column in ("approval_sha256","approval_json","operator_signature","reviewer_signature","completed_at","sequence_next"):
                 conn.execute("ALTER TABLE uai_recovery_fence.release_receipt ALTER COLUMN "+column+" SET NOT NULL")
-            _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,manifest_key,max_rows)
+            _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,preserved,manifest_key,max_rows)
         with restored.transaction(read_only=True) as conn:
-            _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,manifest_key,max_rows)
+            _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,preserved,manifest_key,max_rows)
         return dict(summary,approval_sha256=_sha(raw),manifest_sha256=post.digest,sequence_next=post_sequence,
             guarded_tables=len(_SCOPED_V20),held=True,postcommit_verified=True,
             historical_projects_released=False,release_authorized=False,connect_granted=False,
