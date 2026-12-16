@@ -693,3 +693,27 @@ independent catalog/ACL reconciliation and historical database identity
 verification remains a separate task; no runtime or recovery authority
 is transferred. Pre-migration invoices outside the journal are not
 independently decrypted by the archive verifier.
+
+## Held physical restore of the authenticated journal
+
+The UAIPPG08 restore authenticates all archive bytes and the independently
+retained checkpoint and original migration policy before tool invocation.
+A distinct, pinned TLS, owner-only empty target receives a committed
+owner-only recovery hold before pg_restore runs. The hold survives uncertain
+or failed restores, and subsequent restore attempts are denied. No source
+runtime ACL is replayed; the reviewed PUBLIC execution denial is reapplied.
+The restored logical manifest, catalog, original migration signature,
+audit sequence and complete receipt chain are compared against authenticated
+metadata and retained root/tip commitments in both the write and fresh
+read-only transactions. The restored ACL digest records the actual held
+permissions, not the original source's inert grants.
+
+Disposable acceptance covers wrong key/checkpoint, source and consent
+rejection, tool failure leaving a durable hold, a real two-schema restore,
+receipt drift, nonowner grant stripping and replay refusal. Physical
+verification is not independent recovery reconciliation: decrypting and
+reverifying each historical invoice/settlement under the original database
+identity on the held target, comparing an independently migrated reference
+catalog and authorizing any new recovery fence remain separate tasks.
+No hold removal, runtime activation, grants, payment or recovery release
+is performed.
