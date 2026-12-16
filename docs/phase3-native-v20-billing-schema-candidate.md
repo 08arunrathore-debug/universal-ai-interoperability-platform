@@ -717,3 +717,30 @@ identity on the held target, comparing an independently migrated reference
 catalog and authorizing any new recovery fence remain separate tasks.
 No hold removal, runtime activation, grants, payment or recovery release
 is performed.
+
+## Independent held journal recovery reconciliation
+
+The read-only reconciliation authenticates the UAIPPG08 archive against
+its externally retained checkpoint and original migration policy, compares
+the held target's platform schema and ACL with a separately migrated empty
+v20 reference, and verifies the restored receipt catalog and chain against
+the checkpoint. It reauthenticates all historical root and journal approvals,
+decrypts their pinned invoice evidence, verifies original settlement
+signatures and usage markers, and compares the verified summary digest with
+the authenticated archive. Historical settlement database identity remains
+the original signed source name. A private read-only held-owner verifier
+checks that identity without making old approvals valid on the new target;
+ordinary settlement and source readback gates remain unchanged. Authorization
+checks inspect the preserved historical project membership and policy snapshot,
+not a new grant of runtime access. The operator must independently authenticate
+the reviewers and maintain isolation of both targets throughout reconciliation.
+
+Disposable acceptance constructs the reference from migrations, never an
+archive copy; exercises all seven journal operations, wrong evidence keys,
+unauthorized review, catalog drift, PUBLIC privilege drift and ordinary
+source-only read refusal. Repeated fresh snapshots must match. Only bounded
+verification commitments are returned. The journal sidecar catalog is pinned
+by the archive/checkpoint rather than independently migrated reference DDL.
+Pre-migration invoices outside the journal are not independently decrypted.
+No hold removal, new grants, payment or runtime activation is authorized.
+A new independently signed recovery fencing operation remains pending.
