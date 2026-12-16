@@ -93,7 +93,7 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
     # Reused signing keys and duplicate invoice identity are independently denied.
     with test.assertRaises(AccessDenied):
         preview(checkpoint=cp)
-    preview2,commit2,_,_=operation(cp,2)
+    preview2,commit2,policy2,_=operation(cp,2)
     with test.assertRaises(Conflict):
         preview2(invoice=invoice)
     second=commit2(preview2())
@@ -128,3 +128,9 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
             conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=1",(original_summary,))
     test.assertEqual(preview3(),next_plan)
     print("Native v20 import journal: two durable imports, parent checkpoint, stale and duplicate denial, rollback and tamper detection verified")
+    from native_v20_settlement_journal_rehearsal import verify_settlement_journal
+    settled=verify_settlement_journal(test,database,checkpoint=final,root_import_policy=prior,
+        root_settlement_policy=settlement_policy,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
+        issuer=issuer,key=key,actor=actor,reviewer=reviewer,imports=((first,policy),(second,policy2)))
+    preview4,_,_,_=operation(settled,4)
+    test.assertEqual(preview4()["parent_receipt_sha256"],settled["tip_sha256"])
