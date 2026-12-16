@@ -464,3 +464,40 @@ it requires reviewed archive/recovery and durable read support before
 any deployment. Later steps must implement repeatable durable operation
 authorization, settlement commits, receipt chaining, new-state backup
 and recovery, and restricted runtime privilege/activation profiles.
+
+## Single-use durable settlement and receipt chain
+
+After the independently authorized offline import, the next transition
+permits exactly one settlement of that imported invoice. The caller
+must independently retain and pin the prior approval digest and
+post-import manifest digest, original import policy, issuer policy and
+evidence key. The executor reauthenticates the original migration and
+import signatures, compares the entire current platform manifest with
+the pinned post-import state, verifies the owner-only receipt inventory,
+and reconstructs the original invoice from authenticated retained
+evidence. Fresh settlement signing keys must differ from the migration,
+import and issuer keys. The original human reviewers must still hold
+the scoped permissions.
+
+The preview binds the full prior receipt commitment, original policy
+fingerprints, manifest, catalog/ACL, audit sequence, exact settlement
+decision and bounded approved usage bindings. Each reviewer signs both
+the state-transition plan and the existing settlement decision in
+separate domains. The executor repeats all checks under fixed locks,
+uses the reviewed transactional settlement logic, and atomically
+persists the decision, approved usage markers and separate owner-only
+settlement receipt. The original import receipt is not updated.
+Independent postcommit verification checks the full chain, unchanged
+original receipt, new logical manifest, measured usage, dedicated
+projections and continued owner-only database isolation.
+
+The disposable PostgreSQL acceptance runs after the durable import and
+checks wrong prior pins, reused signing keys, expiry, signature and plan
+tampering, injected receipt failure, complete logical rollback, stale
+sequence rejection, fresh authorization, positive approved settlement,
+original receipt/usage preservation and replay denial. No payment,
+CONNECT grant, listener or automatic retry is enabled. The state is
+still intentionally rejected by older archive paths. This is a bounded
+two-transition chain; generalized repeatable operation receipts, durable
+readback after restart, new-state archive/recovery and runtime privilege
+profiles remain pending.
