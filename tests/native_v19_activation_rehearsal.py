@@ -57,6 +57,10 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             writer,reviewer,worker=(Principal("t",name) for name in ("writer","reviewer","worker"))
             await verify_native_task_api(test,database,roles,writer,reviewer,worker,
                 schema_version=19,deployment=deployment)
+            # A second independently measured scope remains unconsumed
+            # until the final v20 durable journal settlement acceptance.
+            await verify_native_task_api(test,database,roles,writer,reviewer,worker,
+                schema_version=19,deployment=deployment,project="native-journal-approved")
             from platform_core.postgres_execution_usage import PostgresExecutionUsage
             report=PostgresExecutionUsage(deployment.runtime_database("attempt"),
                 accounting_version=19).summary(reviewer,"v19-atomic-dispatch")

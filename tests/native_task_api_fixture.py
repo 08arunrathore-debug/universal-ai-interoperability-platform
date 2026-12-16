@@ -17,8 +17,10 @@ from platform_core.token_verifier import IntrospectionConfig, TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry, VerifiedPeer
 
 
-async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,schema_version=18,deployment=None):
-    project="native-task-api"
+async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,schema_version=18,deployment=None,
+        project="native-task-api"):
+    if project not in ("native-task-api","native-journal-approved"):
+        raise ValueError("unexpected disposable task fixture project")
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
         for actor in (writer,reviewer,worker):
