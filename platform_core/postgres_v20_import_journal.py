@@ -261,7 +261,7 @@ def preview_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_
     _validate(database,policy,upgrade_policy,manifest_key,issuer,evidence_key,actor,reviewer,
         tariff,invoice,isolated,max_rows)
     with database.transaction(read_only=True) as conn:
-        return _plan(conn,checkpoint,policy,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,issuer,evidence_key,
+        return _plan(conn,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
             actor,reviewer,tariff,invoice,max_rows,root_import_policy,root_settlement_policy)
 
 
@@ -306,7 +306,7 @@ def commit_journal_import(database,*,checkpoint,policy,upgrade_policy,manifest_k
         if checkpoint["ordinal"]:
             tables+=("uai_billing_v20_write.operation_journal",)
         conn.execute("LOCK TABLE "+", ".join(tables)+" IN ACCESS EXCLUSIVE MODE NOWAIT")
-        approved=_plan(conn,checkpoint,policy,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,issuer,evidence_key,
+        approved=_plan(conn,checkpoint,policy,upgrade_policy,manifest_key,issuer,evidence_key,
             actor,reviewer,tariff,invoice,max_rows,root_import_policy,root_settlement_policy)
         if _canonical(approved)!=_canonical(plan):
             raise IntegrityError("approved journal import snapshot changed")
