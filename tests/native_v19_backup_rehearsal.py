@@ -182,6 +182,13 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         # Existing production restore must reject the candidate before invoking pg_restore.
         with test.assertRaisesRegex(RecoveryError, "unsupported backup schema version"):
             restore(target, sealed, key, tools=tools, isolated=True)
+        # A genuinely competing owner connection must still fail isolation.
+        # Keep it open throughout the check, then drain its exact PID.
+        with _fixture_connect(dsn,target.target.database) as competing:
+            test.assertEqual(competing.execute("SELECT 1").fetchone(),(1,))
+            with target.transaction(read_only=True) as conn:
+                with test.assertRaisesRegex(RecoveryError,"other database sessions"):
+                    _check_isolated_connection(conn,expected.server_major,require_empty=True)
         with target.transaction(read_only=True) as conn:
             _check_isolated_connection(conn, expected.server_major, require_empty=True)
         plain = _private_file(root/"plain")
