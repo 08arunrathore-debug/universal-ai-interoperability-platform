@@ -573,3 +573,33 @@ standalone historical journal readback, archive/recovery for journal
 states, and restricted runtime profiles remain pending. No payment or
 runtime permission is granted, and ambiguous outcomes must not be
 automatically retried.
+
+## Mixed offline import and settlement journal
+
+The existing bounded journal now accepts signed settlement operations
+for an independently verified prior journal import. Both the journal
+transition and settlement decision require distinct signature domains.
+The preview binds the previous checkpoint, original import receipt,
+issuer/key commitment, decision and exact usage bindings. The original
+import policy and both root approval policies must be supplied and
+verified. Settlement approval keys cannot reuse the migration, root,
+current issuer, original import or existing journal approval keys.
+
+The locked transaction rejects previously settled imports and usage
+already consumed by any approved settlement. It atomically appends the
+audit decision, dedicated settlement projection, applicable usage
+markers and journal receipt. The existing journal table remains
+unchanged; historical import and settlement entries are verified by
+operation type and linked to their originating import. The bounded
+capacity is 128 total journal operations, not 128 imports plus
+settlements. Each new checkpoint is verified before and after commit.
+
+Disposable acceptance records two disputed settlements for invoices
+whose usage was already approved at the root, verifies overlapping
+approval denial, distinct approval domains, root key separation,
+injected append rollback, replay denial, original receipt preservation
+and a subsequent import preview. Positive approved journal settlement
+with independently unconsumed usage remains a separate acceptance
+case. Global signing-key independence for subsequent imports, standalone
+journal readback, archive/recovery and runtime profiles remain pending.
+No payment, automatic retry or runtime privileges are introduced.
