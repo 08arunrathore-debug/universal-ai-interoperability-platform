@@ -426,3 +426,41 @@ original measured execution data remains unchanged, and the outer
 rollback restores the complete original logical manifest and marker
 inventory. Sequence gaps remain intentionally untouched. This is
 rollback-only acceptance, not durable billing activation or payment.
+
+## Single-use signed durable invoice import
+
+The next offline write stage permits exactly one invoice import on the
+original committed ordinary v20 database. A fresh pinned operator/reviewer
+approval policy uses independent Ed25519 keys distinct from the migration
+and issuer keys. The read-only preview binds the exact original migration
+receipt, committed logical manifest, schema and ACL fingerprints, audit
+sequence, TLS target, issuer and human project scope, signed document
+digests and timestamps, comparison result, currency, amount, encryption
+key identifier and a domain-separated keyed commitment to the evidence key.
+Both reviewers must have current scoped human authorization. The reviewed
+plan is signed in a distinct durable-import domain.
+
+The executor recomputes the plan under fixed table locks, verifies both
+signatures and explicit consent, and uses the reviewed transactional
+import logic to persist the audit commitment, invoice and encrypted
+evidence projections. The single-use owner-only receipt in
+uai_billing_v20_write records the signed plan, both signatures, completion
+time, exact post-write logical manifest and verified result in the same
+transaction. It rechecks the receipt, original migration signature,
+unchanged platform schema/ACL, dedicated projections and continued
+isolation inside and after commit. No runtime role or CONNECT is granted.
+
+The real disposable PostgreSQL acceptance runs after all existing
+archive tests. It checks stale or wrong approvals, evidence key binding,
+expired consent, injected failure after receipt insertion, rollback,
+fresh authorization after a consumed sequence gap, committed invoice and
+ciphertext readback, exact row counts, old archive refusal and replay
+denial. Do not automatically retry an uncertain commit. No settlement
+commit, public API, live listener or payment operation is enabled.
+
+The original immutable-source readers and v6/v7 archive paths explicitly
+refuse the new sidecar. The post-write database is a new offline state;
+it requires reviewed archive/recovery and durable read support before
+any deployment. Later steps must implement repeatable durable operation
+authorization, settlement commits, receipt chaining, new-state backup
+and recovery, and restricted runtime privilege/activation profiles.

@@ -228,5 +228,9 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         verify_v20_archive(test,reference,v20_restore,policy,upgrade_manifest_key,tools,
             clean_reference=v20_reference,failed_fence=v20_failed_fence,
             held=v20_held,failed_restore=v20_failed_restore)
+        # The durable import changes the committed original source; run only
+        # after all previous archive and recovery checks finish.
+        from native_v20_durable_import_rehearsal import verify_durable_import
+        verify_durable_import(test,reference,upgrade_policy=policy,manifest_key=upgrade_manifest_key)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")
