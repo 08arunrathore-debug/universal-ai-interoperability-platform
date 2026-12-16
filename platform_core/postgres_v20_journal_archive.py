@@ -34,6 +34,7 @@ def _capture(database,*,checkpoint,upgrade_policy,manifest_key,root_import_polic
         return dict(source=database.target.database,version=20,major=conn.info.server_version//10000,
             digest=checkpoint["manifest_sha256"],checkpoint_digest=_sha(_canonical(checkpoint)),
             readback_digest=_sha(_canonical(report)),schema_digest=schema,
+            upgrade_policy_digest=upgrade_policy.fingerprint(),
             acl_digest=_sha(_canonical([platform_acl,receipt_acl])),sequence_next=_sequence(conn))
 
 
@@ -87,7 +88,8 @@ def authenticate_journal_archive(source,key,*,checkpoint,upgrade_policy):
             archive=_private_file(Path(tmp)/"archive")
             meta=_open_archive(source,plain,archive,_archive_key(key),magic=_MAGIC_V8)
         if (meta["source"]!=upgrade_policy.target.database or meta["digest"]!=checkpoint["manifest_sha256"]
-                or meta["checkpoint_digest"]!=_sha(_canonical(checkpoint))):
+                or meta["checkpoint_digest"]!=_sha(_canonical(checkpoint))
+                or meta["upgrade_policy_digest"]!=upgrade_policy.fingerprint()):
             raise RecoveryError("v20 journal archive checkpoint mismatch")
         return dict(meta,authenticated=True,restore_authorized=False,runtime_activated=False)
     except RecoveryError:
