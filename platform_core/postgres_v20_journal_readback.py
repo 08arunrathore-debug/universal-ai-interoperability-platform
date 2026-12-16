@@ -149,18 +149,9 @@ def _read(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_se
         verified_operations=checkpoint["ordinal"],verified=True,runtime_activated=False,payment_performed=False)
 
 
-def read_billing_journal(database,*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
+def _validate_readback(database,*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
         root_settlement_policy,root_issuer,root_evidence_key,actor,reviewer,
         import_pins,settlement_pins,isolated=False,consent=False,max_rows=100000):
-    """Verify the exact bounded journal in one fresh read-only transaction.
-
-    import_pins maps import ordinals to (policy, issuer, key, actor, reviewer).
-    settlement_pins maps settlement ordinals to original settlement policies.
-    The independently retained checkpoint anchors the entire receipt chain.
-    Historical issuer keys must be disjoint from all approval keys; repeated
-    issuer keys across invoices are allowed. Pre-migration invoices outside
-    the root and journal are not independently decrypted by this operation.
-    """
     _check_checkpoint(checkpoint)
     if (not isinstance(database,PostgresDatabase) or type(upgrade_policy) is not BillingUpgradePolicy
             or database.target!=upgrade_policy.target or type(manifest_key) is not bytes or len(manifest_key)!=32
@@ -174,6 +165,24 @@ def read_billing_journal(database,*,checkpoint,upgrade_policy,manifest_key,root_
     _validate_root_policies(database,upgrade_policy,root_import_policy,root_settlement_policy)
     if isolated is not True or consent is not True:
         raise AccessDenied("explicit offline journal read consent required")
+
+
+def read_billing_journal(database,*,checkpoint,upgrade_policy,manifest_key,root_import_policy,
+        root_settlement_policy,root_issuer,root_evidence_key,actor,reviewer,
+        import_pins,settlement_pins,isolated=False,consent=False,max_rows=100000):
+    """Verify the exact bounded journal in one fresh read-only transaction.
+
+    import_pins maps import ordinals to (policy, issuer, key, actor, reviewer).
+    settlement_pins maps settlement ordinals to original settlement policies.
+    The independently retained checkpoint anchors the entire receipt chain.
+    Historical issuer keys must be disjoint from all approval keys; repeated
+    issuer keys across invoices are allowed. Pre-migration invoices outside
+    the root and journal are not independently decrypted by this operation.
+    """
+    _validate_readback(database,checkpoint=checkpoint,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
+        root_import_policy=root_import_policy,root_settlement_policy=root_settlement_policy,
+        root_issuer=root_issuer,root_evidence_key=root_evidence_key,actor=actor,reviewer=reviewer,
+        import_pins=import_pins,settlement_pins=settlement_pins,isolated=isolated,consent=consent,max_rows=max_rows)
     with database.transaction(read_only=True) as conn:
         try:
             return _read(conn,checkpoint,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,

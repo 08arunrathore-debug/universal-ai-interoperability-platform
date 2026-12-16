@@ -25,6 +25,7 @@ _MAGIC_V4 = b"UAIPPG04"
 _MAGIC_V5 = b"UAIPPG05"
 _MAGIC_V6 = b"UAIPPG06"
 _MAGIC_V7 = b"UAIPPG07"
+_MAGIC_V8 = b"UAIPPG08"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -90,6 +91,13 @@ class PostgresArchiveTools:
     def dump_fenced(self, target, archive):
         self._run(self._dump, ["--format=custom", "--schema=uai_persistence",
                                "--schema=uai_recovery_fence", "--extension=vector",
+                               "--no-owner", "--no-privileges", "--no-tablespaces",
+                               "--file=" + str(archive)], target)
+
+    def dump_journal(self, target, archive):
+        # Include the owner-only approval receipts, not just platform rows.
+        self._run(self._dump, ["--format=custom", "--schema=uai_persistence",
+                               "--schema=uai_billing_v20_write", "--extension=vector",
                                "--no-owner", "--no-privileges", "--no-tablespaces",
                                "--file=" + str(archive)], target)
 
@@ -173,6 +181,8 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
             fields.update(("schema_digest","receipt_digest","sequence_next"))
         if magic == _MAGIC_V7:
             fields.update(("fence_digest","acl_digest","approval_digest"))
+        if magic == _MAGIC_V8:
+            fields.update(("checkpoint_digest","readback_digest","schema_digest","acl_digest","sequence_next","upgrade_policy_digest"))
         if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
@@ -199,6 +209,13 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
             if (meta["version"]!=20 or any(not isinstance(meta[f],str) or not re.fullmatch(r"[a-f0-9]{64}",meta[f])
                     for f in ("fence_digest","acl_digest","approval_digest"))):
                 raise RecoveryError("invalid v20 fenced archive metadata")
+        if magic == _MAGIC_V8:
+            if (meta["version"]!=20 or not 9<=meta["major"]<=99
+                    or any(not isinstance(meta[f],str) or not re.fullmatch(r"[a-f0-9]{64}",meta[f])
+                        for f in ("checkpoint_digest","readback_digest","schema_digest","acl_digest","upgrade_policy_digest"))
+                    or type(meta["sequence_next"]) is not int
+                    or not 1<=meta["sequence_next"]<=2**63-1):
+                raise RecoveryError("invalid v20 journal archive metadata")
         first = verified.read(5)
         if first != b"PGDMP":
             raise RecoveryError("invalid custom archive")

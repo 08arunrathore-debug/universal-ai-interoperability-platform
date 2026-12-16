@@ -78,6 +78,15 @@ class _Tools:
                 stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
         _drain_fixture_backend(self.control_dsn,target.database,application="pg_dump")
 
+    def dump_journal(self, target, archive):
+        with archive.open("wb") as output:
+            subprocess.run(["docker", "exec", "uai-postgres-ci", "pg_dump",
+                "--no-password", "--username="+target.role, "--dbname="+target.database,
+                "--format=custom", "--schema=uai_persistence", "--schema=uai_billing_v20_write",
+                "--extension=vector", "--no-owner", "--no-privileges", "--no-tablespaces"],
+                stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=60)
+        _drain_fixture_backend(self.control_dsn,target.database,application="pg_dump")
+
     def restore(self, target, archive):
         with archive.open("rb") as source:
             subprocess.run(["docker", "exec", "-i", "uai-postgres-ci", "pg_restore",
@@ -238,6 +247,6 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         # The durable import changes the committed original source; run only
         # after all previous archive and recovery checks finish.
         from native_v20_durable_import_rehearsal import verify_durable_import
-        verify_durable_import(test,reference,upgrade_policy=policy,manifest_key=upgrade_manifest_key)
+        verify_durable_import(test,reference,upgrade_policy=policy,manifest_key=upgrade_manifest_key,tools=tools)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")

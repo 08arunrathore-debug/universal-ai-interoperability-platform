@@ -15,7 +15,7 @@ from platform_core.postgres_v20_durable_settlement import (
 
 
 def verify_durable_settlement(test,database,*,prior,upgrade_policy,manifest_key,issuer,key,
-        actor,reviewer,import_result,binding,amount):
+        actor,reviewer,import_result,binding,amount,tools):
     now=datetime.now(timezone.utc)
     operator,reviewer_key=(Ed25519PrivateKey.generate() for _ in range(2))
     policy=SettlementPolicy(database.target.database,issuer.tenant_id,issuer.project_id,
@@ -113,4 +113,4 @@ def verify_durable_settlement(test,database,*,prior,upgrade_policy,manifest_key,
     from native_v20_import_journal_rehearsal import verify_import_journal
     verify_import_journal(test,database,prior=prior,upgrade_policy=upgrade_policy,
         manifest_key=manifest_key,issuer=issuer,key=key,actor=actor,reviewer=reviewer,
-        import_result=import_result,settlement_policy=policy,settlement_result=result)
+        import_result=import_result,settlement_policy=policy,settlement_result=result,tools=tools)

@@ -20,7 +20,7 @@ from platform_core.postgres_v20_offline_archive import _snapshot
 from platform_core.recovery import RecoveryError
 
 
-def verify_durable_import(test,database,*,upgrade_policy,manifest_key):
+def verify_durable_import(test,database,*,upgrade_policy,manifest_key,tools):
     test.assertEqual(database.target.database,"uai_ci_v19_reference")
     tenant,project="t","native-task-api"
     actor,reviewer=Principal(tenant,upgrade_policy.operator),Principal(tenant,upgrade_policy.reviewer)
@@ -134,4 +134,4 @@ def verify_durable_import(test,database,*,upgrade_policy,manifest_key):
     from native_v20_durable_settlement_rehearsal import verify_durable_settlement
     verify_durable_settlement(test,database,prior=policy,upgrade_policy=upgrade_policy,
         manifest_key=manifest_key,issuer=issuer,key=key,actor=actor,reviewer=reviewer,
-        import_result=result,binding=binding,amount=amount)
+        import_result=result,binding=binding,amount=amount,tools=tools)
