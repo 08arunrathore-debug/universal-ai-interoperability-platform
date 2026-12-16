@@ -29,6 +29,7 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
         settlement_policy=settlement_policy,settlement_approval=settlement_result["approval_sha256"],
         settlement_manifest=settlement_result["post_manifest_sha256"],isolated=True,consent=True)
     checkpoint=checkpoint_from_settled_readback(root)
+    root_issuer,root_key=issuer,key
     with database.transaction(read_only=True) as conn:
         before=capture_candidate_connection(conn,manifest_key)
         _,_,_,tariff,invoice,*_=_verify_import(conn,issuer=issuer,key=key,import_id=root["import_receipt_id"])
@@ -144,7 +145,7 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
     test.assertEqual(preview3(),next_plan)
     print("Native v20 import journal: two durable imports, parent checkpoint, stale and duplicate denial, rollback and tamper detection verified")
     from native_v20_settlement_journal_rehearsal import verify_settlement_journal
-    settled=verify_settlement_journal(test,database,checkpoint=final,root_import_policy=prior,
+    settled,settlement_pins=verify_settlement_journal(test,database,checkpoint=final,root_import_policy=prior,
         root_settlement_policy=settlement_policy,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
         issuer=issuer,key=key,actor=actor,reviewer=reviewer,imports=((first,policy),(second,policy2)))
     preview4,_,_,_=operation(settled,4)
@@ -181,8 +182,62 @@ def verify_import_journal(test,database,*,prior,upgrade_policy,manifest_key,issu
     approved_import,approved_policy=positive_import(settled,5)
     overlap,overlap_policy=positive_import(approved_import["checkpoint"],6)
     from native_v20_settlement_journal_rehearsal import verify_approved_journal_settlement
-    verify_approved_journal_settlement(test,database,checkpoint=overlap["checkpoint"],
+    tip,positive_policy=verify_approved_journal_settlement(test,database,checkpoint=overlap["checkpoint"],
         root_import_policy=prior,root_settlement_policy=settlement_policy,
         upgrade_policy=upgrade_policy,manifest_key=manifest_key,issuer=positive_issuer,
         key=key,actor=actor,reviewer=reviewer,entry=approved_import,import_policy=approved_policy,
         overlap=overlap,overlap_policy=overlap_policy,binding=binding,amount=amount)
+
+    from platform_core.postgres_v20_journal_readback import read_billing_journal
+    import_pins={1:(policy,issuer,key,actor,reviewer),
+        2:(policy2,issuer,key,actor,reviewer),
+        5:(approved_policy,positive_issuer,key,actor,reviewer),
+        6:(overlap_policy,positive_issuer,key,actor,reviewer)}
+    settlement_pins[7]=positive_policy
+    read_args=dict(checkpoint=tip,upgrade_policy=upgrade_policy,manifest_key=manifest_key,
+        root_import_policy=prior,root_settlement_policy=settlement_policy,
+        root_issuer=root_issuer,root_evidence_key=root_key,actor=actor,reviewer=reviewer,
+        import_pins=import_pins,settlement_pins=settlement_pins,isolated=True,consent=True)
+    def read(**changes):
+        return read_billing_journal(database,**dict(read_args,**changes))
+    verified=read()
+    test.assertEqual(read(),verified)
+    test.assertEqual(verified["verified_operations"],7)
+    test.assertTrue(verified["verified"])
+    test.assertFalse(verified["payment_performed"])
+    test.assertFalse(verified["runtime_activated"])
+    test.assertEqual(verified["root"]["disposition"],"approved")
+    test.assertEqual([(i["import_ordinal"],i["settlement_ordinal"],i["disposition"])
+        for i in verified["imports"]],[(1,3,"disputed"),(2,4,"disputed"),
+        (5,7,"approved"),(6,None,"unsettled")])
+    test.assertEqual(verified["imports"][2]["approved_micro"],amount)
+    with test.assertRaises(AccessDenied):
+        read(consent=False)
+    with test.assertRaises(AccessDenied):
+        read(reviewer=actor)
+    with test.assertRaises(IntegrityError):
+        read(checkpoint=dict(tip,tip_sha256="0"*64))
+    with test.assertRaises(ValueError):
+        read(settlement_pins={3:settlement_pins[3],4:settlement_pins[4]})
+    with test.assertRaises(IntegrityError):
+        read(settlement_pins=settlement_pins | {7:settlement_pins[3]})
+    with test.assertRaises(IntegrityError):
+        read(import_pins=import_pins | {5:(approved_policy,positive_issuer,
+            replace(key,key=b"x"*32),actor,reviewer)})
+    with test.assertRaises(IntegrityError):
+        read(root_issuer=replace(root_issuer,public_key=prior.operator_key))
+    with test.assertRaises(IntegrityError):
+        read(import_pins=import_pins | {5:(approved_policy,
+            replace(positive_issuer,public_key=policy.operator_key),key,actor,reviewer)})
+    with database.transaction() as conn:
+        stored=conn.execute("SELECT result_json FROM uai_billing_v20_write.operation_journal WHERE ordinal=7").fetchone()[0]
+        conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=7",
+            ('{"tampered":true}',))
+    try:
+        with test.assertRaises(IntegrityError):
+            read()
+    finally:
+        with database.transaction() as conn:
+            conn.execute("UPDATE uai_billing_v20_write.operation_journal SET result_json=%s WHERE ordinal=7",(stored,))
+    test.assertEqual(read(),verified)
+    print("Native v20 standalone journal readback: seven operations, exact trust pins, signed evidence and tamper rejection verified")
