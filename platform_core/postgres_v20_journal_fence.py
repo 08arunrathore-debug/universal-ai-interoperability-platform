@@ -12,7 +12,7 @@ from .postgres_authenticated_invoice import _canonical, _sha
 from .postgres_billing_reconciliation import _utc
 from .postgres_billing_schema_candidate import _TABLES, capture_candidate_connection
 from .postgres_backup import _check_isolated_connection
-from .postgres_fence_backup import _verify_hold
+from .postgres_fence_backup import _verify_hold, _hash_fence_inventory
 from .postgres_persistence import LOCK_KEY
 from .postgres_recovery_quarantine import _quarantine, _verify_fence
 from .postgres_recovery_release import _create_release_sidecar, _install_guards, _verify_release_inventory
@@ -92,6 +92,17 @@ _PRESERVED=tuple(t for t in _TABLES if t.startswith("uai_persistence.billing_")
     or t=="uai_persistence.execution_token_usage")
 
 
+def _fence_checkpoint(conn,plan,post,post_sequence,preserved,key,max_rows):
+    acl=_fingerprint(_bounded(conn,_ACL.replace("'uai_persistence'","'uai_recovery_fence'")))
+    hold_acl=_fingerprint(_bounded(conn,_ACL.replace("'uai_persistence'","'uai_recovery_hold'")))
+    return dict(version=1,approval_sha256=_sha(_canonical(plan)),
+        journal_checkpoint_sha256=_sha(_canonical(plan["checkpoint"])),
+        manifest_sha256=post.digest,sequence_next=post_sequence,preserved_sha256=preserved.digest,
+        fence_sha256=_hash_fence_inventory(conn,key=key,max_rows=max_rows,
+            domain=b"uai-v20-held-journal-fence-checkpoint-v1"+bytes(1)),
+        fence_acl_sha256=acl,hold_acl_sha256=hold_acl)
+
+
 def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows):
     report=plan["reconciliation"]
     policy.approval.endpoint.check(conn)
@@ -135,6 +146,7 @@ def _postcheck(conn,policy,plan,op,rev,post,post_sequence,preserved,key,max_rows
                 evidence.external_effects_reconciled,evidence.identity_and_credentials_rotated,post_sequence)):
         raise RecoveryError("committed journal recovery receipt changed")
     _signatures(policy,plan,bytes(rows[0][4]),bytes(rows[0][5]))
+    return _fence_checkpoint(conn,plan,post,post_sequence,preserved,key,max_rows)
 
 
 def fence_held_billing_journal(restored,reference,source,key,*,policy,reference_endpoint,
@@ -187,11 +199,13 @@ def fence_held_billing_journal(restored,reference,source,key,*,policy,reference_
                 _window(conn,policy),post_sequence))
             for column in ("approval_sha256","approval_json","operator_signature","reviewer_signature","completed_at","sequence_next"):
                 conn.execute("ALTER TABLE uai_recovery_fence.release_receipt ALTER COLUMN "+column+" SET NOT NULL")
-            _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,preserved,manifest_key,max_rows)
+            fence_checkpoint=_postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,preserved,manifest_key,max_rows)
         with restored.transaction(read_only=True) as conn:
-            _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,preserved,manifest_key,max_rows)
+            if _postcheck(conn,policy,approved,operator_signature,reviewer_signature,post,post_sequence,preserved,manifest_key,max_rows)!=fence_checkpoint:
+                raise RecoveryError("journal fence checkpoint changed after commit")
         return dict(summary,approval_sha256=_sha(raw),manifest_sha256=post.digest,sequence_next=post_sequence,
             guarded_tables=len(_SCOPED_V20),held=True,postcommit_verified=True,
+            fence_checkpoint=fence_checkpoint,
             historical_projects_released=False,release_authorized=False,connect_granted=False,
             runtime_activated=False,payment_performed=False)
     except (AccessDenied,IntegrityError,RecoveryError):
