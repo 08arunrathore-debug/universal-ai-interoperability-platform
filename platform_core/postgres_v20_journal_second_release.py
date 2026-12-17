@@ -282,6 +282,19 @@ def release_second_journal_hold(database,reference,source,key,*,original_source,
         raise RecoveryError("second journal hold release failed or outcome unknown; keep target isolated") from None
 
 
+def _read_released_connection(conn,policy,prior,original,meta,trust,fence_checkpoint,expected,approved,release_checkpoint):
+    _snapshot(conn,policy,prior,original,meta,trust,fence_checkpoint,expected,released=True)
+    rows=conn.execute("""SELECT CASE WHEN octet_length(operator_signature)=64 THEN operator_signature END,
+        CASE WHEN octet_length(reviewer_signature)=64 THEN reviewer_signature END
+        FROM uai_recovery_v20_release.receipt LIMIT 2""").fetchall()
+    if len(rows)!=1 or any(type(sig) is not bytes for sig in rows[0]):
+        raise RecoveryError("invalid second journal release signatures")
+    actual=_release_checkpoint(conn,policy,approved,*rows[0])
+    if actual!=release_checkpoint:
+        raise IntegrityError("independent second journal release checkpoint mismatch")
+    return actual
+
+
 def read_released_billing_journal(database,reference,source,key,*,original_source,original_key,
         policy,prior,reference_endpoint,checkpoint,fence_checkpoint,release_checkpoint,
         upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,root_issuer,
@@ -306,16 +319,8 @@ def read_released_billing_journal(database,reference,source,key,*,original_sourc
 
         def read():
             with database.transaction(read_only=True) as conn:
-                _snapshot(conn,policy,prior,original,meta,trust,fence_checkpoint,expected,released=True)
-                rows=conn.execute("""SELECT CASE WHEN octet_length(operator_signature)=64 THEN operator_signature END,
-                    CASE WHEN octet_length(reviewer_signature)=64 THEN reviewer_signature END
-                    FROM uai_recovery_v20_release.receipt LIMIT 2""").fetchall()
-                if len(rows)!=1 or any(type(sig) is not bytes for sig in rows[0]):
-                    raise RecoveryError("invalid second journal release signatures")
-                actual=_release_checkpoint(conn,policy,approved,*rows[0])
-                if actual!=release_checkpoint:
-                    raise IntegrityError("independent second journal release checkpoint mismatch")
-                return actual
+                return _read_released_connection(conn,policy,prior,original,meta,trust,
+                    fence_checkpoint,expected,approved,release_checkpoint)
 
         result=read()
         if read()!=result or _reference(reference,reference_endpoint,meta["major"],manifest_key,max_rows)!=expected:
