@@ -197,6 +197,34 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding,*,issu
                             inspect_billing_denials(conn,profile)
                         raise _Rollback()
             test.assertTrue(inspect_billing_denials(conn,profile)["billing_denials_verified"])
+            from platform_core.postgres_v20_billing_service_profiles import inspect_billing_service
+            # A disposable fresh role has no inherited application permissions.
+            with test.assertRaises(_Rollback):
+                with conn.transaction():
+                    conn.execute("CREATE ROLE uai_ci_v20_billing_review LOGIN")
+                    role="uai_ci_v20_billing_review"
+                    args=dict(name="billing-metadata")
+                    report=inspect_billing_service(conn,database,role,**args)
+                    test.assertFalse(report["verified"])
+                    for kind,resource,privilege in report["missing"]:
+                        conn.execute(f"GRANT {privilege} ON {kind} {resource} TO {role}")
+                    test.assertTrue(inspect_billing_service(conn,database,role,**args)["verified"])
+                    for grant in ("SELECT ON uai_persistence.billing_evidence_bundles",
+                                  "UPDATE ON uai_persistence.billing_invoice_imports",
+                                  "SELECT ON uai_persistence.billing_upgrade_receipts"):
+                        with test.assertRaises(_Rollback):
+                            with conn.transaction():
+                                conn.execute(f"GRANT {grant} TO {role}")
+                                with test.assertRaises(RuntimeRoleError):
+                                    inspect_billing_service(conn,database,role,**args)
+                                raise _Rollback()
+                    args=dict(name="billing-evidence")
+                    report=inspect_billing_service(conn,database,role,**args)
+                    test.assertFalse(report["verified"])
+                    for kind,resource,privilege in report["missing"]:
+                        conn.execute(f"GRANT {privilege} ON {kind} {resource} TO {role}")
+                    test.assertTrue(inspect_billing_service(conn,database,role,**args)["verified"])
+                    raise _Rollback()
             # No candidate schema, synthetic rows, ledger or ACL changes commit.
             raise _Rollback()
     with database.transaction(read_only=True) as conn:
