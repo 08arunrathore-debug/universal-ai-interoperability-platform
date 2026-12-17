@@ -854,3 +854,33 @@ or independent production recovery acceptance. The second hold remains in
 place. No grants, payment, new project provisioning or activation occur.
 Any future recovery release requires a distinct independently approved
 operation; no existing v20 gate is broadened to permit it.
+
+## Independently signed second journal recovery release
+
+A separately reviewed recovery policy authorizes only removal of the offline
+hold from the independently restored UAIPPG09 target. Both authenticated
+archives and independently retained journal/fence checkpoints remain required.
+The target and independently migrated empty reference are distinct from both
+historical source databases. Fresh signing keys are disjoint from pinned
+historical migration, recovery, root/journal approval and issuer keys; the
+historical policy fingerprints are checked against the preserved receipt
+chain. External host fencing, effects reconciliation and identity/credential
+rotation require new target-specific attestation digests. These attestations
+are independently supplied, not external actions performed by the code.
+The new signature domain binds the target, reference, archive commitments,
+policy identities, and independently matched base schema/ACL. Under fixed
+platform, fence and billing receipt locks the complete historical snapshot
+is verified again. A separate owner-only signed receipt and hold removal
+commit atomically; the same historical commitments and guard inventory are
+verified before and after commit. The previous hold ACL commitment remains
+historical evidence after removal, not a claim that the hold still exists.
+
+Disposable acceptance exercises missing consent, invalid signatures, expired
+approval, historical key reuse, reused external attestations, reference drift,
+rollback after hold removal, exact preservation of historical platform and
+journal evidence, replay refusal and continued historical write/CONNECT denial.
+The original held readback continues to require a hold. No historical project
+is reopened, no new project is provisioned, no role grants or runtime CONNECT
+are issued, and no payment is performed. Production acceptance and runtime
+compatibility remain separate. This operation does not decrypt historical
+invoice evidence again or authorize runtime activation.

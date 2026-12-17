@@ -31,7 +31,7 @@ def _check_fence_checkpoint(value):
         raise ValueError("independently retained fenced journal checkpoint required")
 
 
-def _read_connection(conn,policy,meta,checkpoint,fence_checkpoint,upgrade_policy,manifest_key,max_rows,*,restored_endpoint=None):
+def _read_connection(conn,policy,meta,checkpoint,fence_checkpoint,upgrade_policy,manifest_key,max_rows,*,restored_endpoint=None,released=False):
     rows=conn.execute("""SELECT approval_json,operator_signature,reviewer_signature
         FROM uai_recovery_fence.release_receipt LIMIT 2""").fetchall()
     if len(rows)!=1 or not isinstance(rows[0][0],str) or not 2<=len(rows[0][0])<=131072:
@@ -63,7 +63,11 @@ def _read_connection(conn,policy,meta,checkpoint,fence_checkpoint,upgrade_policy
     post=RecoveryManifest(20,meta["major"],fence_checkpoint["manifest_sha256"])
     preserved=RecoveryManifest(20,meta["major"],fence_checkpoint["preserved_sha256"])
     actual=_postcheck(conn,policy,plan,bytes(op),bytes(rev),post,
-        fence_checkpoint["sequence_next"],preserved,manifest_key,max_rows,restored_endpoint=restored_endpoint)
+        fence_checkpoint["sequence_next"],preserved,manifest_key,max_rows,restored_endpoint=restored_endpoint,released=released)
+    # The new signed release separately verifies removal of the hold. All
+    # other historical commitments must remain exactly unchanged.
+    if released:
+        actual=dict(actual,hold_acl_sha256=fence_checkpoint["hold_acl_sha256"])
     if actual!=fence_checkpoint:
         raise RecoveryError("independent fenced journal checkpoint mismatch")
     return dict(checkpoint=dict(actual),source=report["source"],target=report["target"],
