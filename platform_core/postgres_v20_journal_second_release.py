@@ -4,6 +4,8 @@ Only the hold is removed; the historical fence remains permanent. No
 CONNECT, role grants, runtime activation, historical access or payment.
 """
 import json
+import re
+from datetime import timezone
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -209,6 +211,35 @@ def _receipt(conn,policy,plan,op,rev):
     return _sha(raw)
 
 
+_RELEASE_CHECKPOINT_FIELDS=frozenset(("version","approval_sha256","fence_checkpoint_sha256",
+    "receipt_sha256","receipt_catalog_sha256","receipt_acl_sha256"))
+
+
+def _check_release_checkpoint(checkpoint):
+    if (type(checkpoint) is not dict or set(checkpoint)!=_RELEASE_CHECKPOINT_FIELDS
+            or type(checkpoint["version"]) is not int or checkpoint["version"]!=1
+            or any(type(checkpoint[field]) is not str or not re.fullmatch(r"[0-9a-f]{64}",checkpoint[field])
+                for field in _RELEASE_CHECKPOINT_FIELDS-{"version"})):
+        raise ValueError("independently retained second journal release checkpoint required")
+
+
+def _release_checkpoint(conn,policy,plan,op,rev):
+    """Commit to complete receipt bytes and reviewed catalog/ACL, not just its plan."""
+    digest=_receipt(conn,policy,plan,op,rev)
+    catalog={category:_bounded(conn,query.replace("'uai_persistence'","'uai_recovery_v20_release'"))
+        for category,query in _SCHEMA.items()}
+    for category in ("triggers","routines","extensions","policies","sequences","sequence_ownership"):
+        if catalog[category]:
+            raise RecoveryError("unexpected second journal release receipt object")
+    acl=_bounded(conn,_ACL.replace("'uai_persistence'","'uai_recovery_v20_release'"))
+    completed=conn.execute("SELECT completed_at FROM uai_recovery_v20_release.receipt").fetchone()[0]
+    return dict(version=1,approval_sha256=digest,fence_checkpoint_sha256=plan["fence_checkpoint_sha256"],
+        receipt_sha256=_sha(_canonical([1,20,digest,_canonical(plan).decode("ascii"),
+            op.hex(),rev.hex(),completed.astimezone(timezone.utc).isoformat()])),
+        receipt_catalog_sha256=_sha(_canonical({k:_schema_fingerprint(k,v) for k,v in catalog.items()})),
+        receipt_acl_sha256=_fingerprint(acl))
+
+
 def release_second_journal_hold(database,reference,source,key,*,original_source,original_key,
         policy,prior,reference_endpoint,checkpoint,fence_checkpoint,upgrade_policy,manifest_key,
         root_import_policy,root_settlement_policy,root_issuer,root_evidence_key,actor,reviewer,
@@ -235,16 +266,64 @@ def release_second_journal_hold(database,reference,source,key,*,original_source,
             from .postgres_v20_held_release import _persist_receipt
             _persist_receipt(conn,policy,approved,operator_signature,reviewer_signature)
             conn.execute("DROP SCHEMA uai_recovery_hold RESTRICT")
-            digest=_receipt(conn,policy,approved,operator_signature,reviewer_signature)
+            release_checkpoint=_release_checkpoint(conn,policy,approved,operator_signature,reviewer_signature)
             _snapshot(conn,policy,prior,original,meta,trust,fence_checkpoint,expected,released=True)
         with database.transaction(read_only=True) as conn:
-            if _receipt(conn,policy,approved,operator_signature,reviewer_signature)!=digest:
-                raise RecoveryError("second journal postcommit receipt changed")
             _snapshot(conn,policy,prior,original,meta,trust,fence_checkpoint,expected,released=True)
-        return dict(approval_sha256=digest,postcommit_verified=True,hold_removed=True,
+            if _release_checkpoint(conn,policy,approved,operator_signature,reviewer_signature)!=release_checkpoint:
+                raise RecoveryError("second journal postcommit receipt changed")
+        return dict(approval_sha256=release_checkpoint["approval_sha256"],
+            release_checkpoint=release_checkpoint,postcommit_verified=True,hold_removed=True,
             historical_projects_released=False,runtime_activated=False,connect_granted=False,
             payment_performed=False)
     except (AccessDenied,IntegrityError,RecoveryError,ValueError):
         raise
     except Exception:
         raise RecoveryError("second journal hold release failed or outcome unknown; keep target isolated") from None
+
+
+def read_released_billing_journal(database,reference,source,key,*,original_source,original_key,
+        policy,prior,reference_endpoint,checkpoint,fence_checkpoint,release_checkpoint,
+        upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,root_issuer,
+        root_evidence_key,actor,reviewer,import_pins,settlement_pins,
+        isolated=False,consent=False,max_rows=100000):
+    """Verify a committed offline release against externally retained checkpoints.
+
+    The release policy is historical: no fresh approval window or write
+    authority is granted. The target and independent reference must still
+    be isolated. Return commitments only, never signatures or evidence.
+    """
+    _check_release_checkpoint(release_checkpoint)
+    trust=_trust(checkpoint,upgrade_policy,manifest_key,root_import_policy,root_settlement_policy,
+        root_issuer,root_evidence_key,actor,reviewer,import_pins,settlement_pins,max_rows)
+    try:
+        original,meta,expected=_prepare(database,reference,source,key,original_source,original_key,
+            policy,prior,reference_endpoint,trust,fence_checkpoint,isolated,consent)
+        approved=_plan(database,reference,policy,prior,reference_endpoint,trust,fence_checkpoint,meta,expected)
+        if (release_checkpoint["approval_sha256"]!=_sha(_canonical(approved))
+                or release_checkpoint["fence_checkpoint_sha256"]!=approved["fence_checkpoint_sha256"]):
+            raise IntegrityError("independent second journal release approval changed")
+
+        def read():
+            with database.transaction(read_only=True) as conn:
+                _snapshot(conn,policy,prior,original,meta,trust,fence_checkpoint,expected,released=True)
+                rows=conn.execute("""SELECT CASE WHEN octet_length(operator_signature)=64 THEN operator_signature END,
+                    CASE WHEN octet_length(reviewer_signature)=64 THEN reviewer_signature END
+                    FROM uai_recovery_v20_release.receipt LIMIT 2""").fetchall()
+                if len(rows)!=1 or any(type(sig) is not bytes for sig in rows[0]):
+                    raise RecoveryError("invalid second journal release signatures")
+                actual=_release_checkpoint(conn,policy,approved,*rows[0])
+                if actual!=release_checkpoint:
+                    raise IntegrityError("independent second journal release checkpoint mismatch")
+                return actual
+
+        result=read()
+        if read()!=result or _reference(reference,reference_endpoint,meta["major"],manifest_key,max_rows)!=expected:
+            raise RecoveryError("released journal or independent reference changed")
+        return dict(release_checkpoint=result,verified=True,hold_removed=True,
+            historical_projects_released=False,runtime_activated=False,connect_granted=False,
+            payment_performed=False)
+    except (AccessDenied,IntegrityError,RecoveryError,ValueError):
+        raise
+    except Exception:
+        raise RecoveryError("released journal verification rejected; keep target isolated") from None
