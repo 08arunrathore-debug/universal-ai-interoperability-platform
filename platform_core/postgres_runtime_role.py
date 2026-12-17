@@ -103,6 +103,10 @@ class ContextRuntimeRole:
 
     def _inspect(self, conn, *, version=None):
         tables, sequence_allowed = self._profile(SchemaMigrator._ledger(conn) if version is None else version)
+        return self._inspect_inventory(conn, tables, sequence_allowed)
+
+    def _inspect_inventory(self, conn, tables, sequence_allowed):
+        """Private fixed-inventory inspection; public grant gates stay unchanged."""
         row = conn.execute(
             """SELECT oid, rolsuper, rolcreaterole, rolcreatedb, rolreplication,
                       rolbypassrls, rolcanlogin
