@@ -14,6 +14,7 @@ from platform_core.postgres_recovery_release import ReleaseEvidence
 from platform_core.postgres_v20_durable_import import _sequence
 from platform_core.postgres_v20_journal_second_release import (
     preview_second_journal_release,release_second_journal_hold,second_journal_release_payload,
+    read_released_billing_journal,
     _receipt,
 )
 from platform_core.postgres_v20_recovery_fence import RecoveryApprovalPolicy
@@ -114,4 +115,65 @@ def verify_second_journal_release(test,target,reference,source,key,*,failed,trus
     with test.assertRaisesRegex(psycopg.errors.RaiseException,"historical project"):
         with target.transaction() as conn:
             conn.execute("UPDATE uai_persistence.billing_invoice_imports SET source_id=source_id")
-    print("Native v20 second journal release: distinct keys, independent reference, atomic hold removal, rollback and preserved historical fence verified")
+    # Retain the actual commit checkpoint independently; never derive trust
+    # from a later read of the destination receipt.
+    retained=dict(result["release_checkpoint"])
+    test.assertEqual(retained["approval_sha256"],result["approval_sha256"])
+    def read(**changes):
+        return read_released_billing_journal(target,reference,source,key,
+            **dict(dict(args,release_checkpoint=retained),**changes))
+    verified=read()
+    test.assertTrue(verified["verified"])
+    test.assertEqual(verified["release_checkpoint"],retained)
+    test.assertEqual(verified,read())
+    for field in ("historical_projects_released","runtime_activated","connect_granted","payment_performed"):
+        test.assertFalse(verified[field])
+    with test.assertRaises(AccessDenied):
+        read(consent=False)
+    with test.assertRaises(ValueError):
+        read(release_checkpoint={"version":1})
+    with test.assertRaises(IntegrityError):
+        read(release_checkpoint=dict(retained,approval_sha256="0"*64))
+    with test.assertRaises(IntegrityError):
+        read(release_checkpoint=dict(retained,receipt_sha256="0"*64))
+
+    # The complete checkpoint also binds the completion timestamp, which
+    # is not part of either reviewer's signed approval plan.
+    with target.transaction() as conn:
+        completed=conn.execute("SELECT completed_at FROM uai_recovery_v20_release.receipt").fetchone()[0]
+        conn.execute("UPDATE uai_recovery_v20_release.receipt SET completed_at=completed_at+interval '1 second'")
+    try:
+        with test.assertRaisesRegex(IntegrityError,"release checkpoint mismatch"):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("UPDATE uai_recovery_v20_release.receipt SET completed_at=%s",(completed,))
+    with target.transaction() as conn:
+        conn.execute("ALTER TABLE uai_recovery_v20_release.receipt ADD CONSTRAINT unexpected CHECK (true)")
+    try:
+        with test.assertRaisesRegex(IntegrityError,"release checkpoint mismatch"):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("ALTER TABLE uai_recovery_v20_release.receipt DROP CONSTRAINT unexpected")
+    with target.transaction() as conn:
+        conn.execute("UPDATE uai_recovery_v20_release.receipt SET operator_signature=reviewer_signature, reviewer_signature=operator_signature")
+    try:
+        with test.assertRaises(IntegrityError):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("UPDATE uai_recovery_v20_release.receipt SET operator_signature=reviewer_signature, reviewer_signature=operator_signature")
+    with target.transaction() as conn:
+        conn.execute("GRANT SELECT ON uai_recovery_v20_release.receipt TO PUBLIC")
+    try:
+        with test.assertRaisesRegex(RecoveryError,"receipt privileges changed"):
+            read()
+    finally:
+        with target.transaction() as conn:
+            conn.execute("REVOKE SELECT ON uai_recovery_v20_release.receipt FROM PUBLIC")
+    test.assertEqual(verified,read())
+    with target.transaction(read_only=True) as conn:
+        test.assertEqual(snapshot(conn),before)
+        test.assertFalse(_hold_present(conn))
+    print("Native v20 second journal release and independent readback: distinct keys, independent reference, atomic hold removal, rollback and preserved historical fence verified")

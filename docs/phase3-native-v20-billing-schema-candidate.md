@@ -884,3 +884,35 @@ is reopened, no new project is provisioned, no role grants or runtime CONNECT
 are issued, and no payment is performed. Production acceptance and runtime
 compatibility remain separate. This operation does not decrypt historical
 invoice evidence again or authorize runtime activation.
+
+
+## Independent committed second journal release readback
+
+The successful offline release now returns a separately retainable versioned
+checkpoint binding the signed release approval, original fencing checkpoint,
+complete release receipt (including both signatures and the recorded
+completion timestamp), and the release receipt's catalog and ACL inventory.
+The checkpoint is computed inside the release transaction and compared in
+a fresh postcommit connection. It must be retained independently at
+successful commit; existing releases without a retained checkpoint are not
+retroactively certified by calculating one from the target.
+
+The standalone readback repeats authentication of both archive generations
+and verifies the original signed migration, journal and fencing commitments,
+the distinct isolated destination, independently migrated reference, historical
+trust pins, permanent guard inventory, absence of the hold and absence of
+activation authority. It reconstructs the exact signed release plan, checks
+the two historical release signatures at recorded completion, then compares
+the entire release checkpoint in two independent read-only transactions.
+It checks the independent reference again before returning. No historical
+approval is treated as a new authorization window. The bounded report
+exposes commitments only, never raw signatures, keys or invoice evidence.
+
+Disposable acceptance verifies repeatable readback, consent and malformed
+or stale checkpoint denial, completion timestamp and constraint drift,
+signature tampering, PUBLIC receipt grants, and unchanged historical
+billing/usage and quarantine state. This does not perform a PostgreSQL
+server restart, independently decrypt pre-migration evidence, authorize
+runtime access, grant CONNECT, open historical projects or perform payment.
+The released target must remain offline; runtime compatibility and independent
+production acceptance are separate pending tasks.
