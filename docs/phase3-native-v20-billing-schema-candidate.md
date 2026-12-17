@@ -921,3 +921,8 @@ production acceptance are separate pending tasks.
 ### Candidate runtime billing isolation
 
 The offline `postgres_v20_role_inventory` review preserves each reviewed v19 profile and adds explicit empty permissions for all five v20 billing/upgrade tables. The owner-side check verifies the exact candidate ledger and relation inventory, unprivileged login identity, absence of role memberships and effective table/column privileges including grant options. Disposable PostgreSQL rehearsal injects and rolls back table and column grants. This is a narrow denial check, not a full runtime preflight or tenant isolation guarantee. No active profile, migration registration, CONNECT grant, recovery fence or listener activation changes. Dedicated billing service privileges and full deployment preflight remain pending.
+
+
+### Staged billing service reader profiles
+
+Two offline proposed inventories separate invoice/usage metadata from encrypted evidence and signed settlement records. Both deny all writes, audit and migration ledger access, upgrade receipts and sequence privileges. The exact effective privilege inspector reports missing grants and rejects excess permissions; it cannot configure grants or activate a runtime. Disposable rollback-only acceptance uses a fresh login and injects excessive access. These are trusted service-level inventories, not tenant isolation or user-facing authorization. Existing owner-only cryptographic verification remains unchanged. Scoped APIs, full deployment preflight, recovery-aware activation and production acceptance remain pending.
