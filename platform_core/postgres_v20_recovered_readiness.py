@@ -12,7 +12,6 @@ from .postgres_authenticated_invoice import _canonical, _sha
 from .postgres_billing_reconciliation import _utc
 from .postgres_billing_upgrade_approval import BillingUpgradePolicy
 from .postgres_persistence import PostgresTarget
-from .postgres_runtime_role import ExternalActionRuntimeRole
 from .postgres_v20_journal_second_release import (
     _check_release_checkpoint, _plan, _prepare, _read_released_connection,
     _trust, _reference,
@@ -69,8 +68,8 @@ def _inspect_roles(conn, roles):
                         (role,)).fetchone() != (False,):
             raise RecoveryError("candidate service CONNECT forbidden")
         for schema in _SCHEMAS:
-            if conn.execute("""SELECT pg_catalog.has_schema_privilege(%s,%s,'USAGE'),
-                pg_catalog.has_schema_privilege(%s,%s,'CREATE')""",
+            if conn.execute("""SELECT pg_catalog.has_schema_privilege(%s::name,%s::text,'USAGE'),
+                pg_catalog.has_schema_privilege(%s::name,%s::text,'CREATE')""",
                 (role, schema, role, schema)).fetchone() != (False, False):
                 raise RecoveryError("candidate service schema access forbidden")
         # Exact signed catalogue/ACL verification in this same transaction
