@@ -176,6 +176,27 @@ def verify_billing_schema_candidate(test,database,report,recorded,binding,*,issu
                     for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER"):
                         test.assertFalse(conn.execute("SELECT pg_catalog.has_table_privilege(%s,%s,%s)",
                             (role,table,privilege)).fetchone()[0])
+            from platform_core.postgres_runtime_role import ContextRuntimeRole, RuntimeRoleError
+            from platform_core.postgres_v20_role_inventory import inspect_billing_denials
+            login = conn.execute("""SELECT rolname FROM pg_catalog.pg_roles
+                WHERE rolname LIKE 'uai_ci_%' AND rolname<>current_user AND rolcanlogin
+                AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb
+                AND NOT rolreplication AND NOT rolbypassrls
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members
+                    WHERE member=pg_roles.oid OR roleid=pg_roles.oid)
+                ORDER BY rolname LIMIT 1""").fetchone()
+            test.assertIsNotNone(login)
+            profile=ContextRuntimeRole(database,login[0])
+            test.assertTrue(inspect_billing_denials(conn,profile)["billing_denials_verified"])
+            for grant in ("SELECT", "SELECT (ciphertext)", "UPDATE (ciphertext)"):
+                with test.assertRaises(_Rollback):
+                    with conn.transaction():
+                        conn.execute(sql.SQL("GRANT "+grant+" ON uai_persistence.billing_evidence_bundles TO {}").format(
+                            sql.Identifier(login[0])))
+                        with test.assertRaises(RuntimeRoleError):
+                            inspect_billing_denials(conn,profile)
+                        raise _Rollback()
+            test.assertTrue(inspect_billing_denials(conn,profile)["billing_denials_verified"])
             # No candidate schema, synthetic rows, ledger or ACL changes commit.
             raise _Rollback()
     with database.transaction(read_only=True) as conn:
