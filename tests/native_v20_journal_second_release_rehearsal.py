@@ -176,4 +176,70 @@ def verify_second_journal_release(test,target,reference,source,key,*,failed,trus
     with target.transaction(read_only=True) as conn:
         test.assertEqual(snapshot(conn),before)
         test.assertFalse(_hold_present(conn))
+    # Separate read-only readiness review: all candidate roles, including
+    # billing readers, must be inert even though the hold has been removed.
+    from psycopg import sql
+    from platform_core.postgres_v20_recovered_readiness import (
+        _NAMES, _inspect_roles, preview_recovered_v20_readiness,
+        recovered_readiness_payload, verify_recovered_v20_readiness,
+    )
+    readiness_op,readiness_rev=(Ed25519PrivateKey.generate() for _ in range(2))
+    review_now=datetime.now(timezone.utc)
+    readiness_policy=BillingUpgradePolicy(target.target,endpoint,
+        "readiness-operator","readiness-reviewer",
+        readiness_op.public_key().public_bytes_raw(),readiness_rev.public_key().public_bytes_raw(),
+        (review_now-timedelta(minutes=1)).isoformat(),(review_now+timedelta(minutes=30)).isoformat())
+    roles={name:"uai_ci_v20_ready_"+str(i) for i,name in enumerate(sorted(_NAMES))}
+    with target.transaction() as conn:
+        for name in roles.values():
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(name)))
+    try:
+        readiness_args=dict(args,release_checkpoint=retained,readiness_policy=readiness_policy,roles=roles)
+        def ready(**changes):
+            return preview_recovered_v20_readiness(target,reference,source,key,
+                **dict(readiness_args,**changes))
+        with test.assertRaises(ValueError):
+            ready(roles={})
+        with test.assertRaises(ValueError):
+            ready(roles=dict(roles,context=roles["dispatch"]))
+        with test.assertRaises(AccessDenied):
+            ready(readiness_policy=replace(readiness_policy,operator_key=policy.approval.operator_key))
+        proposed=ready()
+        test.assertEqual(set(proposed["roles"]),_NAMES)
+        test.assertEqual(len({r["oid"] for r in proposed["roles"].values()}),len(_NAMES))
+        test.assertTrue(all(r["access"]=="denied" for r in proposed["roles"].values()))
+        signed=dict(plan=proposed,
+            operator_signature=readiness_op.sign(recovered_readiness_payload(readiness_policy,proposed,"operator")),
+            reviewer_signature=readiness_rev.sign(recovered_readiness_payload(readiness_policy,proposed,"reviewer")))
+        def verify_ready(**changes):
+            return verify_recovered_v20_readiness(target,reference,source,key,
+                **dict(dict(readiness_args,**signed),**changes))
+        reviewed=verify_ready()
+        test.assertTrue(reviewed["verified"])
+        test.assertEqual(reviewed["roles_checked"],len(_NAMES))
+        for field in ("historical_access_authorized","runtime_activated","connect_granted","deployment_authorized"):
+            test.assertFalse(reviewed[field])
+        with test.assertRaises(IntegrityError):
+            verify_ready(plan=dict(proposed,deployment_authorized=True))
+        with test.assertRaises(IntegrityError):
+            verify_ready(reviewer_signature=signed["operator_signature"])
+        # Effective role attributes and schema access are independently checked
+        # even before any planned privilege is granted; changes are rolled back.
+        with test.assertRaisesRegex(RecoveryError,"unprivileged login"):
+            with target.transaction() as conn:
+                conn.execute(sql.SQL("ALTER ROLE {} CREATEROLE").format(sql.Identifier(roles["context"])))
+                _inspect_roles(conn,roles)
+        with test.assertRaisesRegex(RecoveryError,"schema access forbidden"):
+            with target.transaction() as conn:
+                conn.execute(sql.SQL("GRANT USAGE ON SCHEMA uai_persistence TO {}").format(
+                    sql.Identifier(roles["billing-metadata"])))
+                _inspect_roles(conn,roles)
+        with target.transaction(read_only=True) as conn:
+            test.assertEqual(snapshot(conn),before)
+            test.assertFalse(_hold_present(conn))
+            test.assertEqual(_inspect_roles(conn,roles),proposed["roles"])
+    finally:
+        with target.transaction() as conn:
+            for name in roles.values():
+                conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
     print("Native v20 second journal release and independent readback: distinct keys, independent reference, atomic hold removal, rollback and preserved historical fence verified")
