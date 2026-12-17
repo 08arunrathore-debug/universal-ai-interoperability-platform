@@ -916,3 +916,8 @@ server restart, independently decrypt pre-migration evidence, authorize
 runtime access, grant CONNECT, open historical projects or perform payment.
 The released target must remain offline; runtime compatibility and independent
 production acceptance are separate pending tasks.
+
+
+### Candidate runtime billing isolation
+
+The offline `postgres_v20_role_inventory` review preserves each reviewed v19 profile and adds explicit empty permissions for all five v20 billing/upgrade tables. The owner-side check verifies the exact candidate ledger and relation inventory, unprivileged login identity, absence of role memberships and effective table/column privileges including grant options. Disposable PostgreSQL rehearsal injects and rolls back table and column grants. This is a narrow denial check, not a full runtime preflight or tenant isolation guarantee. No active profile, migration registration, CONNECT grant, recovery fence or listener activation changes. Dedicated billing service privileges and full deployment preflight remain pending.
