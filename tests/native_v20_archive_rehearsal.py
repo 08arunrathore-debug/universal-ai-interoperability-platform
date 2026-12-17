@@ -18,6 +18,53 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
     test.assertEqual(source.target,PostgresTarget("uai_ci_v19_reference","uai_ci_owner"))
     test.assertEqual(target.target,PostgresTarget("uai_ci_v20_restore","uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
+    from platform_core.native_deployment import _PROFILES
+    from platform_core.postgres_v20_deployment_preflight import preflight_v20
+    from psycopg import sql
+    names=sorted(set(_PROFILES)|{"external"})
+    runtime_roles={name:f"uai_ci_v20_pf_{i}" for i,name in enumerate(names)}
+    billing_roles={"billing-metadata":"uai_ci_v20_pf_meta","billing-evidence":"uai_ci_v20_pf_evidence"}
+    roles=list(runtime_roles.values())+list(billing_roles.values())
+    with source.transaction() as conn:
+        for role in roles:
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+    try:
+        args=dict(policy=policy,manifest_key=manifest_key,runtime_roles=runtime_roles,
+            billing_roles=billing_roles,schema_version=20,consent=True)
+        report=preflight_v20(source,**args)
+        test.assertTrue(report["offline_verified"])
+        test.assertEqual(report["runtime_profiles_checked"],23)
+        test.assertFalse(report["deployment_authorized"])
+        test.assertFalse(report["billing_profiles"]["billing-metadata"]["verified"])
+        with test.assertRaises(ValueError):
+            preflight_v20(source,**dict(args,schema_version=19))
+        with test.assertRaises(ValueError):
+            preflight_v20(source,**dict(args,consent=False))
+        with test.assertRaises(ValueError):
+            preflight_v20(source,**dict(args,runtime_roles={}))
+        with source.transaction() as conn:
+            conn.execute("CREATE SCHEMA uai_recovery_hold")
+        try:
+            with test.assertRaises(RecoveryError):
+                preflight_v20(source,**args)
+        finally:
+            with source.transaction() as conn:
+                conn.execute("DROP SCHEMA uai_recovery_hold")
+        with source.transaction() as conn:
+            conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(source.target.database),sql.Identifier(roles[0])))
+        try:
+            with test.assertRaises(RecoveryError):
+                preflight_v20(source,**args)
+        finally:
+            with source.transaction() as conn:
+                conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM {}").format(
+                    sql.Identifier(source.target.database),sql.Identifier(roles[0])))
+        test.assertEqual(preflight_v20(source,**args),report)
+    finally:
+        with source.transaction() as conn:
+            for role in roles:
+                conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
     key=os.urandom(32)
     with target.transaction(read_only=True) as conn:
         endpoint=NativeEndpoint(conn.info.host,int(conn.info.port))

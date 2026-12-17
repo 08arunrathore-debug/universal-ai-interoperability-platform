@@ -926,3 +926,8 @@ The offline `postgres_v20_role_inventory` review preserves each reviewed v19 pro
 ### Staged billing service reader profiles
 
 Two offline proposed inventories separate invoice/usage metadata from encrypted evidence and signed settlement records. Both deny all writes, audit and migration ledger access, upgrade receipts and sequence privileges. The exact effective privilege inspector reports missing grants and rejects excess permissions; it cannot configure grants or activate a runtime. Disposable rollback-only acceptance uses a fresh login and injects excessive access. These are trusted service-level inventories, not tenant isolation or user-facing authorization. Existing owner-only cryptographic verification remains unchanged. Scoped APIs, full deployment preflight, recovery-aware activation and production acceptance remain pending.
+
+
+### Offline deployment compatibility preflight
+
+`preflight_v20` requires explicit version 20, consent, original signed migration trust, pinned TLS endpoint and complete distinct role inventory. It verifies the ordinary committed source manifest before and after inspection, rejects recovery sidecars and direct CONNECT grants, checks billing denials for all reviewed runtime profiles and reports missing proposed reader grants. It does not certify ordinary runtime permissions, grant access, authorize deployment or release recovered databases. Journal-mutated and recovered targets remain outside this preflight. Disposable acceptance covers missing consent, wrong version, incomplete inventory, recovery hold and CONNECT refusal.
