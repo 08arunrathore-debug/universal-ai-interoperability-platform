@@ -931,3 +931,34 @@ Two offline proposed inventories separate invoice/usage metadata from encrypted 
 ### Offline deployment compatibility preflight
 
 `preflight_v20` requires explicit version 20, consent, original signed migration trust, pinned TLS endpoint and complete distinct role inventory. It verifies the ordinary committed source manifest before and after inspection, rejects recovery sidecars and direct CONNECT grants, checks billing denials for all reviewed runtime profiles and reports missing proposed reader grants. It does not certify ordinary runtime permissions, grant access, authorize deployment or release recovered databases. Journal-mutated and recovered targets remain outside this preflight. Disposable acceptance covers missing consent, wrong version, incomplete inventory, recovery hold and CONNECT refusal.
+
+
+### Independent signed recovered v20 readiness review
+
+`preview_recovered_v20_readiness` is a distinct offline review for a second
+journal recovery whose release checkpoint was independently retained at commit.
+It requires both authenticated archive generations, the historical trust
+inventory and independent empty reference, explicit consent and isolation, and
+a fresh target-bound review policy with keys distinct from every historical
+migration, invoice issuer, settlement, fence and second-release key. It repeats
+the exact committed release readback and role inspection in two read-only
+transactions, then rechecks the reference.
+
+All 23 ordinary runtime profiles and both proposed billing readers must map to
+distinct dedicated unprivileged login roles with no memberships, effective
+CONNECT or platform/fence/receipt schema access. Role names and OIDs are bound
+to the reviewed snapshot; historical catalog and ACL verification rejects
+direct grants. The separately domain-bound operator and reviewer signatures
+are verified against a fresh exact preview within the new policy window.
+The result is evidence of continued isolation, not a durable single-use
+authorization or permission to grant access. Role OIDs detect replacement
+within the inspected cluster; they are not globally unique identity proofs.
+
+Disposable review acceptance exercises incomplete or duplicate roles, reused
+historical keys, both valid signatures, edited plans, swapped signatures,
+elevated role and schema-grant denial, unchanged historical snapshots and
+continued hold removal. All roles are cleaned up on the disposable target.
+Neither historical read access nor any runtime/billing service grant, CONNECT,
+activation, release or payment is performed. A separately reviewed
+project-scoped authorization mechanism and controlled grant/activation
+protocol remain prerequisites; this review cannot be used as an activation token.
