@@ -1008,3 +1008,42 @@ base-table grant, persistent projection, CONNECT, actual runtime activation,
 historical access or payment is authorized. A production-ready project-bound
 service identity and durable controlled grant/activation protocol remain
 pending.
+
+
+### Independently retained scoped service authorization receipt
+
+`ScopedMetadataPolicy` binds one explicit tenant, project, service principal,
+candidate PostgreSQL role, response bound and a fresh independent dual-review
+policy. `preview_metadata_service_authority` verifies the original immutable
+ordinary v20 source, signed migration and copied manifest, exact catalog/ACL,
+no recovery/write sidecars, no quarantine, and the candidate role's inert
+full platform privilege inventory. Both human reviewers must currently hold
+task-read and audit-read authority in that scope. The separately designated
+service must be an active service subject authorized for project task reads;
+the signed scoped policy supplies its additional, metadata-only permission,
+not either reviewer's audit privilege.
+
+The versioned, domain-separated signatures bind the exact projection and
+row bound, scope policy, migration policy, database/role OIDs and original
+manifest/catalog/ACL commitments. `seal_metadata_service_receipt` produces
+bounded canonical bytes; the trusted operator retains these bytes, policy
+and SHA-256 commitment independently. `read_authorized_metadata` requires
+the independently pinned receipt digest and an independently authenticated
+matching service principal. It verifies both signatures and repeats all
+authorization, expiry, snapshot and inert-role checks inside the same
+serializable read-only owner transaction before returning only the
+approved projection. There is no implicit pagination, unbounded export,
+raw evidence, account identifiers, ciphertext or signature disclosure.
+
+Disposable acceptance covers consent, historical migration key reuse,
+expired review, both signatures, wrong service or tenant, receipt tampering,
+current service subject denial, minimal fields and same-name replacement
+role denial. The receipt is durable as an externally retained artifact;
+it is intentionally reusable only within its bounded validity window and
+exact immutable snapshot, not a persisted grant ledger or single-use
+activation receipt. Any source or ACL drift requires a new reviewed plan.
+The owner-mediated API is not itself authentication, a live listener,
+a persistent view, or a production-ready service connection. No CONNECT,
+grant, historical access, payment or runtime activation occurs. A durable
+revocable grant lifecycle and independently authenticated limited service
+connection remain separate prerequisites.
