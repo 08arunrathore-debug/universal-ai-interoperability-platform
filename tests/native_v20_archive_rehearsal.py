@@ -85,7 +85,8 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
             scoped(actor=Principal("not-the-tenant","writer"),reviewer=Principal("not-the-tenant","reviewer"))
         projection=scoped()
         test.assertEqual(projection["metadata_rows"],count)
-        for field in ("rolled_back","cross_scope_probe_performed","direct_base_reads_denied","mutation_denied"):
+        for field in ("rolled_back","cross_scope_probe_performed","direct_base_reads_denied",
+                      "view_read_only_verified","mutation_denied"):
             test.assertTrue(projection[field])
         for field in ("grants_persisted","connect_granted","runtime_activated","deployment_authorized","payment_performed"):
             test.assertFalse(projection[field])
