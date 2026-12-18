@@ -983,8 +983,12 @@ raw evidence, ciphertext, signatures, approval data and usage bindings.
 The role receives only schema USAGE and view SELECT, with exact ACL
 inspection and no grant option. Under SET LOCAL ROLE the projection is
 compared with the authorized owner query, a known foreign-scope invoice is
-probed, raw base-table reads and view DELETE are denied. Results are bounded;
-only commitments and row counts are returned.
+probed, raw base-table reads and view DELETE are denied. The probe verifies
+that the join view is intrinsically non-updatable and that effective DML and
+SELECT grant-option privileges are absent. Only its DELETE probe accepts
+PostgreSQL's non-updatable-view rewrite error as well as ACL denial; raw
+base-table probes still require ACL denial. Results are bounded; only
+commitments and row counts are returned.
 
 On success the whole probe is intentionally rolled back, then the original
 manifest, schema, receipt, role OID, ACL fingerprint and absence of the
