@@ -150,23 +150,36 @@ def rehearse_scoped_billing_metadata(database, *, policy, manifest_key, role, ac
             if foreign is not None and conn.execute("SELECT import_id FROM " + _VIEW + " WHERE import_id=%s",
                     foreign).fetchone() is not None:
                 raise IntegrityError("out-of-scope invoice visible")
-            def denied(statement):
+            # A join view is intrinsically non-updatable. PostgreSQL may
+            # reject DELETE during query rewriting (55000), before checking
+            # the caller's DML ACL (42501). Prove both invariants explicitly;
+            # only the view mutation probe may accept the rewrite rejection.
+            if conn.execute("SELECT pg_catalog.pg_relation_is_updatable(%s::regclass,true)",
+                            (_VIEW,)).fetchone() != (0,):
+                raise RecoveryError("projection view is unexpectedly updatable")
+            for privilege in ("INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER",
+                              "SELECT WITH GRANT OPTION"):
+                if conn.execute("SELECT pg_catalog.has_table_privilege(current_user,%s::text,%s)",
+                                (_VIEW,privilege)).fetchone() != (False,):
+                    raise RecoveryError("unexpected effective projection privilege")
+            def denied(statement, *, expected_errors=(errors.InsufficientPrivilege,)):
                 try:
                     with conn.transaction():
                         conn.execute(statement)
-                except errors.InsufficientPrivilege:
+                except expected_errors:
                     return
                 raise RecoveryError("unexpected probe privilege")
             for table in _TABLES:
                 denied("SELECT 1 FROM " + table + " LIMIT 0")
-            denied("DELETE FROM " + _VIEW + " WHERE false")
+            denied("DELETE FROM " + _VIEW + " WHERE false", expected_errors=(
+                errors.InsufficientPrivilege, errors.ObjectNotInPrerequisiteState))
             conn.execute("RESET ROLE")
             # Report only bounded commitments, not invoice rows or secrets.
             rows = [[v.isoformat() if hasattr(v,"isoformat") else v for v in row] for row in expected]
             report = dict(schema_version=20, scope_sha256=_sha(_canonical([actor.tenant_id,project])),
                 projection_sha256=_sha(_canonical(rows)), metadata_rows=len(rows),
                 cross_scope_probe_performed=foreign is not None,
-                direct_base_reads_denied=True, mutation_denied=True)
+                direct_base_reads_denied=True, view_read_only_verified=True, mutation_denied=True)
             raise _Rollback()
     except _Rollback:
         pass
