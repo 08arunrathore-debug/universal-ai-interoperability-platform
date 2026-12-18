@@ -92,6 +92,82 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
             test.assertFalse(projection[field])
         with source.transaction(read_only=True) as conn:
             test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_billing_scope_probe')").fetchone(),(None,))
+        # Independently retain dual review of the exact scope, service role
+        # identity and bounded projection. Read only through a fresh owner txn.
+        from datetime import datetime,timedelta,timezone
+        import hashlib
+        import json
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from platform_core.context_store import IntegrityError
+        from platform_core.postgres_v20_scoped_metadata_service import (
+            ScopedMetadataPolicy, preview_metadata_service_authority, metadata_service_payload,
+            seal_metadata_service_receipt, read_authorized_metadata, _service_allowed,
+        )
+        op,rev=Ed25519PrivateKey.generate(),Ed25519PrivateKey.generate()
+        now=datetime.now(timezone.utc)
+        fresh=replace(policy,operator="writer",reviewer="reviewer",
+            operator_key=op.public_key().public_bytes_raw(),reviewer_key=rev.public_key().public_bytes_raw(),
+            valid_from=(now-timedelta(minutes=1)).isoformat(),valid_until=(now+timedelta(minutes=30)).isoformat())
+        scope=ScopedMetadataPolicy(fresh,"t","v19-atomic-dispatch","worker",billing_roles["billing-metadata"])
+        authority=dict(upgrade_policy=policy,scope=scope,manifest_key=manifest_key,consent=True)
+        def preview(**changes):
+            return preview_metadata_service_authority(source,**dict(authority,**changes))
+        with test.assertRaises(AccessDenied):
+            preview(consent=False)
+        with test.assertRaises(AccessDenied):
+            preview(scope=replace(scope,approval=replace(fresh,operator_key=policy.operator_key)))
+        with test.assertRaises(AccessDenied):
+            preview(scope=replace(scope,approval=replace(fresh,
+                valid_from=(now-timedelta(minutes=20)).isoformat(),valid_until=(now-timedelta(minutes=10)).isoformat())))
+        approved=preview()
+        test.assertEqual(approved["metadata_rows"],count)
+        approval_signatures=dict(operator_signature=op.sign(metadata_service_payload(scope,approved,"operator")),
+            reviewer_signature=rev.sign(metadata_service_payload(scope,approved,"reviewer")))
+        with test.assertRaises(IntegrityError):
+            seal_metadata_service_receipt(scope,approved,operator_signature=approval_signatures["operator_signature"],
+                reviewer_signature=approval_signatures["operator_signature"])
+        retained=seal_metadata_service_receipt(scope,approved,**approval_signatures)
+        retained_digest=hashlib.sha256(retained).hexdigest()
+        read_args=dict(authority,service=Principal("t","worker"),receipt=retained,receipt_sha256=retained_digest)
+        def read(**changes):
+            return read_authorized_metadata(source,**dict(read_args,**changes))
+        result=read()
+        test.assertTrue(result["verified"])
+        test.assertEqual(result["metadata_rows"],count)
+        for field in ("connect_granted","runtime_activated","grants_persisted","payment_performed"):
+            test.assertFalse(result[field])
+        with source.transaction(read_only=True) as conn:
+            expected_ids={r[0] for r in conn.execute("""SELECT import_id FROM uai_persistence.billing_invoice_imports
+                WHERE tenant_id='t' AND project_id='v19-atomic-dispatch'""").fetchall()}
+        test.assertEqual({r["import_id"] for r in result["metadata"]},expected_ids)
+        for row in result["metadata"]:
+            test.assertEqual(set(row),set(approved["projection_columns"]))
+            test.assertNotIn("account",row)
+            test.assertNotIn("ciphertext",row)
+        with test.assertRaises(AccessDenied):
+            read(service=Principal("other-tenant","worker"))
+        with test.assertRaises(AccessDenied):
+            read(service=Principal("t","writer"))
+        with test.assertRaises(IntegrityError):
+            read(receipt_sha256="0"*64)
+        modified=json.loads(retained)
+        modified["plan"]["metadata_rows"]+=1
+        raw=json.dumps(modified,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+        with test.assertRaises(IntegrityError):
+            read(receipt=raw,receipt_sha256=hashlib.sha256(raw).hexdigest())
+        # Standalone authority test: the service's current classification
+        # must not silently inherit the human reviewers' permission.
+        with test.assertRaises(AccessDenied):
+            with source.transaction() as conn:
+                conn.execute("""UPDATE uai_persistence.principal_attributes SET subject_type='human'
+                    WHERE tenant_id='t' AND user_id='worker'""")
+                _service_allowed(conn,scope)
+        with source.transaction() as conn:
+            # A replacement role with the same name is not the same signed identity.
+            conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(scope.candidate_role)))
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(scope.candidate_role)))
+        with test.assertRaisesRegex(IntegrityError,"signed scoped metadata snapshot changed"):
+            read()
         with source.transaction() as conn:
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA uai_persistence TO {}").format(
                 sql.Identifier(billing_roles["billing-metadata"])))
