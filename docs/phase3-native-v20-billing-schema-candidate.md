@@ -962,3 +962,49 @@ Neither historical read access nor any runtime/billing service grant, CONNECT,
 activation, release or payment is performed. A separately reviewed
 project-scoped authorization mechanism and controlled grant/activation
 protocol remain prerequisites; this review cannot be used as an activation token.
+
+
+### Rollback-only project-scoped metadata grant preparation
+
+The raw table-wide reader inventories are proposals, not a project-scoped
+authorization mechanism. `rehearse_scoped_billing_metadata` exercises a more
+restrictive alternative on the original immutable ordinary committed v20
+source under explicit disposable operator consent. It verifies the migration
+receipt and copied manifest, owner-only CONNECT, the current scoped
+`task.read` and `audit.read` permissions of two independent human reviewers,
+and a separate inert login with no database CONNECT/CREATE, role memberships,
+platform schema usage, base relations, columns or sequence privileges.
+
+Within a single locked transaction it creates a security-barrier view with
+literal, validated tenant/project scope. The projection includes only import
+ID, currency, invoice micro-unit amount, the period/import timestamps and
+settlement disposition; it excludes provider/account/source identifiers,
+raw evidence, ciphertext, signatures, approval data and usage bindings.
+The role receives only schema USAGE and view SELECT, with exact ACL
+inspection and no grant option. Under SET LOCAL ROLE the projection is
+compared with the authorized owner query, a known foreign-scope invoice is
+probed, raw base-table reads and view DELETE are denied. The probe verifies
+that the join view is intrinsically non-updatable and that effective DML and
+SELECT grant-option privileges are absent. Only its DELETE probe accepts
+PostgreSQL's non-updatable-view rewrite error as well as ACL denial; raw
+base-table probes still require ACL denial. Results are bounded; only
+commitments and row counts are returned.
+
+On success the whole probe is intentionally rolled back, then the original
+manifest, schema, receipt, role OID, ACL fingerprint and absence of the
+projection schema are checked afresh. Access denial or failure also rolls
+back the transaction. The disposable integration exercises a populated
+scope, a known foreign scope, missing consent, repeated reviewer,
+cross-tenant denial and preexisting schema privileges.
+
+This is neither a credential nor a deployable persistent view. The role is
+assumed by the isolated disposable owner (not a separately authenticated
+service connection), and the temporary view is valid only within the
+authorized serializable transaction. The owner-side project policy is
+checked at the point of use; a long-lived view would require a separately
+reviewed live authorization/revocation mechanism. Recovered, held,
+quarantined and journal-mutated sources remain rejected. No role creation,
+base-table grant, persistent projection, CONNECT, actual runtime activation,
+historical access or payment is authorized. A production-ready project-bound
+service identity and durable controlled grant/activation protocol remain
+pending.

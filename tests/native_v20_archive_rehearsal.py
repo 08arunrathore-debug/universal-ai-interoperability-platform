@@ -61,6 +61,48 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
                 conn.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM {}").format(
                     sql.Identifier(source.target.database),sql.Identifier(roles[0])))
         test.assertEqual(preflight_v20(source,**args),report)
+        # Candidate metadata reader must never receive a table-wide grant.
+        # The committed ordinary source contains invoices in several scopes.
+        from platform_core.context_store import AccessDenied, Principal
+        from platform_core.postgres_v20_scoped_metadata_rehearsal import rehearse_scoped_billing_metadata
+        scoped_args=dict(policy=policy,manifest_key=manifest_key,
+            role=billing_roles["billing-metadata"],actor=Principal("t","writer"),
+            reviewer=Principal("t","reviewer"),project="v19-atomic-dispatch",
+            consent=True,disposable=True)
+        def scoped(**changes):
+            return rehearse_scoped_billing_metadata(source,**dict(scoped_args,**changes))
+        with source.transaction(read_only=True) as conn:
+            count=conn.execute("""SELECT count(*) FROM uai_persistence.billing_invoice_imports
+                WHERE tenant_id='t' AND project_id='v19-atomic-dispatch'""").fetchone()[0]
+            test.assertGreater(count,0)
+            test.assertTrue(conn.execute("""SELECT EXISTS (SELECT 1 FROM uai_persistence.billing_invoice_imports
+                WHERE (tenant_id,project_id)<>('t','v19-atomic-dispatch'))""").fetchone()[0])
+        with test.assertRaises(AccessDenied):
+            scoped(disposable=False)
+        with test.assertRaises(AccessDenied):
+            scoped(reviewer=Principal("t","writer"))
+        with test.assertRaises(AccessDenied):
+            scoped(actor=Principal("not-the-tenant","writer"),reviewer=Principal("not-the-tenant","reviewer"))
+        projection=scoped()
+        test.assertEqual(projection["metadata_rows"],count)
+        for field in ("rolled_back","cross_scope_probe_performed","direct_base_reads_denied",
+                      "view_read_only_verified","mutation_denied"):
+            test.assertTrue(projection[field])
+        for field in ("grants_persisted","connect_granted","runtime_activated","deployment_authorized","payment_performed"):
+            test.assertFalse(projection[field])
+        with source.transaction(read_only=True) as conn:
+            test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_billing_scope_probe')").fetchone(),(None,))
+        with source.transaction() as conn:
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA uai_persistence TO {}").format(
+                sql.Identifier(billing_roles["billing-metadata"])))
+        try:
+            with test.assertRaisesRegex(AccessDenied,"no existing platform access"):
+                scoped()
+        finally:
+            with source.transaction() as conn:
+                conn.execute(sql.SQL("REVOKE USAGE ON SCHEMA uai_persistence FROM {}").format(
+                    sql.Identifier(billing_roles["billing-metadata"])))
+        test.assertEqual(preflight_v20(source,**args),report)
     finally:
         with source.transaction() as conn:
             for role in roles:
