@@ -1,5 +1,8 @@
 import tempfile
+from contextlib import contextmanager
 import os
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 import unittest
@@ -14,7 +17,9 @@ from platform_core.postgres_persistence import PostgresTarget
 from platform_core.postgres_billing_upgrade_approval import BillingUpgradePolicy
 from platform_core.postgres_v20_scoped_metadata_service import ScopedMetadataPolicy
 from platform_core.postgres_v20_metadata_revocation import revocation_payload
-from platform_core.postgres_v20_metadata_revocation_store import MetadataRevocationStore
+from platform_core.postgres_v20_metadata_revocation_store import (
+    MetadataRevocationStore, prepare_revocation_publication,
+)
 
 
 class DurableRevocationTests(unittest.TestCase):
@@ -56,6 +61,107 @@ class DurableRevocationTests(unittest.TestCase):
                 reader.assert_not_called()
                 store.read(Mock(), expected_digest=second, scope=scope, receipt_sha256="b"*64)
                 reader.assert_called_once()
+
+    def test_pinned_publication_recovery(self):
+        op, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        now = datetime.now(timezone.utc)
+        approval = BillingUpgradePolicy(
+            target=PostgresTarget("offline", "owner"), endpoint=NativeEndpoint("localhost", 5432),
+            operator="operator", reviewer="reviewer",
+            operator_key=op.public_key().public_bytes_raw(),
+            reviewer_key=rev.public_key().public_bytes_raw(),
+            valid_from=now.isoformat(), valid_until=(now+timedelta(minutes=20)).isoformat())
+        scope = ScopedMetadataPolicy(approval, "tenant", "project", "service", "reader")
+        initial = dict(version=1, scope=scope.fingerprint(), generation=0, revoked=[])
+        receipt = "a"*64
+
+        def prepare(head, previous):
+            return prepare_revocation_publication(scope, head, previous_digest=previous,
+                operator_signature=op.sign(revocation_payload(scope, head, "operator")),
+                reviewer_signature=rev.sign(revocation_payload(scope, head, "reviewer")))
+
+        def resume(store, plan):
+            return store.resume_publication(scope, plan["publication"],
+                expected_publication_sha256=plan["publication_sha256"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"heads.db"
+            genesis = prepare(initial, None)
+            first = resume(MetadataRevocationStore(path), genesis)
+            self.assertEqual(first, genesis["head_sha256"])
+            self.assertEqual(resume(MetadataRevocationStore(path), genesis), first)
+
+            head = dict(initial, generation=1, revoked=[receipt])
+            pending = prepare(head, first)
+            current = pending["head_sha256"]
+            competing = prepare(dict(initial, generation=1, revoked=["b"*64]), first)
+            # The independently retained pending pin deliberately denies reads
+            # before SQLite is updated. Do not continue using the prior pin.
+            with patch("platform_core.postgres_v20_metadata_revocation.read_authorized_metadata") as reader:
+                with self.assertRaises(IntegrityError):
+                    MetadataRevocationStore(path).read(Mock(),
+                        expected_digest=current, scope=scope, receipt_sha256=receipt)
+                reader.assert_not_called()
+
+                # Simulate a failure before commit; reopening and resuming
+                # the exact pinned intent must still complete the transition.
+                interrupted = MetadataRevocationStore(path)
+                original = interrupted._transaction
+                @contextmanager
+                def abort_before_commit():
+                    with original() as conn:
+                        yield conn
+                        raise OSError("simulated interruption before commit")
+                with patch.object(interrupted, "_transaction", abort_before_commit):
+                    with self.assertRaises(OSError):
+                        resume(interrupted, pending)
+                with self.assertRaises(IntegrityError):
+                    MetadataRevocationStore(path).read(Mock(),
+                        expected_digest=current, scope=scope, receipt_sha256=receipt)
+                self.assertEqual(resume(MetadataRevocationStore(path), pending), current)
+
+                # Simulate lost acknowledgement after commit: another process
+                # can confirm the exact head without publishing a second time.
+                self.assertEqual(resume(MetadataRevocationStore(path), pending), current)
+                with self.assertRaises(IntegrityError):
+                    resume(MetadataRevocationStore(path), competing)
+                with self.assertRaises(IntegrityError):
+                    MetadataRevocationStore(path).read(Mock(),
+                        expected_digest=first, scope=scope, receipt_sha256=receipt)
+                with self.assertRaises(AccessDenied):
+                    MetadataRevocationStore(path).read(Mock(),
+                        expected_digest=current, scope=scope, receipt_sha256=receipt)
+                reader.assert_not_called()
+
+            # Corrupt, mis-pinned and unsigned artifacts cannot confirm or write.
+            store = MetadataRevocationStore(path)
+            with self.assertRaises(IntegrityError):
+                store.resume_publication(scope, pending["publication"],
+                    expected_publication_sha256=genesis["publication_sha256"])
+            changed = json.loads(pending["publication"])
+            changed["reviewer_signature"] = changed["operator_signature"]
+            raw = json.dumps(changed, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            with self.assertRaises(IntegrityError):
+                store.resume_publication(scope, raw, expected_publication_sha256=hashlib.sha256(raw).hexdigest())
+            changed = json.loads(pending["publication"])
+            changed["head_digest"] = "0"*64
+            raw = json.dumps(changed, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            with self.assertRaises(IntegrityError):
+                store.resume_publication(scope, raw, expected_publication_sha256=hashlib.sha256(raw).hexdigest())
+            with self.assertRaises(ValueError):
+                prepare(head, None)
+
+            later = prepare(dict(initial, generation=2, revoked=[receipt, "b"*64]), current)
+            latest = resume(store, later)
+            self.assertEqual(latest, later["head_sha256"])
+            with self.assertRaises(IntegrityError):
+                resume(store, pending)
+            with self.assertRaises(IntegrityError):
+                resume(store, genesis)
+            with self.assertRaises(IntegrityError):
+                resume(MetadataRevocationStore(Path(tmp)/"missing.db"), later)
+            # Newer head is unchanged after all rejected recovery attempts.
+            self.assertEqual(resume(MetadataRevocationStore(path), later), latest)
 
     def test_private_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
