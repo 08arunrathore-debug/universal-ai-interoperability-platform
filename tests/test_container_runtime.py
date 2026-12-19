@@ -1,7 +1,7 @@
 import asyncio
 import os
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from platform_core.container_runtime import ContainerCodingRuntime
 from platform_core.coding_runtime import RuntimeUnavailable
 
@@ -33,6 +33,62 @@ class ContainerValidationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeUnavailable,'cleanup not verified'):
             await runtime._cleanup_job(dict(configuration='/tmp/fixture',name='uaip-code-fixture'))
         self.assertEqual(runtime._control.await_count,12)
+
+    async def test_create_settles_before_cleanup_on_repeated_cancellation(self):
+        runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
+        runtime._check = AsyncMock()
+        started, release, created, cleaned = (asyncio.Event() for _ in range(4))
+        async def control(args):
+            self.assertIn('create', args)
+            started.set()
+            await release.wait()
+            created.set()
+            return b'a'*64+b'\n'
+        async def cleanup(job):
+            self.assertTrue(created.is_set())
+            self.assertTrue(job['name'].startswith('uaip-code-'))
+            cleaned.set()
+        runtime._control = control
+        runtime._cleanup_job = cleanup
+        runtime._command = Mock(side_effect=AssertionError('cancelled create started a container'))
+        task = asyncio.create_task(runtime.run({}, ['true']))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.assertFalse(cleaned.is_set())
+        release.set()
+        with self.assertRaises(asyncio.CancelledError): await task
+        self.assertTrue(cleaned.is_set())
+        runtime._command.assert_not_called()
+
+    async def test_start_uses_only_precreated_identity(self):
+        from platform_core.container_runtime import _job
+        runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
+        job = dict(configuration='/tmp/fixture', name='uaip-code-fixture')
+        token = _job.set(job)
+        try:
+            runtime._control = AsyncMock(return_value=b'b'*64+b'\n')
+            with self.assertRaises(RuntimeUnavailable): runtime._command(30)
+            await runtime._prepare(30)
+            create = runtime._control.await_args.args[0]
+            self.assertIn('create', create)
+            self.assertIn('--network=none', create)
+            self.assertIn('--read-only', create)
+            self.assertEqual(runtime._command(30)[-4:],
+                ['start','--attach','--interactive','b'*64])
+        finally:
+            _job.reset(token)
+
+    async def test_invalid_input_does_not_create_container(self):
+        runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
+        runtime._check = AsyncMock()
+        runtime._prepare = AsyncMock()
+        runtime._cleanup_job = AsyncMock()
+        with self.assertRaises(ValueError): await runtime.run({}, [])
+        runtime._prepare.assert_not_awaited()
 
     async def test_repeated_cancellation_waits_for_cleanup(self):
         runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
@@ -103,6 +159,7 @@ print('READY')
         runtime = Recording(os.environ['UAIP_CONTAINER_IMAGE'])
         args = ['/usr/local/bin/python3','-c','import time; time.sleep(60)']
         with self.assertRaises(RuntimeUnavailable): await runtime.run({}, args, timeout_seconds=1)
+        await self.assert_no_jobs()
         task = asyncio.create_task(runtime.run({}, args))
         await asyncio.sleep(1)
         task.cancel()
@@ -110,4 +167,27 @@ print('READY')
         process = await asyncio.create_subprocess_exec('/usr/bin/docker','--host','unix:///var/run/docker.sock',
             'container','inspect',runtime.name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         self.assertNotEqual(await process.wait(), 0)
+        await self.assert_no_jobs()
+
+    async def test_cancel_during_real_create_settlement(self):
+        runtime = self.runtime()
+        original = runtime._control
+        created, release = asyncio.Event(), asyncio.Event()
+        async def control(args, **kwargs):
+            result = await original(args, **kwargs)
+            if 'create' in args:
+                created.set()
+                await release.wait()
+            return result
+        runtime._control = control
+        task = asyncio.create_task(runtime.run({}, ['/usr/local/bin/python3','-c','pass']))
+        try:
+            await asyncio.wait_for(created.wait(), 10)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            if not task.done(): task.cancel()
+            with self.assertRaises(asyncio.CancelledError): await task
         await self.assert_no_jobs()
