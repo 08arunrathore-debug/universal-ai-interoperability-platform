@@ -6,6 +6,8 @@ database is outside this trust boundary; no distributed or live DB grants.
 """
 from contextlib import contextmanager
 import json
+import os
+import stat
 import sqlite3
 from pathlib import Path
 
@@ -20,10 +22,29 @@ class MetadataRevocationStore:
         if not self.path.is_absolute():
             raise ValueError("absolute trusted revocation path required")
 
+    def _private_path(self):
+        # The immediate directory is a trusted owner-only provisioning boundary.
+        # Reject symlinks, shared directories and hard-linked database files.
+        parent = self.path.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
+                or parent.st_mode & 0o077 or self.path.parent.resolve() != self.path.parent):
+            raise AccessDenied("private revocation directory required")
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        info = self.path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise AccessDenied("private revocation database required")
+
     @contextmanager
     def _transaction(self):
         # SQLite writer lock serializes publication and the complete offline
         # read across processes sharing this trusted local database.
+        self._private_path()
         conn = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
         try:
             conn.execute("PRAGMA synchronous=FULL")

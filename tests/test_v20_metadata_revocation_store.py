@@ -1,4 +1,7 @@
 import tempfile
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import unittest
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -53,3 +56,59 @@ class DurableRevocationTests(unittest.TestCase):
                 reader.assert_not_called()
                 store.read(Mock(), expected_digest=second, scope=scope, receipt_sha256="b"*64)
                 reader.assert_called_once()
+
+    def test_private_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"heads.db"
+            store = MetadataRevocationStore(path)
+            with store._transaction():
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            path.chmod(0o644)
+            with self.assertRaises(AccessDenied):
+                with store._transaction():
+                    self.fail("shared database accepted")
+            path.chmod(0o600)
+            alias = Path(tmp)/"alias.db"
+            alias.symlink_to(path)
+            with self.assertRaises(AccessDenied):
+                with MetadataRevocationStore(alias)._transaction():
+                    self.fail("symlink accepted")
+            alias.unlink()
+            os.link(path, alias)
+            with self.assertRaises(AccessDenied):
+                with store._transaction():
+                    self.fail("hard link accepted")
+
+    def test_concurrent_publication(self):
+        op, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        now = datetime.now(timezone.utc)
+        approval = BillingUpgradePolicy(
+            target=PostgresTarget("offline", "owner"), endpoint=NativeEndpoint("localhost", 5432),
+            operator="operator", reviewer="reviewer",
+            operator_key=op.public_key().public_bytes_raw(),
+            reviewer_key=rev.public_key().public_bytes_raw(),
+            valid_from=now.isoformat(), valid_until=(now+timedelta(minutes=20)).isoformat())
+        scope = ScopedMetadataPolicy(approval, "tenant", "project", "service", "reader")
+        initial = dict(version=1, scope=scope.fingerprint(), generation=0, revoked=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"heads.db"
+            def publish(head, previous):
+                return MetadataRevocationStore(path).publish(scope, head, previous_digest=previous,
+                    operator_signature=op.sign(revocation_payload(scope, head, "operator")),
+                    reviewer_signature=rev.sign(revocation_payload(scope, head, "reviewer")))
+            first = publish(initial, None)
+            barrier = Barrier(2)
+            def compete(letter):
+                head = dict(initial, generation=1, revoked=[letter*64])
+                barrier.wait(timeout=5)
+                try:
+                    return publish(head, first)
+                except IntegrityError:
+                    return None
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(compete, ["a", "b"]))
+            self.assertEqual(sum(x is not None for x in outcomes), 1)
+            with MetadataRevocationStore(path)._transaction() as conn:
+                head, pins = MetadataRevocationStore(path)._load(conn, scope)
+                self.assertEqual(head["generation"], 1)
+                self.assertIn(pins["expected_digest"], outcomes)
