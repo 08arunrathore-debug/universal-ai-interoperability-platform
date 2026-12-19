@@ -1,7 +1,7 @@
 import tempfile
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 import unittest
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -112,3 +112,60 @@ class DurableRevocationTests(unittest.TestCase):
                 head, pins = MetadataRevocationStore(path)._load(conn, scope)
                 self.assertEqual(head["generation"], 1)
                 self.assertIn(pins["expected_digest"], outcomes)
+
+    def test_read_serializes_revocation(self):
+        op, rev = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        now = datetime.now(timezone.utc)
+        approval = BillingUpgradePolicy(
+            target=PostgresTarget("offline", "owner"), endpoint=NativeEndpoint("localhost", 5432),
+            operator="operator", reviewer="reviewer",
+            operator_key=op.public_key().public_bytes_raw(),
+            reviewer_key=rev.public_key().public_bytes_raw(),
+            valid_from=now.isoformat(), valid_until=(now+timedelta(minutes=20)).isoformat())
+        scope = ScopedMetadataPolicy(approval, "tenant", "project", "service", "reader")
+        initial = dict(version=1, scope=scope.fingerprint(), generation=0, revoked=[])
+        receipt = "a"*64
+        head = dict(initial, generation=1, revoked=[receipt])
+        entered, release, publishing = Event(), Event(), Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"heads.db"
+            def publish(checkpoint, previous):
+                return MetadataRevocationStore(path).publish(scope, checkpoint, previous_digest=previous,
+                    operator_signature=op.sign(revocation_payload(scope, checkpoint, "operator")),
+                    reviewer_signature=rev.sign(revocation_payload(scope, checkpoint, "reviewer")))
+            first = publish(initial, None)
+            def reader(*args, **kwargs):
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test read release timed out")
+                return {"verified": True}
+            def writer():
+                publishing.set()
+                return publish(head, first)
+            with patch("platform_core.postgres_v20_metadata_revocation.read_authorized_metadata",
+                       side_effect=reader) as underlying:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    read = pool.submit(MetadataRevocationStore(path).read, Mock(),
+                        expected_digest=first, scope=scope, receipt_sha256=receipt)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        write = pool.submit(writer)
+                        self.assertTrue(publishing.wait(5))
+                        # A separate connection must be unable to acquire the
+                        # write lock while the authorized read is in flight.
+                        import sqlite3
+                        with sqlite3.connect(path, timeout=0, isolation_level=None) as probe:
+                            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                                probe.execute("BEGIN IMMEDIATE")
+                        self.assertFalse(write.done())
+                    finally:
+                        release.set()
+                    self.assertEqual(read.result(timeout=5), {"verified": True})
+                    second = write.result(timeout=5)
+                with self.assertRaises(IntegrityError):
+                    MetadataRevocationStore(path).read(Mock(), expected_digest=first,
+                        scope=scope, receipt_sha256=receipt)
+                with self.assertRaises(AccessDenied):
+                    MetadataRevocationStore(path).read(Mock(), expected_digest=second,
+                        scope=scope, receipt_sha256=receipt)
+                underlying.assert_called_once()
