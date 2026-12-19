@@ -1083,3 +1083,34 @@ production listener, PostgreSQL role grants, CONNECT permissions or active
 billing runtime. The private filesystem and independently retained current
 head are mandatory trust boundaries; whole-store rollback is not solved by
 SQLite alone. No production access or payments are enabled.
+
+
+### Pinned publication and acknowledgement recovery
+
+`prepare_revocation_publication` creates a bounded canonical publication
+record containing the exact signed checkpoint, proposed head digest, prior
+head digest and the two checkpoint signatures. The record is separately
+committed by SHA-256; it is not a third signature or a new source of
+authority. Before publishing, the trusted caller must independently and
+durably retain the record and its digest, and switch all readers to the
+proposed head pin (or suspend all reads). While the store still holds the
+prior head, reads requiring the proposed pin fail closed.
+
+`MetadataRevocationStore.resume_publication` verifies the retained record,
+its independent digest, the checkpoint signatures and canonical encoding.
+Under the same SQLite writer lock it either commits the exact monotonic
+transition from the specified predecessor, or confirms that the identical
+head is already committed. This supports retry when the caller crashes
+before publication or loses acknowledgement after commit, without a second
+revocation. Competing, superseded, missing-predecessor and corrupted
+publications are rejected rather than accepting the local database as a
+freshness oracle. The original strict `publish` API still rejects repeats.
+
+The external pin and publication record must be retained by a trusted
+authority; clients cannot select their own pins or resume a historical
+intent. This recovery API does not implement that external authority, fix
+whole-store rollback, or provide distributed consensus or authenticated
+live access. Only the current independently retained publication may be
+resumed. Tests exercise reopen, pre-commit failure, post-commit retry,
+read denial during the pending handoff, competing and later heads, invalid
+signatures and incorrect commitments.
