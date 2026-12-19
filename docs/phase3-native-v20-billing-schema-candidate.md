@@ -1114,3 +1114,37 @@ live access. Only the current independently retained publication may be
 resumed. Tests exercise reopen, pre-commit failure, post-commit retry,
 read denial during the pending handoff, competing and later heads, invalid
 signatures and incorrect commitments.
+
+
+### Independently retained local pin coordinator
+
+`MetadataRevocationCoordinator` uses two explicitly configured, distinct
+owner-only directories: an independent trusted anchor and the enforcement
+SQLite store. The anchor retains the exact signed publication record and
+its commitment, not merely the local database's current head. Privileged
+publishers stage a monotonic signed transition first; this commits the
+pending intent in the anchor, blocks all coordinated reads and leaves the
+enforcement store untouched. Reconciliation applies or confirms only the
+anchored intent and commits confirmation separately. An interruption after
+enforcement commits but before anchor confirmation is recoverable without
+opening a read window or publishing a second transition.
+
+Coordinated reads hold the anchor writer lock before acquiring the
+enforcement lock, require confirmed state and use the retained pin, never
+a caller-selected digest. Staging is serialized with in-flight reads and
+requires the prior enforcement head to match the anchor. A rolled-back
+enforcement store fails closed; reconciliation can repair it if the
+retained publication's exact predecessor is present. Missing or older
+predecessors beyond that transition require separate trusted recovery; the
+coordinator does not invent a replacement history.
+
+This is an offline, single-authority two-store protocol. The anchor must
+be independently retained outside the enforcement store's backup and
+rollback boundary, and protected from untrusted writes. Separate local
+directories alone do not guarantee independent storage durability or
+resistance to simultaneous rollback. All callers must route through the
+coordinator, with trusted scope configuration and independently
+authenticated identities; the lower-level APIs are not public endpoints.
+No distributed consensus, production listener, DB grants or payments
+are enabled. Unit acceptance uses actual SQLite stores and simulated
+confirmation interruption, local rollback, and concurrent read/staging.
