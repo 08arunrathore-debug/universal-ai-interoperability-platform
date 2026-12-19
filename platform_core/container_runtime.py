@@ -71,10 +71,10 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
         except (ValueError,TypeError,AttributeError):
             raise RuntimeUnavailable('local cgroup v2, resource limits and default seccomp are required') from None
 
-    def _command(self,seconds):
+    def _create_command(self,seconds):
         job=_job.get()
         if job is None: raise RuntimeUnavailable('container job context missing')
-        return [*self._docker(job['configuration']),'run','--pull=never','--name',job['name'],'-i',
+        return [*self._docker(job['configuration']),'create','--pull=never','--name',job['name'],'-i',
             '--network=none','--read-only','--user','65534:65534','--cap-drop=ALL',
             '--security-opt=no-new-privileges','--pids-limit=64','--memory=512m','--memory-swap=512m','--cpus=1',
             '--ulimit','nofile=64:64','--ulimit','fsize=1048576:1048576','--ulimit','core=0:0',
@@ -86,12 +86,32 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
             '--mount',f'type=bind,src={self.helper},dst=/runner.py,readonly',
             '--entrypoint','/usr/local/bin/python3',self.image,'-I','-B','/runner.py']
 
+    async def _prepare(self,seconds):
+        job=_job.get()
+        if job is None: raise RuntimeUnavailable('container job context missing')
+        # Caller cancellation must not interrupt a daemon-side create request.
+        # Await bounded create settlement even on deadline/cancellation, then
+        # the outer run finally removes the generated name.
+        raw=await self._settle(self._control(self._create_command(seconds)))
+        container_id=raw.strip()
+        if not re.fullmatch(rb'[a-f0-9]{64}',container_id):
+            raise RuntimeUnavailable('invalid created container identity')
+        job['id']=container_id.decode('ascii')
+
+    def _command(self,seconds):
+        job=_job.get()
+        if job is None or 'id' not in job:
+            raise RuntimeUnavailable('prepared container identity required')
+        # Starting an already-created container cannot create another job
+        # after cleanup observes the name absent.
+        return [*self._docker(job['configuration']),'start','--attach','--interactive',job['id']]
+
     async def _cleanup_job(self,job):
         """Remove only the generated job name and verify the daemon inventory."""
         command=self._docker(job['configuration'])
         name=job['name']
         # Explicit cleanup owns removal instead of racing Docker's --rm.
-        # A killed run client can leave a daemon-side container behind.
+        # A killed start client may leave the already-created container running.
         absent=0
         for attempt in range(6):
             await self._control([*command,'container','rm','--force',name],allow_missing=True)
@@ -109,19 +129,24 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
                 await asyncio.sleep(0.25)
         raise RuntimeUnavailable('local container cleanup not verified')
 
-    async def _finish_cleanup(self,job):
-        # Keep the cleanup task and its private Docker configuration alive
-        # even if the caller cancels again while waiting for removal.
-        task=asyncio.create_task(self._cleanup_job(job))
+    @staticmethod
+    async def _settle(operation):
+        # Keep daemon mutation and its configuration alive until completion,
+        # including repeated caller cancellation.
+        task=asyncio.create_task(operation)
         cancelled=False
         while not task.done():
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancelled=True
-        task.result()
+        result=task.result()
         if cancelled:
             raise asyncio.CancelledError
+        return result
+
+    async def _finish_cleanup(self,job):
+        await self._settle(self._cleanup_job(job))
 
     async def run(self,files,argv,*,stdin='',timeout_seconds=30):
         with tempfile.TemporaryDirectory(prefix='uaip-docker-config-') as configuration:

@@ -155,6 +155,64 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
         raw=json.dumps(modified,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
         with test.assertRaises(IntegrityError):
             read(receipt=raw,receipt_sha256=hashlib.sha256(raw).hexdigest())
+        # Exercise the real owner-mediated PostgreSQL read through a durable
+        # revocation authority. Only rejected requests use a transaction spy;
+        # the successful path executes the actual isolated v20 reader.
+        from platform_core.postgres_v20_metadata_revocation import (
+            next_revocation, revocation_payload,
+        )
+        from platform_core.postgres_v20_metadata_revocation_store import MetadataRevocationStore
+
+        with tempfile.TemporaryDirectory(prefix="uai-v20-revocations-") as directory:
+            store_path=Path(directory).resolve()/"metadata.db"
+            store=MetadataRevocationStore(store_path)
+            genesis=dict(version=1,scope=scope.fingerprint(),generation=0,revoked=[])
+
+            def checkpoint_signatures(checkpoint):
+                return dict(operator_signature=op.sign(revocation_payload(scope,checkpoint,"operator")),
+                    reviewer_signature=rev.sign(revocation_payload(scope,checkpoint,"reviewer")))
+
+            with patch.object(source,"transaction",side_effect=AssertionError("unprovisioned read reached PostgreSQL")) as spy:
+                with test.assertRaisesRegex(AccessDenied,"revocation authority not provisioned"):
+                    store.read(source,expected_digest="0"*64,**read_args)
+                spy.assert_not_called()
+
+            initial=store.publish(scope,genesis,previous_digest=None,**checkpoint_signatures(genesis))
+            # Reopen the authority rather than relying on any in-memory state.
+            store=MetadataRevocationStore(store_path)
+            authorized=store.read(source,expected_digest=initial,**read_args)
+            test.assertEqual(authorized,result)
+            with patch.object(source,"transaction",side_effect=AssertionError("invalid request reached PostgreSQL")) as spy:
+                with test.assertRaisesRegex(AccessDenied,"authenticated scoped billing service required"):
+                    store.read(source,expected_digest=initial,**dict(read_args,service=Principal("other-tenant","worker")))
+                with test.assertRaisesRegex(IntegrityError,"metadata receipt commitment mismatch"):
+                    store.read(source,expected_digest=initial,**dict(read_args,receipt_sha256="0"*64))
+                # A different scope cannot borrow the original scope's head.
+                with test.assertRaisesRegex(AccessDenied,"revocation authority not provisioned"):
+                    store.read(source,expected_digest=initial,**dict(read_args,scope=replace(scope,max_results=1)))
+                spy.assert_not_called()
+
+            checkpoint=next_revocation(scope,genesis,receipt_sha256=retained_digest,
+                expected_digest=initial,**checkpoint_signatures(genesis))
+            signatures=checkpoint_signatures(checkpoint)
+            with test.assertRaisesRegex(IntegrityError,"invalid revocation signature"):
+                store.publish(scope,checkpoint,previous_digest=initial,
+                    **dict(signatures,reviewer_signature=signatures["operator_signature"]))
+            current=store.publish(scope,checkpoint,previous_digest=initial,**signatures)
+            test.assertNotEqual(current,initial)
+            reopened=MetadataRevocationStore(store_path)
+            # All denials must occur even with a valid original receipt,
+            # before the owner connection can disclose any invoice metadata.
+            with patch.object(source,"transaction",side_effect=AssertionError("revoked read reached PostgreSQL")) as spy:
+                with test.assertRaisesRegex(IntegrityError,"stored revocation head differs from trusted pin"):
+                    reopened.read(source,expected_digest=initial,**read_args)
+                with test.assertRaisesRegex(AccessDenied,"metadata receipt revoked"):
+                    reopened.read(source,expected_digest=current,**read_args)
+                with test.assertRaisesRegex(IntegrityError,"stale or nonmonotonic revocation publication"):
+                    reopened.publish(scope,genesis,previous_digest=current,**checkpoint_signatures(genesis))
+                with test.assertRaisesRegex(AccessDenied,"metadata receipt revoked"):
+                    reopened.read(source,expected_digest=current,**read_args)
+                spy.assert_not_called()
         # Standalone authority test: the service's current classification
         # must not silently inherit the human reviewers' permission.
         with test.assertRaises(AccessDenied):
