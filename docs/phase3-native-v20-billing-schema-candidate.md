@@ -1047,3 +1047,39 @@ a persistent view, or a production-ready service connection. No CONNECT,
 grant, historical access, payment or runtime activation occurs. A durable
 revocable grant lifecycle and independently authenticated limited service
 connection remain separate prerequisites.
+
+
+### Durable scoped metadata revocation authority
+
+`postgres_v20_metadata_revocation` defines canonical versioned checkpoints
+bound to the exact scoped policy, signed independently by both designated
+reviewers with domain separation. Each checkpoint carries a bounded sorted
+inventory of revoked receipt SHA-256 commitments. A trusted caller retains
+the latest checkpoint digest independently; a valid older signature alone
+does not demonstrate freshness.
+
+`MetadataRevocationStore` persists a signed head per scope in SQLite inside
+a trusted owner-only local directory. Publication requires signed genesis
+and a compare-and-swap transition from the current head with exactly one
+additional revocation. It verifies both stored signatures and the head
+digest on each read. SQLite's immediate transaction serializes publication
+with the complete owner-mediated metadata read. Missing authority, stale
+pins, invalid signatures, nonmonotonic publication and revoked receipts fail
+closed. All service reads must use this store rather than bypass it by
+calling the underlying offline reader directly.
+
+The disposable native PostgreSQL archive acceptance exercises the actual
+scoped owner-mediated reader through a reopened SQLite authority: it
+compares the authorized projection with the independently verified original
+read, rejects unprovisioned scopes and invalid service/receipt inputs, then
+publishes a signed revocation, reopens the authority and rejects stale pins
+and the revoked receipt before opening a PostgreSQL transaction. A separate
+concurrency regression covers serialized read and publication using
+independent SQLite connections.
+
+This is a local offline authorization and revocation rehearsal. It does not
+provide a distributed revocation protocol, independent authentication, a
+production listener, PostgreSQL role grants, CONNECT permissions or active
+billing runtime. The private filesystem and independently retained current
+head are mandatory trust boundaries; whole-store rollback is not solved by
+SQLite alone. No production access or payments are enabled.
