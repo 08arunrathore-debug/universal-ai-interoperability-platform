@@ -47,6 +47,9 @@ class IsolatedCodingRuntime:
             '--', self.prlimit, '--as=536870912', '--cpu=' + str(seconds), '--nproc=64',
             '--fsize=1048576', '--nofile=64', '--core=0', '--', '/usr/bin/python3', '-I', '-B', '/runner.py']
 
+    async def _prepare(self, seconds):
+        """Optional setup after request validation, within the runtime deadline."""
+
     async def run(self, files, argv, *, stdin='', timeout_seconds=30):
         """Run one approved command in a fresh workspace; return untrusted text.
 
@@ -77,6 +80,7 @@ class IsolatedCodingRuntime:
         readers = []
         try:
             async with asyncio.timeout(timeout_seconds + 2):
+                await self._prepare(timeout_seconds)
                 process = await asyncio.create_subprocess_exec(
                     *self._command(timeout_seconds),
                     env={'PATH':'/usr/bin:/bin', 'LANG':'C.UTF-8'}, start_new_session=True,
