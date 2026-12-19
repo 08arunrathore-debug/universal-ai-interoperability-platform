@@ -7,6 +7,7 @@ database is outside this trust boundary; no distributed or live DB grants.
 from contextlib import contextmanager
 import json
 import os
+import re
 import stat
 import sqlite3
 from pathlib import Path
@@ -14,6 +15,64 @@ from pathlib import Path
 from .context_store import AccessDenied, IntegrityError
 from .postgres_authenticated_invoice import _canonical, _sha
 from .postgres_v20_metadata_revocation import verify_revocation, read_revocable_metadata
+
+
+_MAX_PUBLICATION_BYTES = 100000
+
+
+def _digest(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def prepare_revocation_publication(scope, checkpoint, *, previous_digest,
+                                   operator_signature, reviewer_signature):
+    """Prepare an independently retained intent before changing the store.
+
+    The caller must persist the entire record and its commitment outside
+    SQLite, and require the proposed head on reads before attempting publish.
+    This function does not inspect or mutate the current store.
+    """
+    head_digest = _sha(_canonical(checkpoint))
+    verify_revocation(scope, checkpoint, expected_digest=head_digest,
+        operator_signature=operator_signature, reviewer_signature=reviewer_signature)
+    if (checkpoint["generation"] == 0 and previous_digest is not None
+            or checkpoint["generation"] > 0 and not _digest(previous_digest)
+            or previous_digest == head_digest):
+        raise ValueError("explicit predecessor commitment required")
+    raw = _canonical(dict(version=1, previous_digest=previous_digest,
+        head_digest=head_digest, checkpoint=checkpoint,
+        operator_signature=operator_signature.hex(), reviewer_signature=reviewer_signature.hex()))
+    if len(raw) > _MAX_PUBLICATION_BYTES:
+        raise ValueError("revocation publication exceeds bound")
+    return dict(publication=raw, publication_sha256=_sha(raw), head_sha256=head_digest)
+
+
+def _open_publication(scope, raw, expected_publication_sha256):
+    if (type(raw) is not bytes or not 1 <= len(raw) <= _MAX_PUBLICATION_BYTES
+            or not _digest(expected_publication_sha256)):
+        raise ValueError("bounded publication and independently retained commitment required")
+    if _sha(raw) != expected_publication_sha256:
+        raise IntegrityError("revocation publication commitment mismatch")
+    try:
+        value = json.loads(raw)
+        if (type(value) is not dict or set(value) != {
+                "version", "previous_digest", "head_digest", "checkpoint",
+                "operator_signature", "reviewer_signature"}
+                or type(value["version"]) is not int or value["version"] != 1
+                or _canonical(value) != raw
+                or not _digest(value["head_digest"])
+                or any(type(value[k]) is not str or not re.fullmatch(r"[0-9a-f]{128}", value[k])
+                    for k in ("operator_signature", "reviewer_signature"))):
+            raise ValueError("malformed publication")
+        signatures = dict(operator_signature=bytes.fromhex(value["operator_signature"]),
+                          reviewer_signature=bytes.fromhex(value["reviewer_signature"]))
+        prepared = prepare_revocation_publication(scope, value["checkpoint"],
+            previous_digest=value["previous_digest"], **signatures)
+        if prepared["publication"] != raw:
+            raise IntegrityError("revocation publication head mismatch")
+        return value, signatures
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        raise IntegrityError("malformed revocation publication") from None
 
 
 class MetadataRevocationStore:
@@ -75,15 +134,35 @@ class MetadataRevocationStore:
         return head, pins
 
     def publish(self, scope, checkpoint, *, previous_digest, operator_signature, reviewer_signature):
+        return self._publish(scope, checkpoint, previous_digest=previous_digest,
+            operator_signature=operator_signature, reviewer_signature=reviewer_signature,
+            allow_current=False)
+
+    def resume_publication(self, scope, publication, *, expected_publication_sha256):
+        """Commit a retained intent or confirm the same already committed head.
+
+        Never discover a new trusted pin from SQLite or accept an unrelated
+        successor. A later head or competing transition fails closed.
+        """
+        value, signatures = _open_publication(scope, publication, expected_publication_sha256)
+        return self._publish(scope, value["checkpoint"], previous_digest=value["previous_digest"],
+            **signatures, allow_current=True)
+
+    def _publish(self, scope, checkpoint, *, previous_digest, operator_signature,
+                 reviewer_signature, allow_current):
         raw = _canonical(checkpoint)
         digest = _sha(raw)
         verify_revocation(scope, checkpoint, expected_digest=digest,
             operator_signature=operator_signature, reviewer_signature=reviewer_signature)
+        # Compare and persist the exact verified canonical content.
+        checkpoint = json.loads(raw)
         with self._transaction() as conn:
             exists = conn.execute("SELECT 1 FROM heads WHERE scope=?",
                                   (scope.fingerprint(),)).fetchone()
             if exists:
                 old, pins = self._load(conn, scope)
+                if allow_current and pins["expected_digest"] == digest:
+                    return digest
                 if (previous_digest != pins["expected_digest"]
                         or checkpoint["generation"] != old["generation"]+1
                         or not set(old["revoked"]) < set(checkpoint["revoked"])):
