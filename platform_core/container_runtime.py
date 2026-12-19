@@ -95,7 +95,7 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
         absent=0
         for attempt in range(6):
             await self._control([*command,'container','rm','--force',name],allow_missing=True)
-            remaining=await self._control([*command,'container','ls','--all','--quiet',
+            remaining=await self._control([*command,'container','ls','--all',
                 '--format','{{.Names}}'])
             # Compare exact names locally rather than relying on daemon regex
             # filtering. Require two observations separated by a quiet interval.
