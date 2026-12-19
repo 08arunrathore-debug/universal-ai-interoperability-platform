@@ -92,14 +92,21 @@ class ContainerCodingRuntime(IsolatedCodingRuntime):
         name=job['name']
         # Explicit cleanup owns removal instead of racing Docker's --rm.
         # A killed run client can leave a daemon-side container behind.
-        for attempt in range(3):
+        absent=0
+        for attempt in range(6):
             await self._control([*command,'container','rm','--force',name],allow_missing=True)
             remaining=await self._control([*command,'container','ls','--all','--quiet',
-                '--filter','name=^/'+name+'$'])
-            if not remaining.strip():
-                return
-            if attempt<2:
-                await asyncio.sleep(0.1)
+                '--format','{{.Names}}'])
+            # Compare exact names locally rather than relying on daemon regex
+            # filtering. Require two observations separated by a quiet interval.
+            if name.encode() not in remaining.splitlines():
+                absent += 1
+                if absent == 2:
+                    return
+            else:
+                absent = 0
+            if attempt<5:
+                await asyncio.sleep(0.25)
         raise RuntimeUnavailable('local container cleanup not verified')
 
     async def _finish_cleanup(self,job):
