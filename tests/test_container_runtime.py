@@ -19,20 +19,20 @@ class ContainerValidationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cleanup_verifies_inventory_and_retries_only_remaining_job(self):
         runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
-        runtime._control = AsyncMock(side_effect=[b'', b'container-id\n', b'', b''])
+        runtime._control = AsyncMock(side_effect=[b'', b'uaip-code-fixture\n', b'', b'other-job\n', b'', b''])
         job = dict(configuration='/tmp/fixture',name='uaip-code-fixture')
         await runtime._cleanup_job(job)
         calls = runtime._control.await_args_list
-        self.assertEqual(len(calls),4)
+        self.assertEqual(len(calls),6)
         self.assertEqual(calls[0].args[0][-4:],['container','rm','--force',job['name']])
-        self.assertEqual(calls[1].args[0][-2:],['--filter','name=^/uaip-code-fixture$'])
+        self.assertEqual(calls[1].args[0][-2:],['--format','{{.Names}}'])
 
     async def test_cleanup_remaining_container_fails_closed(self):
         runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
-        runtime._control = AsyncMock(side_effect=[b'',b'id']*3)
+        runtime._control = AsyncMock(side_effect=[b'',b'uaip-code-fixture']*6)
         with self.assertRaisesRegex(RuntimeUnavailable,'cleanup not verified'):
             await runtime._cleanup_job(dict(configuration='/tmp/fixture',name='uaip-code-fixture'))
-        self.assertEqual(runtime._control.await_count,6)
+        self.assertEqual(runtime._control.await_count,12)
 
     async def test_repeated_cancellation_waits_for_cleanup(self):
         runtime = ContainerCodingRuntime('sha256:' + 'a'*64)
