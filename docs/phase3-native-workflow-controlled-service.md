@@ -1,6 +1,6 @@
 # Controlled native workflow supervision service
 
-The opt-in private ASGI service combines the bounded supervisor with the existing native deployment readiness gate. Supports explicitly selected v18 and fresh v19 native execution and outbox profiles (distinct roles on one verified TLS endpoint). Recovered v19 activation remains excluded pending a dedicated recovery rehearsal. No database is migrated or activated by this feature.
+The opt-in private ASGI service combines the bounded supervisor with the existing native deployment readiness gate. Supports explicitly selected v18 and fresh or separately activated recovered v19 native execution and outbox profiles (distinct roles on one verified TLS endpoint). Recovered v19 requires the exact signed activation digest already bound to the restored database and both runtime profiles. Existing recovery holds, activation verification and permanent historical-project fences apply to every guarded PostgreSQL transaction. No historical permission is restored by this service. No database is migrated or activated by this feature.
 
 Trusted host setup, after separate offline owner preflight and independent workload authentication:
 
@@ -29,3 +29,7 @@ The trusted in-process host may inspect `service.report()` for a completed run's
 ## Disposable v19 compatibility rehearsal
 
 The existing v19 task activation fixture now creates a pinned one-node workflow for its existing approved and admitted task. The controlled service uses actual verified TLS PostgreSQL execution/outbox roles to acquire the claim, then the existing independently consented task HTTP dispatch completes that same task with v19 durable usage accounting. A new service instance observes completion and closes readiness without another claim or provider call. The other v19 fixture project still exercises the original workload HTTP claim path. The service status endpoints are exercised in-process using ASGI transport; this is not a production network deployment test. No new task, reservation, measured usage row, or provider invocation is added.
+
+## Disposable recovered v19 compatibility rehearsal
+
+The signed recovery lifecycle reuses its fresh supervised task and reservation. The owner and both dedicated runtime profiles are verified against the existing activation; missing or incorrect activation prevents polling. A pin targeting a fenced historical project fails closed with no claim and unchanged historical admission, outbox and context row counts. The fresh pin acquires one claim, the separate mTLS task endpoint denies a replay and executes only after independent dispatch consent, and a separate supervisor observes completion. The existing v18 fixture continues to exercise the direct mTLS claim path. The disposable signed promotion profile list explicitly includes outbox; no production activation, production grants, extra usage records or provider calls are introduced.
