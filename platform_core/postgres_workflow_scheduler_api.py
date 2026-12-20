@@ -34,7 +34,7 @@ class Claim(ScopePin):
 
 
 def create_postgres_workflow_scheduler_app(execution_database, bindings, verifier, *,
-                                          audit_store, workloads=None):
+                                          audit_store, workloads=None, outbox_database=None):
     """Opt-in, operator-verified v18/v19 execution role; no provider routes."""
     service = workloads is not None
     if (not isinstance(execution_database, PostgresDatabase)
@@ -43,6 +43,11 @@ def create_postgres_workflow_scheduler_app(execution_database, bindings, verifie
             or (service and (type(bindings) is not NativeServiceBindings
                 or type(workloads) is not WorkloadRegistry or workloads._store is not audit_store))):
         raise ValueError("explicit native scheduler role and matching identity configuration required")
+    if outbox_database is not None and (
+            not service or not isinstance(outbox_database,PostgresDatabase)
+            or outbox_database.target.database != execution_database.target.database
+            or outbox_database.target.role == execution_database.target.role):
+        raise ValueError("separate workload outbox role required")
     guard = _ServiceDatabase if service else _HumanDatabase
     app, principal_for, invoke = _native_http_base(bindings, verifier, audit_store,
         database_type=guard, workloads=workloads)
@@ -81,4 +86,31 @@ def create_postgres_workflow_scheduler_app(execution_database, bindings, verifie
                         authorization: list[str] | None = Header(default=None)):
             return await call(authorization,"task.execution.claim","claim",project_id,
                 workflow_id,body.task_id,expected_digest=body.expected_digest,binding=body.binding)
+        if outbox_database is not None:
+            async def poll(authorization,method,project,workflow,digest):
+                actor=await principal_for(authorization,("task.execution.claim","task.read",
+                                                        "context.read","task.outbox.deliver"))
+                try:
+                    def operation():
+                        scheduler=PostgresWorkflowScheduler(_ServiceDatabase(execution_database,actor),
+                            outbox_database=_ServiceDatabase(outbox_database,actor))
+                        return getattr(scheduler,method)(actor,project,workflow,expected_digest=digest)
+                    return await asyncio.to_thread(operation)
+                except (NotFound,AccessDenied,ContentRejected):
+                    raise HTTPException(404,"Not found") from None
+                except Conflict:
+                    raise HTTPException(409,"Workflow scheduling state changed; inspect current state") from None
+                except (ValueError,TypeError):
+                    raise HTTPException(422,"Invalid workflow scheduling request") from None
+
+            @app.post(root+"/pending-claim")
+            async def pending_claim(project_id: str,workflow_id: str,body: ScopePin,
+                                    authorization: list[str] | None = Header(default=None)):
+                return await poll(authorization,"pending_claim",project_id,workflow_id,body.expected_digest)
+
+            @app.post(root+"/claim-next")
+            async def claim_next(project_id: str,workflow_id: str,body: ScopePin,
+                                 authorization: list[str] | None = Header(default=None)):
+                return await poll(authorization,"claim_next",project_id,workflow_id,body.expected_digest)
     return app
+
