@@ -258,11 +258,20 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             [{"context_id":pinned["context_id"],"version":1}],max_tokens=32)
         rid=result_child["task_id"]
         intents.decide(reviewer,project,rid,True,expected_revision=1,binding=result_child["binding"])
-        handoff_admission=PostgresExecutionAdmission(roles["execution"])
-        handoff_preview=handoff_admission.preview(reviewer,project,rid,worker.user_id)
-        handoff_approved=handoff_admission.approve(reviewer,project,rid,worker.user_id,
-            binding=handoff_preview["binding"],consent=True)
-        handoff_claim=handoff_admission.claim(worker,project,rid,binding=handoff_approved["binding"])
+        from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
+        from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+        handoff_graph=PostgresWorkflowRegistry(roles["context"],roles["attempt"]).create(writer,project,
+            {task["task_id"]:[],rid:[task["task_id"]]})
+        handoff_scheduler=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"])
+        wid,digest=handoff_graph["workflow_id"],handoff_graph["content_hash"]
+        handoff_preview=handoff_scheduler.preview(reviewer,project,wid,worker.user_id,expected_digest=digest)
+        test.assertEqual(handoff_preview["task_id"],rid)
+        handoff_scheduler.approve(reviewer,project,wid,worker.user_id,expected_digest=digest,
+            schedule_binding=handoff_preview["schedule_binding"],consent=True)
+        poll_result=handoff_scheduler.claim_next(worker,project,wid,expected_digest=digest)
+        test.assertEqual(poll_result["event"]["task_id"],rid)
+        handoff_claim=poll_result["claim"]
+        test.assertIsNone(handoff_scheduler.claim_next(worker,project,wid,expected_digest=digest)["claim"])
         handoff_dispatch=PostgresLocalDispatch(roles["dispatch"],client=local)
         handoff_consent=handoff_dispatch.preview(reviewer,project,rid,handoff_claim["claim_id"])
         test.assertEqual(handoff_consent["result_handoffs"][0]["source_task_id"],task["task_id"])
@@ -282,7 +291,8 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             human_scheduler=create_postgres_workflow_scheduler_app(roles["execution"],
                 NativeHumanBindings(mappings),verifier,audit_store=scheduler_audit)
             workload_scheduler=create_postgres_workflow_scheduler_app(roles["execution"],
-                NativeServiceBindings(mappings),verifier,audit_store=scheduler_audit,workloads=scheduler_registry)
+                NativeServiceBindings(mappings),verifier,audit_store=scheduler_audit,workloads=scheduler_registry,
+                outbox_database=roles["outbox"])
             async def schedule_adapter(scope,receive,send):
                 await workload_scheduler({**scope,"uaip.verified_peer":peer},receive,send)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human_scheduler),base_url="https://human.example") as sh, \
@@ -307,8 +317,22 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 claim_body={"expected_digest":identity["content_hash"],"task_id":child["task_id"],
                             "binding":admitted["binding"]}
                 await call(sb,"POST",schedule_path+"/claim",401,claim_body)
+                poll_body={"expected_digest":identity["content_hash"]}
+                await call(sw,"POST",schedule_path+"/pending-claim",403,poll_body)
+                claims["scope"]=scopes+" context.read task.outbox.deliver"
+                await call(sb,"POST",schedule_path+"/pending-claim",401,poll_body)
+                pending=await call(sw,"POST",schedule_path+"/pending-claim",200,poll_body)
+                test.assertEqual(pending["event"]["task_id"],child["task_id"])
+                test.assertEqual(pending["event"]["kind"],"execution.admitted")
+                test.assertFalse(pending["dispatch_enabled"])
+                test.assertNotIn("binding",pending)
+                await call(sw,"POST",closed_path+"/schedule/claim-next",409,
+                           {"expected_digest":closed_identity["content_hash"]})
                 intents.cancel(writer,project,task["task_id"],expected_revision=2)
                 await call(sw,"POST",schedule_path+"/claim",409,claim_body)
+                drained=await call(sw,"POST",schedule_path+"/claim-next",200,poll_body)
+                test.assertIsNone(drained["claim"])
+                test.assertIsNone(drained["event"])
         admission=PostgresExecutionAdmission(roles["execution"])
         with test.assertRaises(Conflict):
             admission.claim(worker,project,child["task_id"],binding=admitted["binding"])
