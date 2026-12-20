@@ -1,6 +1,6 @@
 """Consent-bound native workflow scheduling using task-global durable fences.
 
-No queue, provider invocation, new schema, or automatic execution. The
+No provider invocation, new schema, or automatic execution. The
 existing execution role performs graph validation and reservation in the
 same serializable transaction. A workflow identity never grants task access.
 """
@@ -12,6 +12,8 @@ from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _digest
 from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit
 from .postgres_knowledge_authorization import _subject
+from .postgres_execution_outbox import PostgresExecutionOutbox
+from .postgres_persistence import PostgresDatabase
 from .postgres_task_intents import PostgresTaskIntentStore
 from .postgres_workflow_planner import PostgresWorkflowPlanner
 from .postgres_workflow_registry import PostgresWorkflowRegistry, WORKFLOW_SUMMARY, workflow_closed
@@ -25,7 +27,14 @@ def _schedule_binding(actor, project, workflow_id, digest, task, worker, native_
 class PostgresWorkflowScheduler:
     """Select and reserve one ready task, then claim via the native task fence."""
 
-    def __init__(self, database):
+    def __init__(self, database, *, outbox_database=None):
+        if outbox_database is not None and (
+                not isinstance(database,PostgresDatabase)
+                or not isinstance(outbox_database,PostgresDatabase)
+                or database.target.database != outbox_database.target.database
+                or database.target.role == outbox_database.target.role):
+            raise ValueError("separate native execution and outbox roles required")
+        self._outbox = None if outbox_database is None else PostgresExecutionOutbox(outbox_database)
         self._admission = PostgresExecutionAdmission(database)
         self._tx = PostgresContextStore(database)._transaction
 
@@ -99,13 +108,15 @@ class PostgresWorkflowScheduler:
                           schedule_binding=schedule_binding)
         return result
 
-    def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding):
+    def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding,_outbox_poll=False):
         _identifier(task_id,"task_id")
         if type(binding) is not str:
             raise ValueError("native execution binding required")
         with self._tx(read_only=False) as conn:
             graph = self._graph(conn,worker,project,workflow_id,expected_digest,
                 operation="task.execution.claim",subject="service")
+            if _outbox_poll:
+                authorize_project(conn,worker,project,operation="task.outbox.deliver")
             if not any(n["task_id"] == task_id and n["status"] == "admitted" for n in graph["tasks"]):
                 raise Conflict("workflow task is not currently admitted and ready to claim")
             row = conn.execute("SELECT reviewer,worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
@@ -121,3 +132,52 @@ class PostgresWorkflowScheduler:
             result = dict(result,workflow_id=workflow_id,content_hash=expected_digest)
         return result
 
+    def _pending_claim(self,worker,project,workflow_id,expected_digest):
+        """Select one already-admitted task; no new consent or reservation."""
+        if self._outbox is None:
+            raise ValueError("explicit outbox role required")
+        with self._tx(read_only=True) as conn:
+            graph=self._graph(conn,worker,project,workflow_id,expected_digest,
+                operation="task.execution.claim",subject="service")
+            authorize_project(conn,worker,project,operation="task.outbox.deliver")
+            key=(worker.tenant_id,project)
+            candidate=None
+            for node in graph["tasks"]:
+                if node["status"]!="admitted":
+                    continue
+                task=node["task_id"]
+                row=conn.execute("SELECT worker,binding FROM uai_persistence.execution_admissions WHERE "+_TASK,
+                    (*key,task)).fetchone()
+                if row is None:
+                    raise Conflict("workflow admission changed")
+                if row[0]==worker.user_id:
+                    candidate=(task,row[1])
+                    break
+        if candidate is None:
+            return None
+        task,binding=candidate
+        # Separate restricted read role, immutable event only. Its existence
+        # cannot authorize a claim; final transaction reopens all native state.
+        event=self._outbox.admission_event(worker,project,task)
+        return event,binding
+
+    def pending_claim(self,worker,project,workflow_id,*,expected_digest):
+        pending=self._pending_claim(worker,project,workflow_id,expected_digest)
+        return dict(workflow_id=workflow_id,content_hash=expected_digest,
+            event=None if pending is None else pending[0],dispatch_enabled=False)
+
+    def claim_next(self,worker,project,workflow_id,*,expected_digest):
+        """Poll one admission event and acquire its normal single-use fence.
+
+        No retry on conflict/uncertain commit, no provider dispatch, no global
+        acknowledgement. Another consumer may race; the native claim is final.
+        """
+        pending=self._pending_claim(worker,project,workflow_id,expected_digest)
+        if pending is None:
+            return dict(workflow_id=workflow_id,content_hash=expected_digest,
+                        event=None,claim=None,dispatch_enabled=False)
+        event,binding=pending
+        result=self.claim(worker,project,workflow_id,event["task_id"],
+                          expected_digest=expected_digest,binding=binding,_outbox_poll=True)
+        return dict(workflow_id=workflow_id,content_hash=expected_digest,
+                    event=event,claim=result,dispatch_enabled=False)
