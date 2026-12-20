@@ -213,6 +213,10 @@ def verify_v20_archive(test,source,target,policy,manifest_key,tools,*,clean_refe
                 with test.assertRaisesRegex(AccessDenied,"metadata receipt revoked"):
                     reopened.read(source,expected_digest=current,**read_args)
                 spy.assert_not_called()
+        from native_v20_authenticated_metadata_rehearsal import verify_authenticated_metadata
+        verify_authenticated_metadata(test, source, scope=scope, upgrade_policy=policy,
+            manifest_key=manifest_key, receipt=retained, receipt_sha256=retained_digest,
+            operator=op, reviewer=rev, expected=result)
         # Standalone authority test: the service's current classification
         # must not silently inherit the human reviewers' permission.
         with test.assertRaises(AccessDenied):
