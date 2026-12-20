@@ -196,6 +196,9 @@ class PostgresExecutionAttempts:
                 result=result,tokens=reported_tokens)
         return response
 
+    def _recovery_scope(self,conn,principal,project,task_id):
+        """Optional narrower authorization inside the quarantine transaction."""
+
     def recover_expired(self,principal,project,task_id,*,claim_id,consent):
         _identifier(task_id,"task_id")
         _identifier(claim_id,"claim_id")
@@ -206,6 +209,7 @@ class PostgresExecutionAttempts:
             key=(principal.tenant_id,project)
             if _subject(conn,*key,principal.user_id)[1]!="human":
                 raise AccessDenied("human recovery operator required")
+            self._recovery_scope(conn,principal,project,task_id)
             # Current visibility still required, but cancellation or a revoked
             # worker/deployment must not prevent authorized quarantine.
             item,_=self._admission._intents._load(conn,principal,project,task_id)
@@ -236,3 +240,4 @@ class PostgresExecutionAttempts:
                 status=outcome["status"] if outcome else ("expired" if now>=deadline else ("started" if attempt else "claimed")),
                 dispatch_enabled=False,trust_level="untrusted")
         return result
+
