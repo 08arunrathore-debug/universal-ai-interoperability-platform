@@ -338,6 +338,20 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 test.assertEqual(snapshot["state"],"completed")
                 test.assertEqual(snapshot["counts"],{"completed":2})
                 test.assertNotIn("Synthetic task result",str(snapshot))
+                catalog_path="/v1/workflow-admin/projects/"+project+"/workflows/discover"
+                catalog=await call(eh,"POST",catalog_path,200,{"query":wid,"limit":1,"state":"completed"})
+                test.assertEqual(len(catalog["items"]),1)
+                test.assertEqual(catalog["items"][0]["workflow_id"],wid)
+                test.assertEqual(catalog["items"][0]["content_hash"],digest)
+                test.assertNotIn("claim_id",str(catalog))
+                history=await call(eh,"POST",dashboard+"/history",200,{
+                    **pin_body,"task_id":rid,"event_kind":"execution.completed"})
+                test.assertEqual(len(history["events"]),1)
+                test.assertEqual(history["events"][0]["task_id"],rid)
+                test.assertEqual(history["events"][0]["kind"],"execution.completed")
+                test.assertNotIn("Synthetic task result",str(history))
+                test.assertNotIn("binding",str(history))
+                test.assertFalse(history["dispatch_enabled"])
         test.assertEqual(PostgresWorkflowWorker(restarted_scheduler,worker_pin,max_polls=1).run()["state"],
                          "completed")
         test.assertEqual(local.calls,2)
