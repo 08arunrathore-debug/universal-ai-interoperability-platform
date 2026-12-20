@@ -11,6 +11,7 @@ from .postgres_authorization import authorize_context, authorize_project
 from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _digest
 from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit
+from .postgres_execution_attempts import _claim
 from .postgres_knowledge_authorization import _subject
 from .postgres_execution_outbox import PostgresExecutionOutbox
 from .postgres_persistence import PostgresDatabase
@@ -108,7 +109,8 @@ class PostgresWorkflowScheduler:
                           schedule_binding=schedule_binding)
         return result
 
-    def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding,_outbox_poll=False):
+    def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding,_outbox_poll=False,
+              _single_inflight=False):
         _identifier(task_id,"task_id")
         if type(binding) is not str:
             raise ValueError("native execution binding required")
@@ -117,6 +119,8 @@ class PostgresWorkflowScheduler:
                 operation="task.execution.claim",subject="service")
             if _outbox_poll:
                 authorize_project(conn,worker,project,operation="task.outbox.deliver")
+            if _single_inflight and self._worker_barrier(conn,worker,project,graph) is not None:
+                raise Conflict("workflow worker has an unresolved claim; inspect current state")
             if not any(n["task_id"] == task_id and n["status"] == "admitted" for n in graph["tasks"]):
                 raise Conflict("workflow task is not currently admitted and ready to claim")
             row = conn.execute("SELECT reviewer,worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
@@ -166,7 +170,7 @@ class PostgresWorkflowScheduler:
         return dict(workflow_id=workflow_id,content_hash=expected_digest,
             event=None if pending is None else pending[0],dispatch_enabled=False)
 
-    def claim_next(self,worker,project,workflow_id,*,expected_digest):
+    def claim_next(self,worker,project,workflow_id,*,expected_digest,_single_inflight=False):
         """Poll one admission event and acquire its normal single-use fence.
 
         No retry on conflict/uncertain commit, no provider dispatch, no global
@@ -178,6 +182,55 @@ class PostgresWorkflowScheduler:
                         event=None,claim=None,dispatch_enabled=False)
         event,binding=pending
         result=self.claim(worker,project,workflow_id,event["task_id"],
-                          expected_digest=expected_digest,binding=binding,_outbox_poll=True)
+                          expected_digest=expected_digest,binding=binding,_outbox_poll=True,
+                          _single_inflight=_single_inflight)
         return dict(workflow_id=workflow_id,content_hash=expected_digest,
                     event=event,claim=result,dispatch_enabled=False)
+
+
+    @staticmethod
+    def _worker_barrier(conn,worker,project,graph):
+        """Find an assigned claim requiring inspection, never return a binding.
+
+        Cancelled or dependency-violating nodes may hide an outstanding claim
+        in graph status, so read the native claim for every non-completed node.
+        Even an unknown outcome is not permission to replay or move past it.
+        """
+        key=(worker.tenant_id,project)
+        for node in graph["tasks"]:
+            if node["status"]=="completed":
+                continue
+            try:
+                claim=_claim(conn,key,node["task_id"])
+            except NotFound:
+                continue
+            if claim["worker"]==worker.user_id:
+                return dict(task_id=node["task_id"],claim_id=claim["claim_id"],
+                            task_status=node["status"])
+        return None
+
+    def worker_step(self,worker,project,workflow_id,*,expected_digest):
+        """One restart-safe worker step, with at most one unresolved claim.
+
+        The restriction is per pinned workflow and assigned worker for this
+        interface, not a global execution limit on the independent task APIs.
+        """
+        if self._outbox is None:
+            raise ValueError("explicit outbox role required")
+        result=dict(workflow_id=workflow_id,content_hash=expected_digest,dispatch_enabled=False)
+        with self._tx(read_only=True) as conn:
+            graph=self._graph(conn,worker,project,workflow_id,expected_digest,
+                operation="task.execution.claim",subject="service")
+            authorize_project(conn,worker,project,operation="task.outbox.deliver")
+            barrier=self._worker_barrier(conn,worker,project,graph)
+            if barrier is not None:
+                return dict(result,state="inspection_required",claim=barrier)
+            if all(node["status"]=="completed" for node in graph["tasks"]):
+                return dict(result,state="completed",claim=None)
+        acquired=self.claim_next(worker,project,workflow_id,expected_digest=expected_digest,
+                                 _single_inflight=True)
+        if acquired["claim"] is None:
+            return dict(result,state="idle",claim=None)
+        claim=acquired["claim"]
+        return dict(result,state="claim_acquired",claim=dict(task_id=claim["task_id"],
+            claim_id=claim["claim_id"],task_status="claimed",event_id=acquired["event"]["event_id"]))
