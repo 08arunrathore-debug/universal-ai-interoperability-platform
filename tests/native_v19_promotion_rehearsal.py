@@ -52,7 +52,7 @@ def verify_promotion(test,database,dsn,report,key,tools,root,role_dsns,prepared_
     policy,approvals=signed_policy(database.target,endpoint,report["manifest"],
         report["receipt"],tuple((name,"uai_ci_"+name) for name in ("application-admin","attempt","broker","context","dispatch",
             "document","document-governance","execution","identity-admin","ingest","intent","knowledge",
-            "management-dashboard","membership-admin","organization","policy-admin","policy-expansion","project-admin","promotion")),now,keys=keys)
+            "management-dashboard","membership-admin","organization","outbox","policy-admin","policy-expansion","project-admin","promotion")),now,keys=keys)
 
     def prepare(policy=policy,approvals=approvals,key=key):
         _await_promotion_isolation(dsn,database.target.database)
