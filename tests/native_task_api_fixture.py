@@ -196,7 +196,8 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 workflow_root="/v1/projects/"+project+"/workflows"
                 claims["sub"]="writer"
                 claims["scope"]=scopes
-                data={"dependencies":{task["task_id"]:[],child["task_id"]:[task["task_id"]]}}
+                data={"dependencies":{task["task_id"]:[],child["task_id"]:[task["task_id"]]},
+                      "request_key":"native-workflow-fixture"}
                 response=await client.post(workflow_root,json=data,headers=headers)
                 test.assertEqual(response.status_code,403)
                 claims["scope"]=scopes+" context.read context.write"
@@ -209,6 +210,30 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 response=await client.post(workflow_root,json=data,headers=headers)
                 test.assertEqual(response.status_code,201,response.text)
                 identity=response.json()
+                response=await client.post(workflow_root,json=data,headers=headers)
+                test.assertEqual(response.status_code,201,response.text)
+                test.assertEqual(response.json(),identity)
+                response=await client.post(workflow_root,
+                    json={"dependencies":{task["task_id"]:[]},"request_key":data["request_key"]},headers=headers)
+                test.assertEqual(response.status_code,409,response.text)
+                response=await client.post(workflow_root,
+                    json={**data,"request_key":"native-workflow-closed-fixture"},headers=headers)
+                test.assertEqual(response.status_code,201,response.text)
+                closed_identity=response.json()
+                closed_path=workflow_root+"/"+closed_identity["workflow_id"]
+                close_body={"expected_digest":closed_identity["content_hash"],"consent":True}
+                response=await client.post(closed_path+"/close",json={**close_body,"consent":False},headers=headers)
+                test.assertEqual(response.status_code,422,response.text)
+                response=await client.post(closed_path+"/close",json=close_body,headers=headers)
+                test.assertEqual(response.status_code,200,response.text)
+                receipt=response.json()
+                response=await client.post(closed_path+"/close",json=close_body,headers=headers)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json(),receipt)
+                response=await client.get(closed_path,params={"digest":closed_identity["content_hash"]},headers=headers)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.json()["state"],"closed")
+                test.assertEqual(response.json()["ready"],[])
                 workflow_path=workflow_root+"/"+identity["workflow_id"]
                 query={"digest":identity["content_hash"]}
                 response=await client.get(workflow_path,params=query,headers=headers)
@@ -269,6 +294,8 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 claims["scope"]=scopes
                 await call(sh,"POST",schedule_path+"/preview",403,body)
                 claims["scope"]=scopes+" context.read"
+                await call(sh,"POST",closed_path+"/schedule/preview",409,
+                    {**body,"expected_digest":closed_identity["content_hash"]})
                 preview=await call(sh,"POST",schedule_path+"/preview",200,body)
                 test.assertEqual(preview["task_id"],child["task_id"])
                 approval={**body,"schedule_binding":preview["schedule_binding"],"consent":True}
@@ -289,3 +316,4 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(evaluate()["ready"],[])
         test.assertEqual(local.calls,2)
     print("Native task HTTP: independent approval, workload claim, consent-bound local dispatch and durable result verified")
+

@@ -5,8 +5,9 @@ workflow marker. Its digest is pinned by the caller. It does not grant any
 execution authority. Context authoring and attempt reads use separate roles.
 """
 import json
+from uuid import NAMESPACE_URL, uuid5
 
-from .context_store import AccessDenied, Conflict, NotFound, _identifier, _verify_content
+from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, _identifier, _verify_content
 from .postgres_authorization import authorize_context, authorize_project
 from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _dlp
@@ -14,6 +15,35 @@ from .postgres_persistence import PostgresDatabase
 from .postgres_workflow_planner import DEPENDENCY_SUMMARY, PostgresWorkflowPlanner, _canonical, _order
 
 WORKFLOW_SUMMARY = "uai.workflow.identity.v1"
+CLOSED_SUMMARY = "uai.workflow.closed.v1"
+
+
+def _stable_id(actor, project, marker, key):
+    _identifier(key,"request_key")
+    return str(uuid5(NAMESPACE_URL,_canonical(["uai.native.workflow.v1",actor.tenant_id,project,
+        actor.user_id,marker,key])))
+
+
+def _closure_body(owner,project,workflow_id,digest):
+    return _canonical(dict(version=1,tenant_id=owner.tenant_id,project_id=project,
+        requester=owner.user_id,workflow_id=workflow_id,workflow_digest=digest,state="closed"))
+
+
+def workflow_closed(conn,owner,project,workflow_id,digest):
+    """Read immutable close receipt within the caller's graph/scheduling transaction."""
+    ident = _stable_id(owner,project,CLOSED_SUMMARY,workflow_id)
+    row = conn.execute("""SELECT author,summary,content,content_hash
+        FROM uai_persistence.context_revisions WHERE tenant_id=%s AND project_id=%s
+        AND context_id=%s AND version=%s""",(owner.tenant_id,project,ident,1)).fetchone()
+    if row is None:
+        return False
+    authorize_context(conn,owner,project,ident)
+    author,summary,body,content_hash = row
+    _verify_content(body,content_hash,expected_type=str)
+    _dlp(conn,(owner.tenant_id,project),summary,body)
+    if author != owner.user_id or summary != CLOSED_SUMMARY or body != _closure_body(owner,project,workflow_id,digest):
+        raise IntegrityError("workflow close receipt mismatch")
+    return True
 
 
 class PostgresWorkflowRegistry:
@@ -74,10 +104,11 @@ class PostgresWorkflowRegistry:
             if _canonical(expected) != pinned:
                 raise Conflict("workflow edges differ from immutable predecessor input")
 
-    def _create(self, actor, project, dependencies, summary):
+    def _create(self, actor, project, dependencies, summary, *, request_key=None):
         # Task bindings and referenced revisions are immutable. Recheck current
         # authorization at both transactions; the new record has no authority
         # to execute anything. A concurrent revocation is rechecked on every read.
+        context_id = None if request_key is None else _stable_id(actor,project,summary,request_key)
         with self._tx(read_only=True) as conn:
             authorize_project(conn, actor, project, operation="context.write")
             manifest, items, _ = PostgresWorkflowPlanner._build(conn, actor, project, dependencies)
@@ -85,7 +116,8 @@ class PostgresWorkflowRegistry:
             body = _canonical(manifest)
             if len(body.encode("utf-8")) > 32768:
                 raise ValueError("workflow manifest byte limit exceeded")
-        record = self._contexts.publish(actor, project, summary, body)
+        record = (self._contexts.publish(actor, project, summary, body) if context_id is None else
+                  self._contexts._publish_once(actor,project,context_id,summary,body))
         result = dict(context_id=record["context_id"], version=1,
                       content_hash=record["content_hash"], task_count=len(items),
                       dispatch_enabled=False)
@@ -93,13 +125,13 @@ class PostgresWorkflowRegistry:
             result["workflow_id"] = record["context_id"]
         return result
 
-    def publish_predecessors(self, actor, project, dependencies):
+    def publish_predecessors(self, actor, project, dependencies, *, request_key=None):
         """Return a context pin suitable for a later dependent task submission."""
-        return self._create(actor, project, dependencies, DEPENDENCY_SUMMARY)
+        return self._create(actor, project, dependencies, DEPENDENCY_SUMMARY,request_key=request_key)
 
-    def create(self, actor, project, dependencies):
+    def create(self, actor, project, dependencies, *, request_key=None):
         """Register a new immutable workflow identity; not an executable queue."""
-        return self._create(actor, project, dependencies, WORKFLOW_SUMMARY)
+        return self._create(actor, project, dependencies, WORKFLOW_SUMMARY,request_key=request_key)
 
     def get(self, actor, project, workflow_id, *, expected_digest):
         _identifier(workflow_id, "workflow_id")
@@ -120,4 +152,21 @@ class PostgresWorkflowRegistry:
             state = ("completed" if statuses == {"completed"} else
                      "blocked" if statuses & {"cancelled", "unknown", "expired", "dependency_violation"} else
                      "in_progress" if statuses & {"completed", "started", "claimed", "admitted"} else "pending")
-            return dict(result, workflow_id=workflow_id, state=state)
+            closed = workflow_closed(conn,actor,project,workflow_id,expected_digest)
+            if closed:
+                result["ready"] = []
+            return dict(result, workflow_id=workflow_id, state="closed" if closed else state,
+                        scheduling_closed=closed)
+
+    def close(self,actor,project,workflow_id,*,expected_digest,consent):
+        """Publish one immutable scheduling-close receipt; never cancel shared tasks."""
+        if consent is not True:
+            raise ValueError("explicit workflow close consent required")
+        self.get(actor,project,workflow_id,expected_digest=expected_digest)
+        ident = _stable_id(actor,project,CLOSED_SUMMARY,workflow_id)
+        record = self._contexts._publish_once(actor,project,ident,CLOSED_SUMMARY,
+            _closure_body(actor,project,workflow_id,expected_digest),guard_context=workflow_id)
+        return dict(workflow_id=workflow_id,content_hash=expected_digest,state="closed",
+                    close_receipt=record["context_id"],receipt_hash=record["content_hash"],
+                    scheduling_closed=True,dispatch_enabled=False)
+

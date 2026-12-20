@@ -2,7 +2,7 @@
 import asyncio
 
 from fastapi import Header, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 from .content_policy import ContentRejected
 from .context_store import AccessDenied, Conflict, ContextStore, NotFound
@@ -16,6 +16,13 @@ from .workload_identity import workload_required
 class GraphWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dependencies: dict[StrictStr, list[StrictStr]] = Field(min_length=1, max_length=32)
+    request_key: StrictStr | None = Field(default=None, min_length=1, max_length=128)
+
+
+class CloseWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_digest: StrictStr = Field(min_length=71, max_length=71)
+    consent: StrictBool
 
 
 def create_postgres_workflow_app(context_database, attempt_database, bindings, verifier, *, audit_store):
@@ -50,13 +57,19 @@ def create_postgres_workflow_app(context_database, attempt_database, bindings, v
 
     @app.post(root + "/predecessors", status_code=201)
     async def predecessors(project_id: str, body: GraphWrite, authorization: list[str] | None = Header(default=None)):
-        return await call(authorization, ("task.read", "task.submit", "context.write"),
-                          "publish_predecessors", project_id, body.dependencies)
+        scopes = ("task.read", "task.submit", "context.write")
+        if body.request_key is not None:
+            scopes += ("context.read",)
+        return await call(authorization, scopes,
+                          "publish_predecessors", project_id, body.dependencies, request_key=body.request_key)
 
     @app.post(root, status_code=201)
     async def create(project_id: str, body: GraphWrite, authorization: list[str] | None = Header(default=None)):
-        return await call(authorization, ("task.read", "task.submit", "context.write"),
-                          "create", project_id, body.dependencies)
+        scopes = ("task.read", "task.submit", "context.write")
+        if body.request_key is not None:
+            scopes += ("context.read",)
+        return await call(authorization, scopes,
+                          "create", project_id, body.dependencies, request_key=body.request_key)
 
     @app.get(root + "/{workflow_id}")
     async def get(project_id: str, workflow_id: str, digest: str = Query(min_length=71, max_length=71),
@@ -64,4 +77,12 @@ def create_postgres_workflow_app(context_database, attempt_database, bindings, v
         return await call(authorization, ("task.read", "task.submit", "context.read"),
                           "get", project_id, workflow_id, expected_digest=digest)
 
+    @app.post(root + "/{workflow_id}/close")
+    async def close(project_id: str, workflow_id: str, body: CloseWrite,
+                    authorization: list[str] | None = Header(default=None)):
+        return await call(authorization, ("task.read", "task.submit", "context.read", "context.write"),
+                          "close", project_id, workflow_id, expected_digest=body.expected_digest,
+                          consent=body.consent)
+
     return app
+
