@@ -182,7 +182,7 @@ class PostgresWorkflowPlanner:
             dispatch_enabled=False), items
 
 
-def require_completed_predecessors(conn, requester, project, item):
+def require_completed_predecessors(conn, requester, project, item, *, collect=False):
     """Immutable task refs designate graph prerequisites; do not trust API flags.
 
     Called inside the existing serializable admission, claim and attempt
@@ -192,6 +192,7 @@ def require_completed_predecessors(conn, requester, project, item):
     key = (requester.tenant_id, project)
     visited, active = {}, set()
     edges = 0
+    explicit, sources = [], {}
 
     def check(current, depth):
         nonlocal edges
@@ -226,6 +227,10 @@ def require_completed_predecessors(conn, requester, project, item):
                 raise Conflict("workflow prerequisite edge limit exceeded")
             if any(node["status"] != "completed" for node in graph["tasks"]):
                 raise Conflict("workflow predecessors must have verified completed outcomes")
+            if collect:
+                sources.update(items)
+                if depth == 0:
+                    explicit.extend(node["task_id"] for node in graph["tasks"])
             for node in graph["tasks"]:
                 height = max(height, 1 + check(items[node["task_id"]], depth+1))
         active.remove(ident)
@@ -233,3 +238,5 @@ def require_completed_predecessors(conn, requester, project, item):
         return height
 
     check(item, 0)
+    if collect:
+        return explicit, sources
