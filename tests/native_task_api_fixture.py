@@ -284,21 +284,35 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             execution_registry=WorkloadRegistry(execution_audit)
             execution_registry.provision("e"*64,uri,"t",worker.user_id)
             human_execution=create_postgres_workflow_execution_app(roles["attempt"],roles["dispatch"],
-                NativeHumanBindings(mappings),verifier,audit_store=execution_audit)
+                NativeHumanBindings(mappings),verifier,audit_store=execution_audit,browser_port=8443)
             service_execution=create_postgres_workflow_execution_app(roles["attempt"],roles["dispatch"],
                 NativeServiceBindings(mappings),verifier,audit_store=execution_audit,
                 workloads=execution_registry,local_client=local)
             async def execution_adapter(scope,receive,send):
                 await service_execution({**scope,"uaip.verified_peer":peer},receive,send)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human_execution),base_url="https://human.example") as eh, \
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human_execution),base_url="https://127.0.0.1:8443") as eh, \
                     httpx.AsyncClient(transport=httpx.ASGITransport(app=execution_adapter),base_url="https://workload.example") as ew, \
                     httpx.AsyncClient(transport=httpx.ASGITransport(app=service_execution),base_url="https://workload.example") as eb:
                 execution_path="/v1/projects/"+project+"/workflows/"+wid+"/tasks/"+rid
                 claim_pin={"expected_digest":digest,"claim_id":handoff_claim["claim_id"]}
                 claims["sub"]="reviewer"
                 claims["scope"]=scopes
+                dashboard="/v1/workflow-admin/projects/"+project+"/workflows/"+wid
+                pin_body={"expected_digest":digest}
+                page=await eh.get("/workflow-recovery")
+                test.assertEqual(page.status_code,200)
+                test.assertIn("frame-ancestors 'none'",page.headers["content-security-policy"])
+                refused=await eh.post(dashboard+"/snapshot",json=pin_body,
+                                      headers={"Origin":"https://untrusted.example"})
+                test.assertEqual(refused.status_code,403)
+                await call(eh,"POST",dashboard+"/snapshot",403,pin_body)
                 await call(eh,"POST",execution_path+"/dispatch/preview",403,claim_pin)
                 claims["scope"]=scopes+" context.read"
+                snapshot=await call(eh,"POST",dashboard+"/snapshot",200,pin_body)
+                test.assertEqual(snapshot["counts"],{"claimed":1,"completed":1})
+                test.assertEqual(snapshot["quarantine_available"],0)
+                test.assertNotIn("Synthetic task result",str(snapshot))
+                await call(eh,"POST",dashboard+"/tasks/"+rid+"/quarantine",409,{**claim_pin,"consent":True})
                 inspected=await call(eh,"POST",execution_path+"/recovery/inspect",200,claim_pin)
                 test.assertEqual(inspected["status"],"claimed")
                 test.assertFalse(inspected["quarantine_available"])
@@ -320,6 +334,10 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 terminal=await call(eh,"POST",execution_path+"/recovery/inspect",200,claim_pin)
                 test.assertEqual(terminal["status"],"completed")
                 test.assertFalse(terminal["quarantine_available"])
+                snapshot=await call(eh,"POST",dashboard+"/snapshot",200,pin_body)
+                test.assertEqual(snapshot["state"],"completed")
+                test.assertEqual(snapshot["counts"],{"completed":2})
+                test.assertNotIn("Synthetic task result",str(snapshot))
         test.assertEqual(PostgresWorkflowWorker(restarted_scheduler,worker_pin,max_polls=1).run()["state"],
                          "completed")
         test.assertEqual(local.calls,2)
