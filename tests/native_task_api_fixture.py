@@ -153,4 +153,29 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             claims["sub"]="worker"
             registry.set_enabled("e"*64,False)
             await call(w,"GET",path,401)
+    # Add the first native dependency acceptance only on the disposable v18
+    # fixture, after the single-task accounting/list assertions above.
+    if schema_version==18:
+        from platform_core.context_store import IntegrityError
+        from platform_core.postgres_task_intents import PostgresTaskIntentStore
+        from platform_core.postgres_workflow_planner import PostgresWorkflowPlanner
+        admin.provision_agent("t",project,"review-agent","model",["text.generate"])
+        intents=PostgresTaskIntentStore(roles["intent"])
+        child=intents.submit(writer,project,"review-agent","Review prior task","native-workflow-review",
+            ["text.generate"],[],max_tokens=32)
+        planner=PostgresWorkflowPlanner(roles["attempt"])
+        plan=planner.prepare(writer,project,{task["task_id"]:[],child["task_id"]:[task["task_id"]]})
+        graph=PostgresContextStore(roles["context"]).publish(writer,project,"Workflow graph",plan["content"])
+        def evaluate():
+            return PostgresWorkflowPlanner(roles["attempt"]).evaluate(writer,project,graph["context_id"],
+                version=1,expected_digest=plan["content_hash"])
+        test.assertEqual([n["status"] for n in evaluate()["tasks"]],["completed","awaiting_approval"])
+        intents.decide(reviewer,project,child["task_id"],True,expected_revision=1,binding=child["binding"])
+        test.assertEqual(evaluate()["ready"],[child["task_id"]])
+        test.assertFalse(evaluate()["dispatch_enabled"])
+        with test.assertRaises(IntegrityError):
+            planner.evaluate(writer,project,graph["context_id"],version=1,expected_digest="sha256:"+"0"*64)
+        intents.cancel(writer,project,child["task_id"],expected_revision=2)
+        test.assertEqual(evaluate()["ready"],[])
+        test.assertEqual(local.calls,1)
     print("Native task HTTP: independent approval, workload claim, consent-bound local dispatch and durable result verified")
