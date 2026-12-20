@@ -99,6 +99,9 @@ class PostgresExecutionAdmission:
         requester=Principal(key[0],item["requester"])
         authorize_project(conn,requester,project,operation="task.submit")
         self._intents._load(conn,requester,project,ident)
+        # Immutable context refs determine dependencies, never client-supplied readiness.
+        from .postgres_workflow_planner import require_completed_predecessors
+        require_completed_predecessors(conn,requester,project,item)
         if worker in (reviewer.user_id,requester.user_id,original.user_id):
             raise AccessDenied("separate worker identity required")
         worker_principal=Principal(key[0],worker)
