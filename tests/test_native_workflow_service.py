@@ -38,7 +38,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_explicit_profiles_and_monitor_required(self):
         for deployment in (NativeDeployment(self.endpoint,{"execution":self.databases["execution"]}),
-                           NativeDeployment(self.endpoint,self.databases,schema_version=19,recovery_activation="a"*64)):
+                           NativeDeployment(self.endpoint,{"execution":self.databases["execution"]},
+                                            schema_version=19,recovery_activation="a"*64)):
             with self.assertRaises(ValueError):
                 NativeWorkflowService(deployment,[self.pin])
         with self.assertRaises(ValueError):
@@ -158,3 +159,18 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get("/readyz")).status_code,503)
                     self.assertEqual((await client.get("/ops/workflow-status")).json()["state"],"completed")
             step.assert_called_once()
+
+    async def test_recovered_v19_fails_closed_on_activation_preflight_error(self):
+        deployment=NativeDeployment(self.endpoint,self.databases,schema_version=19,
+                                    recovery_activation="a"*64)
+        service=NativeWorkflowService(deployment,[self.pin],max_rounds=1)
+        app=service.create_app()
+        with patch.object(deployment,"verify_runtime",side_effect=DeploymentError("activation denied")), \
+                patch.object(service._supervisor.scheduler,"worker_step") as step:
+            with self.assertRaises(DeploymentError):
+                async with app.router.lifespan_context(app):
+                    self.fail("recovered startup must fail")
+            step.assert_not_called()
+            self.assertIsNone(service.report())
+            async with self.client(app) as client:
+                self.assertEqual((await client.get("/readyz")).status_code,503)
