@@ -16,16 +16,30 @@ _HTML="""<!doctype html>
 <label for="digest">Pinned graph digest</label><input id="digest" required maxlength="71" autocomplete="off" spellcheck="false">
 <div class="actions"><button id="load" type="submit">Load snapshot</button><button id="disconnect" type="button" class="secondary">Disconnect</button></div>
 </form><p id="message" role="status" aria-live="polite">No workflow loaded.</p></section>
+<section><h2>Discover workflows</h2>
+<form id="catalog-form"><label for="search">Workflow ID contains</label><input id="search" maxlength="128" autocomplete="off" spellcheck="false">
+<label for="state-filter">Workflow state</label><select id="state-filter"><option value="">All states</option><option>pending</option><option>in_progress</option><option>blocked</option><option>completed</option><option>closed</option></select>
+<div class="actions"><button id="discover" type="submit">Search workflows</button><button id="next" type="button" class="secondary" disabled>Next page</button></div></form>
+<div id="catalog" class="table-wrap"></div></section>
 <section aria-label="Workflow status"><h2>Workflow status</h2><dl id="summary"></dl><p id="snapshot-time"></p></section>
 <section><h2>Tasks and claims</h2><div id="tasks" class="table-wrap"></div>
 <p>Quarantine records an irreversible unknown outcome. It never retries or releases a claim. Snapshot status is not live provider status.</p></section>
+<section><h2>Task execution history</h2><form id="history-form">
+<label for="history-task">Task ID (optional)</label><input id="history-task" maxlength="128" autocomplete="off" spellcheck="false">
+<label for="history-kind">Event</label><select id="history-kind"><option value="">All events</option>
+<option>intent.approval</option><option>intent.approved</option><option>intent.cancelled</option>
+<option>execution.admitted</option><option>execution.claimed</option><option>execution.started</option>
+<option>execution.completed</option><option>execution.unknown</option></select>
+<div class="actions"><button id="history-load" type="submit">Load history</button></div></form>
+<p id="history-time"></p><div id="history" class="table-wrap"></div>
+<p>History shows shared native task records, not events exclusive to this workflow.</p></section>
 </main></body></html>"""
 _CSS="""*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#182333;font:15px/1.55 system-ui,sans-serif}
 main{max-width:1120px;margin:0 auto;padding:32px 24px}header{margin-bottom:24px}h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:18px;margin:0 0 16px}
 p{color:#526176;margin:8px 0 0}section{padding:22px;background:#fff;border:1px solid #dce2eb;border-radius:10px;margin:0 0 16px}
-form{display:grid;grid-template-columns:minmax(145px,1fr) 3fr;gap:10px 16px;align-items:center}label{font-weight:600}input{width:100%;min-width:0;padding:9px;border:1px solid #adb8c8;border-radius:5px;font:inherit;color:inherit}
+form{display:grid;grid-template-columns:minmax(145px,1fr) 3fr;gap:10px 16px;align-items:center}label{font-weight:600}input,select{width:100%;min-width:0;padding:9px;border:1px solid #adb8c8;border-radius:5px;font:inherit;color:inherit}
 button{cursor:pointer;background:#2156a5;border:1px solid #2156a5;border-radius:6px;color:white;padding:9px 14px;font:inherit;font-weight:600}button.secondary{background:white;color:#2156a5}button.danger{background:#a32e24;border-color:#a32e24}button:disabled{opacity:.55;cursor:not-allowed}
-button:focus-visible,input:focus-visible{outline:3px solid #508ae0;outline-offset:2px}.actions{grid-column:2;display:flex;gap:8px;flex-wrap:wrap}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #508ae0;outline-offset:2px}.actions{grid-column:2;display:flex;gap:8px;flex-wrap:wrap}
 dl{display:grid;grid-template-columns:auto 1fr;gap:8px 20px;margin:0}dt{color:#526176}dd{margin:0;font-weight:600;overflow-wrap:anywhere}
 .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px 8px;border-bottom:1px solid #dce2eb;vertical-align:top;overflow-wrap:anywhere}th{font-size:13px;color:#526176}td:first-child{min-width:145px}td:last-child{min-width:110px}
 small{display:block;color:#526176;font-size:12px}#message{min-height:24px;font-weight:600;color:#334862}
@@ -34,18 +48,26 @@ small{display:block;color:#526176;font-size:12px}#message{min-height:24px;font-w
 _JS=r""" "use strict";
 (() => {
  const $=id=>document.getElementById(id);
- let token="",epoch=0,busy=false,mutating=false,controller=new AbortController();
+ let token="",epoch=0,busy=false,mutating=false,controller=new AbortController(),cursor=null;
  const msg=text=>{$("message").textContent=text;};
  const states=new Set(["awaiting_approval","ready_for_admission","blocked","admitted","claimed","started","completed","unknown","expired","cancelled","dependency_violation"]);
  const claimStates=new Set(["claimed","started","expired","unknown","completed"]);
  const workflowStates=new Set(["pending","in_progress","blocked","completed","closed"]);
  const id=value=>typeof value==="string"&&value.length>0&&value.length<=128;
  const integer=value=>Number.isSafeInteger(value)&&value>=0&&value<=32;
- function clear(){$("summary").replaceChildren();$("tasks").replaceChildren();$("snapshot-time").textContent="";}
- function lock(value){busy=value;$("load").disabled=value;for(const b of $("tasks").querySelectorAll("button"))b.disabled=value;}
+ function clearHistory(){$("history").replaceChildren();$("history-time").textContent="";}
+ function clear(){$("summary").replaceChildren();$("tasks").replaceChildren();$("snapshot-time").textContent="";clearHistory();}
+ function clearCatalog(){$("catalog").replaceChildren();cursor=null;$("next").disabled=true;}
+ function captureToken(){const supplied=$("token").value.trim();if(supplied)token=supplied;$("token").value="";}
+
+ function lock(value){busy=value;
+   for(const field of ["load","discover","history-load","search","state-filter","history-task","history-kind"])$(field).disabled=value;
+   $("next").disabled=value||cursor===null;
+   for(const area of ["tasks","catalog"])for(const b of $(area).querySelectorAll("button"))b.disabled=value;}
+
  function invalidate(text="Load the selected workflow again."){
    const uncertain=mutating;++epoch;controller.abort();controller=new AbortController();
-   mutating=false;clear();lock(false);msg(uncertain?"Quarantine may have committed. Inspect current state before any further action.":text);
+   mutating=false;clear();clearCatalog();lock(false);msg(uncertain?"Quarantine may have committed. Inspect current state before any further action.":text);
  }
  function disconnect(){invalidate("Disconnected.");token="";$("token").value="";}
  function pin(){return {project:$("project").value.trim(),workflow:$("workflow").value.trim(),digest:$("digest").value.trim()};}
@@ -130,8 +152,8 @@ _JS=r""" "use strict";
  }
  $("pin-form").addEventListener("submit",async event=>{
    event.preventDefault();if(busy)return;
-   const supplied=$("token").value.trim();if(supplied)token=supplied;$("token").value="";
-   const p=pin();clear();if(!token||!id(p.project)||!id(p.workflow)||!/^sha256:[a-f0-9]{64}$/.test(p.digest)){
+   captureToken();
+   const p=pin();clear();clearCatalog();if(!token||!id(p.project)||!id(p.workflow)||!/^sha256:[a-f0-9]{64}$/.test(p.digest)){
      msg("Supply a token, project, workflow and pinned SHA-256 digest.");return;
    }
    const session=++epoch;lock(true);msg("Loading workflow…");
@@ -144,6 +166,88 @@ _JS=r""" "use strict";
    }catch(e){if(session===epoch){clear();msg("Workflow unavailable or not authorized.");}}
    finally{if(session===epoch)lock(false);}
  });
+ const eventKinds=new Set(["intent.approval","intent.approved","intent.cancelled","execution.admitted",
+   "execution.claimed","execution.started","execution.completed","execution.unknown"]);
+ const digestValid=value=>typeof value==="string"&&/^sha256:[a-f0-9]{64}$/.test(value);
+ async function discover(after=null){
+   if(busy)return;captureToken();const p=pin(),query=$("search").value.trim()||null,state=$("state-filter").value||null;
+   clear();clearCatalog();
+   if(!token||!id(p.project)||(query!==null&&!id(query))||(state!==null&&!workflowStates.has(state))){
+     msg("Supply a token, project and valid workflow search.");return;}
+   const session=++epoch;lock(true);msg("Searching workflows…");
+   try{
+     const response=await request("/v1/workflow-admin/projects/"+encodeURIComponent(p.project)+"/workflows/discover",
+        {query,state,limit:10,after},controller.signal);
+     if(session!==epoch)return;
+     if(response.status===401){disconnect();msg("Session expired. Reconnect.");return;}
+     if(!response.ok)throw Error("Unavailable");
+     const data=await response.json();
+     if(session!==epoch)return;
+     if(!data||data.dispatch_enabled!==false||!Array.isArray(data.items)||data.items.length>10||
+        !(data.next_cursor===null||id(data.next_cursor)))throw Error("Invalid catalog");
+     let previous=after||"";
+     for(const row of data.items){
+       if(!row||!id(row.workflow_id)||row.workflow_id<=previous||!digestValid(row.content_hash)||
+          !workflowStates.has(row.state)||!integer(row.task_count)||row.task_count<1||
+          !integer(row.quarantine_available)||row.quarantine_available>row.task_count||
+          !row.counts||!integer(row.counts.completed||0))throw Error("Invalid workflow");
+       previous=row.workflow_id;
+     }
+     if(data.next_cursor!==null&&(!data.items.length||data.next_cursor!==previous))throw Error("Invalid cursor");
+     const table=document.createElement("table"),head=table.createTHead().insertRow();
+     for(const label of ["Workflow","State","Completed","Expired","Open"]){
+       const th=document.createElement("th");th.scope="col";th.textContent=label;head.append(th);}
+     const tbody=table.createTBody();
+     for(const row of data.items){
+       const tr=tbody.insertRow();
+       for(const value of [row.workflow_id,row.state,(row.counts.completed||0)+" / "+row.task_count,row.quarantine_available])
+         tr.insertCell().textContent=String(value);
+       const b=document.createElement("button");b.type="button";b.className="secondary";b.textContent="Select";
+       b.addEventListener("click",()=>{if(busy||session!==epoch)return;
+         $("workflow").value=row.workflow_id;$("digest").value=row.content_hash;
+         invalidate("Workflow selected. Load snapshot or history.");});
+       tr.insertCell().append(b);
+     }
+     $("catalog").append(table);cursor=data.next_cursor;
+     msg(data.items.length?"Workflow page loaded. Select a workflow to inspect.":"No matching visible workflows.");
+   }catch(e){if(session===epoch){clearCatalog();msg("Workflow discovery unavailable. Narrow the ID search or check authorization.");}}
+   finally{if(session===epoch)lock(false);}
+ }
+ $("catalog-form").addEventListener("submit",event=>{event.preventDefault();discover();});
+ $("next").addEventListener("click",()=>{if(cursor!==null)discover(cursor);});
+ $("history-form").addEventListener("submit",async event=>{
+   event.preventDefault();if(busy)return;captureToken();
+   const p=pin(),task_id=$("history-task").value.trim()||null,event_kind=$("history-kind").value||null;clearHistory();
+   if(!token||!id(p.project)||!id(p.workflow)||!digestValid(p.digest)||(task_id!==null&&!id(task_id))||
+      (event_kind!==null&&!eventKinds.has(event_kind))){msg("Supply a valid workflow pin and history filters.");return;}
+   const session=epoch;lock(true);msg("Loading history…");
+   try{
+     const response=await request(route(p)+"/history",{expected_digest:p.digest,task_id,event_kind},controller.signal);
+     if(session!==epoch)return;
+     if(response.status===401){disconnect();msg("Session expired. Reconnect.");return;}
+     if(!response.ok)throw Error("Unavailable");
+     const data=await response.json();if(session!==epoch)return;
+     if(!data||data.workflow_id!==p.workflow||data.content_hash!==p.digest||data.dispatch_enabled!==false||
+        data.history_basis!=="shared_native_task_records"||!Array.isArray(data.events)||data.events.length>224||
+        !Number.isFinite(Date.parse(data.as_of)))throw Error("Invalid history");
+     const table=document.createElement("table"),head=table.createTHead().insertRow();
+     for(const label of ["Recorded time","Task","Agent","Event"]){
+       const th=document.createElement("th");th.scope="col";th.textContent=label;head.append(th);}
+     const tbody=table.createTBody();
+     for(const row of data.events){
+       if(!row||!id(row.task_id)||!id(row.agent_id)||!eventKinds.has(row.kind)||
+          !Number.isFinite(Date.parse(row.recorded_at))||(task_id!==null&&row.task_id!==task_id)||
+          (event_kind!==null&&row.kind!==event_kind))throw Error("Invalid event");
+       const tr=tbody.insertRow();for(const value of [row.recorded_at,row.task_id,row.agent_id,row.kind])
+          tr.insertCell().textContent=value;
+     }
+     $("history").append(table);$("history-time").textContent="History snapshot: "+data.as_of;
+     msg(data.events.length?"Execution history loaded.":"No matching history events.");
+   }catch(e){if(session===epoch){clearHistory();msg("Execution history unavailable or not authorized.");}}
+   finally{if(session===epoch)lock(false);}
+ });
+ for(const field of ["search","state-filter"])$(field).addEventListener("input",()=>clearCatalog());
+ for(const field of ["history-task","history-kind"])$(field).addEventListener("input",clearHistory);
  for(const field of ["project","workflow","digest"])$(field).addEventListener("input",()=>invalidate());
  $("token").addEventListener("input",()=>{token="";invalidate();});
  $("disconnect").addEventListener("click",disconnect);
@@ -151,7 +255,8 @@ _JS=r""" "use strict";
 })();"""
 
 
-def install_workflow_dashboard(app,port,read_snapshot,quarantine,SnapshotBody,RecoveryBody):
+def install_workflow_dashboard(app,port,read_snapshot,quarantine,SnapshotBody,RecoveryBody,*,
+                               read_catalog=None,read_history=None,CatalogBody=None,HistoryBody=None):
     if type(port) is not int or not 1024<=port<=65535:
         raise ValueError("explicit workflow dashboard loopback port required")
     host=f"127.0.0.1:{port}"
@@ -193,3 +298,14 @@ def install_workflow_dashboard(app,port,read_snapshot,quarantine,SnapshotBody,Re
     async def quarantine_claim(project_id:str,workflow_id:str,task_id:str,body:RecoveryBody,
                                authorization:list[str]|None=Header(default=None)):
         return await quarantine(project_id,workflow_id,task_id,body,authorization)
+
+
+    if read_catalog is not None and read_history is not None:
+        @app.post("/v1/workflow-admin/projects/{project_id}/workflows/discover")
+        async def discover(project_id:str,body:CatalogBody,authorization:list[str]|None=Header(default=None)):
+            return await read_catalog(project_id,body,authorization)
+
+        @app.post("/v1/workflow-admin/projects/{project_id}/workflows/{workflow_id}/history")
+        async def history(project_id:str,workflow_id:str,body:HistoryBody,
+                          authorization:list[str]|None=Header(default=None)):
+            return await read_history(project_id,workflow_id,body,authorization)

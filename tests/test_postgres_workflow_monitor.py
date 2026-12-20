@@ -10,7 +10,7 @@ from platform_core.context_store import AccessDenied, IntegrityError
 from platform_core.native_workflow_dashboard import install_workflow_dashboard, _JS
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_workflow_execution import PostgresWorkflowRecovery
-from platform_core.postgres_workflow_execution_api import WorkflowPin, RecoveryConsent
+from platform_core.postgres_workflow_execution_api import WorkflowPin, RecoveryConsent, DiscoveryQuery, HistoryQuery
 from platform_core.postgres_workflow_monitor import PostgresWorkflowMonitor
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from test_postgres_execution_attempts import AttemptFixture
@@ -87,7 +87,14 @@ class DashboardBoundaryTests(unittest.IsolatedAsyncioTestCase):
         async def quarantine(project,workflow,task,body,auth):
             calls.append(("quarantine",project,workflow,task,body.consent,auth))
             return {"status":"unknown"}
-        install_workflow_dashboard(app,8443,snapshot,quarantine,WorkflowPin,RecoveryConsent)
+        async def catalog(project,body,auth):
+            calls.append(("catalog",project,body.query,body.limit,auth))
+            return {"items":[]}
+        async def history(project,workflow,body,auth):
+            calls.append(("history",project,workflow,body.task_id,body.event_kind,auth))
+            return {"events":[]}
+        install_workflow_dashboard(app,8443,snapshot,quarantine,WorkflowPin,RecoveryConsent,
+            read_catalog=catalog,read_history=history,CatalogBody=DiscoveryQuery,HistoryBody=HistoryQuery)
         endpoint="/v1/workflow-admin/projects/p/workflows/w"
         payload={"expected_digest":"sha256:"+"a"*64}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://127.0.0.1:8443") as c:
@@ -111,3 +118,13 @@ class DashboardBoundaryTests(unittest.IsolatedAsyncioTestCase):
                                   headers={"Authorization":"Bearer token"})
             self.assertEqual(response.status_code,200)
             self.assertEqual(calls[-1],("quarantine","p","w","t",True,["Bearer token"]))
+
+            catalog_path="/v1/workflow-admin/projects/p/workflows/discover"
+            headers={"Authorization":"Bearer token"}
+            self.assertEqual((await c.post(catalog_path,json={"limit":True},headers=headers)).status_code,422)
+            self.assertEqual((await c.post(catalog_path,json={},headers={**headers,"Origin":"https://evil.example"})).status_code,403)
+            self.assertEqual((await c.post(catalog_path,json={"query":"w","limit":1},headers=headers)).status_code,200)
+            self.assertEqual(calls[-1],("catalog","p","w",1,["Bearer token"]))
+            self.assertEqual((await c.post(endpoint+"/history",json={**payload,"task_id":"t","event_kind":"execution.completed"},
+                                          headers=headers)).status_code,200)
+            self.assertEqual(calls[-1],("history","p","w","t","execution.completed",["Bearer token"]))
