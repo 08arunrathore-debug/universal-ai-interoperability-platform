@@ -75,7 +75,7 @@ def _open_publication(scope, raw, expected_publication_sha256):
         raise IntegrityError("malformed revocation publication") from None
 
 
-class MetadataRevocationStore:
+class _PrivateRevocationDatabase:
     def __init__(self, path):
         self.path = Path(path)
         if not self.path.is_absolute():
@@ -108,9 +108,6 @@ class MetadataRevocationStore:
         try:
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("""CREATE TABLE IF NOT EXISTS heads (
-                scope TEXT PRIMARY KEY, digest TEXT NOT NULL, checkpoint BLOB NOT NULL,
-                operator BLOB NOT NULL, reviewer BLOB NOT NULL)""")
             yield conn
             conn.commit()
         except BaseException:
@@ -118,6 +115,22 @@ class MetadataRevocationStore:
             raise
         finally:
             conn.close()
+
+class MetadataRevocationStore(_PrivateRevocationDatabase):
+    @contextmanager
+    def _transaction(self):
+        with super()._transaction() as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS heads (
+                scope TEXT PRIMARY KEY, digest TEXT NOT NULL, checkpoint BLOB NOT NULL,
+                operator BLOB NOT NULL, reviewer BLOB NOT NULL)""")
+            yield conn
+
+    def verify_head(self, scope, *, expected_digest):
+        """Verify the independently pinned head without opening PostgreSQL."""
+        with self._transaction() as conn:
+            _, pins = self._load(conn, scope)
+            if pins["expected_digest"] != expected_digest:
+                raise IntegrityError("stored revocation head differs from trusted pin")
 
     def _load(self, conn, scope):
         row = conn.execute("SELECT digest, checkpoint, operator, reviewer FROM heads WHERE scope=?",
