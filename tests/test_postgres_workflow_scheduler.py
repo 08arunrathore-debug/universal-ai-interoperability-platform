@@ -133,3 +133,70 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
         self.service.claim(self.w,"p",self.child,binding=admitted["binding"])
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
+    def outbox_scheduler(self):
+        outbox=PostgresDatabase(PostgresTarget("db","outbox"),lambda:None)
+        outbox.transaction=self.f.transaction
+        return PostgresWorkflowScheduler(self.database,outbox_database=outbox)
+
+    def prepare_poll(self):
+        self.f.db.execute("""CREATE TABLE uai_persistence.execution_outbox
+            (tenant_id,project_id,event_id,task_id,kind,created_at)""")
+        self.f.db.execute("CREATE TABLE uai_persistence.outbox_receipts(event_id)")
+        clock=patch("platform_core.postgres_execution_outbox._now",return_value=self.clock.timestamp())
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.finish(self.start())
+        self.reserve(self.candidate())
+        return self.outbox_scheduler()
+
+    def notify_admission(self,tenant="t",kind="execution.admitted"):
+        self.f.db.execute("INSERT INTO uai_persistence.execution_outbox VALUES (?,?,?,?,?,?)",
+            (tenant,"p","event",self.child,kind,self.clock.timestamp()))
+
+    def test_poll_requires_durable_event_and_assigned_worker(self):
+        scheduler=self.prepare_poll()
+        def poll(actor=self.w):
+            return scheduler.pending_claim(actor,"p",self.workflow,expected_digest=self.digest)
+        with self.assertRaises(NotFound):
+            poll()
+        self.notify_admission(tenant="other")
+        self.notify_admission(kind="execution.completed")
+        with self.assertRaises(NotFound):
+            poll()
+        self.notify_admission()
+        self.assertIsNone(poll(self.w2)["event"])
+        self.assertEqual(poll()["event"],dict(event_id="event",task_id=self.child,kind="execution.admitted"))
+        self.assertNotIn("binding",poll())
+        with self.assertRaises(AccessDenied):
+            poll(self.r)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        result=self.outbox_scheduler().claim_next(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.assertEqual(result["claim"]["task_id"],self.child)
+        self.assertFalse(result["dispatch_enabled"])
+        self.assertIsNone(self.outbox_scheduler().claim_next(self.w,"p",self.workflow,
+            expected_digest=self.digest)["claim"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.outbox_receipts").fetchone()[0],0)
+
+    def test_poll_rechecks_closure_after_event_read(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        original=scheduler._outbox.admission_event
+        def close_after_read(*args):
+            event=original(*args)
+            self.close_workflow()
+            return event
+        with patch.object(scheduler._outbox,"admission_event",side_effect=close_after_read):
+            with self.assertRaises(Conflict):
+                scheduler.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_poll_claim_audit_failure_has_no_claim_or_ack(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        self.f.fail=("INSERT INTO uai_persistence.audit_events","XX000")
+        with self.assertRaises(PersistenceError):
+            scheduler.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.f.fail=None
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.outbox_receipts").fetchone()[0],0)
+        self.assertIsNotNone(scheduler.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)["claim"])

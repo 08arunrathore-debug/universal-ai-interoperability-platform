@@ -81,6 +81,30 @@ class PostgresExecutionOutbox:
             raise IntegrityError("invalid outbox event kind")
         _time(created)
 
+    def admission_event(self,principal,project,task_id):
+        """Read an immutable admission notification without consuming it.
+
+        This is a reconciliation hint, not execution authority. Global
+        delivery leases and acknowledgement receipts are not affected.
+        """
+        _identifier(task_id,"task_id")
+        with self._tx(read_only=True) as conn:
+            key=self._authorize(conn,principal,project)
+            row=conn.execute("""SELECT event_id,created_at FROM uai_persistence.execution_outbox
+                WHERE tenant_id=%s AND project_id=%s AND task_id=%s AND kind='execution.admitted'""",
+                (*key,task_id)).fetchone()
+            if row is None:
+                raise NotFound("admission notification unavailable")
+            event,created=row
+            self._visible(conn,principal,project,task_id,"execution.admitted",created)
+            if _time(created)>_now(conn):
+                raise IntegrityError("event timestamp ahead of database clock")
+            try:
+                _identifier(event,"event_id")
+            except ValueError:
+                raise IntegrityError("invalid admission event ID") from None
+            return dict(event_id=event,task_id=task_id,kind="execution.admitted")
+
     def claim(self,principal,project):
         with self._tx(read_only=False) as conn:
             key=self._authorize(conn,principal,project)
@@ -171,3 +195,4 @@ class PostgresExecutionOutbox:
                 delivery["token"],acknowledged=acknowledged)
             counts[status]+=1
         return counts
+
