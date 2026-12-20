@@ -252,7 +252,6 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 test.assertEqual(response.status_code,405,response.text)
         # Independently approved second dependent consumes verified predecessor
         # output through the existing local dispatch payload/consent fence.
-        from platform_core.postgres_local_dispatch import PostgresLocalDispatch
         result_child=intents.submit(writer,project,"review-agent","Summarize predecessor result",
             "native-workflow-result",["text.generate"],
             [{"context_id":pinned["context_id"],"version":1}],max_tokens=32)
@@ -279,16 +278,48 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(restarted["state"],"inspection_required")
         test.assertEqual(restarted["claim"]["claim_id"],handoff_claim["claim_id"])
         test.assertNotIn("binding",restarted["claim"])
-        handoff_dispatch=PostgresLocalDispatch(roles["dispatch"],client=local)
-        handoff_consent=handoff_dispatch.preview(reviewer,project,rid,handoff_claim["claim_id"])
-        test.assertEqual(handoff_consent["result_handoffs"][0]["source_task_id"],task["task_id"])
-        test.assertEqual(handoff_consent["result_handoffs"][0]["outcome_binding"],result["outcome_binding"])
-        test.assertNotIn("Synthetic task result",str(handoff_consent))
-        handoff_dispatch.approve(reviewer,project,rid,handoff_claim["claim_id"],
-            dispatch_binding=handoff_consent["dispatch_binding"],consent=True)
-        handed=await handoff_dispatch.run(worker,project,rid,handoff_claim["claim_id"],
-            dispatch_binding=handoff_consent["dispatch_binding"])
-        test.assertEqual(handed["status"],"completed")
+        from platform_core.postgres_workflow_execution_api import create_postgres_workflow_execution_app
+        with tempfile.TemporaryDirectory() as execution_tmp:
+            execution_audit=ContextStore(Path(execution_tmp)/"execution-audit.sqlite")
+            execution_registry=WorkloadRegistry(execution_audit)
+            execution_registry.provision("e"*64,uri,"t",worker.user_id)
+            human_execution=create_postgres_workflow_execution_app(roles["attempt"],roles["dispatch"],
+                NativeHumanBindings(mappings),verifier,audit_store=execution_audit)
+            service_execution=create_postgres_workflow_execution_app(roles["attempt"],roles["dispatch"],
+                NativeServiceBindings(mappings),verifier,audit_store=execution_audit,
+                workloads=execution_registry,local_client=local)
+            async def execution_adapter(scope,receive,send):
+                await service_execution({**scope,"uaip.verified_peer":peer},receive,send)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human_execution),base_url="https://human.example") as eh, \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=execution_adapter),base_url="https://workload.example") as ew, \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=service_execution),base_url="https://workload.example") as eb:
+                execution_path="/v1/projects/"+project+"/workflows/"+wid+"/tasks/"+rid
+                claim_pin={"expected_digest":digest,"claim_id":handoff_claim["claim_id"]}
+                claims["sub"]="reviewer"
+                claims["scope"]=scopes
+                await call(eh,"POST",execution_path+"/dispatch/preview",403,claim_pin)
+                claims["scope"]=scopes+" context.read"
+                inspected=await call(eh,"POST",execution_path+"/recovery/inspect",200,claim_pin)
+                test.assertEqual(inspected["status"],"claimed")
+                test.assertFalse(inspected["quarantine_available"])
+                await call(eh,"POST",execution_path+"/recovery/quarantine",409,{**claim_pin,"consent":True})
+                handoff_consent=await call(eh,"POST",execution_path+"/dispatch/preview",200,claim_pin)
+                test.assertEqual(handoff_consent["result_handoffs"][0]["source_task_id"],task["task_id"])
+                test.assertEqual(handoff_consent["result_handoffs"][0]["outcome_binding"],result["outcome_binding"])
+                test.assertNotIn("Synthetic task result",str(handoff_consent))
+                approval={**claim_pin,"dispatch_binding":handoff_consent["dispatch_binding"]}
+                await call(eh,"POST",execution_path+"/dispatch/approve",422,{**approval,"consent":False})
+                await call(eh,"POST",execution_path+"/dispatch/approve",200,{**approval,"consent":True})
+                claims["sub"]="worker"
+                await call(eb,"POST",execution_path+"/dispatch/run",401,approval)
+                handed=await call(ew,"POST",execution_path+"/dispatch/run",200,approval)
+                test.assertEqual(handed["status"],"completed")
+                test.assertNotIn("result",handed)
+                await call(ew,"POST",execution_path+"/dispatch/run",409,approval)
+                claims["sub"]="reviewer"
+                terminal=await call(eh,"POST",execution_path+"/recovery/inspect",200,claim_pin)
+                test.assertEqual(terminal["status"],"completed")
+                test.assertFalse(terminal["quarantine_available"])
         test.assertEqual(PostgresWorkflowWorker(restarted_scheduler,worker_pin,max_polls=1).run()["state"],
                          "completed")
         test.assertEqual(local.calls,2)

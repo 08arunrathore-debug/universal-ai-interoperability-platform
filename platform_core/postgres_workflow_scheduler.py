@@ -40,7 +40,7 @@ class PostgresWorkflowScheduler:
         self._tx = PostgresContextStore(database)._transaction
 
     @staticmethod
-    def _graph(conn, actor, project, workflow_id, digest, *, operation, subject):
+    def _graph(conn, actor, project, workflow_id, digest, *, operation, subject, allow_closed=False):
         _identifier(workflow_id, "workflow_id")
         authorize_project(conn, actor, project, operation=operation)
         authorize_project(conn, actor, project, operation="task.read")
@@ -59,7 +59,7 @@ class PostgresWorkflowScheduler:
         graph, items = PostgresWorkflowPlanner._evaluate(conn,owner,project,workflow_id,
             version=1,expected_digest=digest)
         PostgresWorkflowRegistry._membership(conn,owner,project,json.loads(row[2]),items)
-        if workflow_closed(conn,owner,project,workflow_id,digest):
+        if workflow_closed(conn,owner,project,workflow_id,digest) and not allow_closed:
             raise Conflict("workflow scheduling is closed")
         # Do not use owner's privileges to reveal inaccessible task status or choose
         # a task hidden from the acting reviewer/worker.
