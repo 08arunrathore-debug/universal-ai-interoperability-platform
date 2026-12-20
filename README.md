@@ -43,7 +43,7 @@ To try the experimental HTTP workflow without an API key or subscription, run `.
 
 ## Engineering case study
 
-The [Unified AI Platform case study](https://arunrathore.netlify.app/projects/unified-ai-system/) explains the local context store and revision-aware handoff design. The accompanying [introduction to MCP servers](https://arunrathore.netlify.app/blog/what-is-mcp-server/) covers the protocol's host, client and server responsibilities. These resources describe the architecture, not evidence of universal host compatibility or production multi-tenant security. For design context, [AI agents vs agentic AI](https://arunrathore.netlify.app/blog/ai-agents-vs-agentic-ai/) distinguishes individual tool-using agents from coordinated workflows.
+The [Unified AI Platform case study](https://arunrathore.arunlabs.co.in/projects/unified-ai-system/) explains the local context store and revision-aware handoff design. The accompanying [introduction to MCP servers](https://arunrathore.arunlabs.co.in/blog/what-is-mcp-server/) covers the protocol's host, client and server responsibilities. These resources describe the architecture, not evidence of universal host compatibility or production multi-tenant security. For design context, [AI agents vs agentic AI](https://arunrathore.arunlabs.co.in/blog/ai-agents-vs-agentic-ai/) distinguishes individual tool-using agents from coordinated workflows.
 
 
 ### No-key setup dashboard
