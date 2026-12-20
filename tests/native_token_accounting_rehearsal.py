@@ -2,6 +2,8 @@
 import psycopg
 from psycopg import sql
 
+from native_accounting_fixture_selection import select_original_dispatch
+
 from platform_core.native_deployment import _PROFILES
 from platform_core.postgres_runtime_role import ExternalActionRuntimeRole, RuntimeRoleError
 
@@ -22,13 +24,7 @@ def verify_token_accounting_candidate(test, database, roles):
             test.assertEqual(SchemaMigrator._ledger(conn),18)
             # This task is produced by the preceding native HTTP fixture,
             # whose synthetic provider reports exactly 20 prompt / 4 output.
-            rows=conn.execute("""SELECT o.tenant_id,o.project_id,o.task_id,o.claim_id,o.attempt_id,
-                    o.outcome_binding,c.dispatch_binding,a.tokens
-                FROM uai_persistence.execution_outcomes o
-                JOIN uai_persistence.local_dispatch_consents c USING(tenant_id,project_id,task_id,claim_id)
-                JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
-                WHERE o.tenant_id='t' AND o.project_id='native-task-api'
-                    AND o.status='completed' AND o.reported_tokens=4""").fetchall()
+            rows = select_original_dispatch(conn)
             test.assertEqual(len(rows),1)
             tenant,project,task,claim,attempt,outcome,dispatch,reserved=rows[0]
             for statement in CANDIDATE.statements:

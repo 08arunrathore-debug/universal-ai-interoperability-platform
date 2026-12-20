@@ -9,6 +9,8 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from native_accounting_fixture_selection import select_original_dispatch
+
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.postgres_backup import (
     _check_isolated_connection, _keys, _open_archive, _private_file, _seal, restore,
@@ -168,13 +170,7 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         with source.transaction() as conn:
             test.assertEqual(SchemaMigrator._ledger(conn,target_version=19),19)
             _check_isolated_connection(conn, conn.info.server_version//10000, require_empty=False)
-            rows = conn.execute("""SELECT o.tenant_id,o.project_id,o.task_id,o.claim_id,o.attempt_id,
-                    o.outcome_binding,c.dispatch_binding,a.tokens
-                FROM uai_persistence.execution_outcomes o
-                JOIN uai_persistence.local_dispatch_consents c USING(tenant_id,project_id,task_id,claim_id)
-                JOIN uai_persistence.execution_admissions a USING(tenant_id,project_id,task_id)
-                WHERE o.tenant_id='t' AND o.project_id='native-task-api'
-                    AND o.status='completed' AND o.reported_tokens=4""").fetchall()
+            rows = select_original_dispatch(conn)
             test.assertEqual(len(rows), 1)
             tenant, project, task, claim, attempt, outcome, dispatch, reserved = rows[0]
             test.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.execution_token_usage").fetchone(),(0,))
