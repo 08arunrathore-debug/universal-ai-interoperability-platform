@@ -179,6 +179,46 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertFalse(evaluate()["dispatch_enabled"])
         with test.assertRaises(IntegrityError):
             planner.evaluate(writer,project,graph["context_id"],version=1,expected_digest="sha256:"+"0"*64)
+        # Human workflow HTTP identity, authored and read using actual separate roles.
+        from platform_core.postgres_workflow_api import create_postgres_workflow_app
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow_audit=ContextStore(Path(tmp)/"workflow-audit.sqlite")
+            workflow_app=create_postgres_workflow_app(roles["context"],roles["attempt"],
+                NativeHumanBindings(mappings),verifier,audit_store=workflow_audit)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=workflow_app),
+                                         base_url="https://workflow.example") as client:
+                workflow_root="/v1/projects/"+project+"/workflows"
+                claims["sub"]="writer"
+                claims["scope"]=scopes
+                data={"dependencies":{task["task_id"]:[],child["task_id"]:[task["task_id"]]}}
+                response=await client.post(workflow_root,json=data,headers=headers)
+                test.assertEqual(response.status_code,403)
+                claims["scope"]=scopes+" context.read context.write"
+                response=await client.post(workflow_root+"/predecessors",
+                    json={"dependencies":{task["task_id"]:[]}},headers=headers)
+                test.assertEqual(response.status_code,201,response.text)
+                test.assertFalse(response.json()["dispatch_enabled"])
+                response=await client.post(workflow_root,json={"dependencies":{child["task_id"]:[]}},headers=headers)
+                test.assertEqual(response.status_code,409,response.text)
+                response=await client.post(workflow_root,json=data,headers=headers)
+                test.assertEqual(response.status_code,201,response.text)
+                identity=response.json()
+                workflow_path=workflow_root+"/"+identity["workflow_id"]
+                query={"digest":identity["content_hash"]}
+                response=await client.get(workflow_path,params=query,headers=headers)
+                test.assertEqual(response.status_code,200,response.text)
+                test.assertEqual(response.headers["cache-control"],"no-store")
+                test.assertEqual(response.json()["ready"],[child["task_id"]])
+                test.assertFalse(response.json()["dispatch_enabled"])
+                test.assertNotIn("Synthetic task result",response.text)
+                claims["sub"]="reviewer"
+                response=await client.get(workflow_path,params=query,headers=headers)
+                test.assertEqual(response.status_code,404,response.text)
+                claims["sub"]="writer"
+                response=await client.get(workflow_path,params={"digest":"sha256:"+"0"*64},headers=headers)
+                test.assertEqual(response.status_code,500,response.text)
+                response=await client.post(workflow_path,json={},headers=headers)
+                test.assertEqual(response.status_code,405,response.text)
         admission=PostgresExecutionAdmission(roles["execution"])
         preview=admission.preview(reviewer,project,child["task_id"],worker.user_id)
         admitted=admission.approve(reviewer,project,child["task_id"],worker.user_id,
