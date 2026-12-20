@@ -1,0 +1,120 @@
+"""Consent-bound native workflow scheduling using task-global durable fences.
+
+No queue, provider invocation, new schema, or automatic execution. The
+existing execution role performs graph validation and reservation in the
+same serializable transaction. A workflow identity never grants task access.
+"""
+import json
+
+from .context_store import AccessDenied, Conflict, NotFound, Principal, _identifier
+from .postgres_authorization import authorize_context, authorize_project
+from .postgres_context_store import PostgresContextStore
+from .postgres_document_store import _digest
+from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit
+from .postgres_knowledge_authorization import _subject
+from .postgres_task_intents import PostgresTaskIntentStore
+from .postgres_workflow_planner import PostgresWorkflowPlanner
+from .postgres_workflow_registry import PostgresWorkflowRegistry, WORKFLOW_SUMMARY
+
+
+def _schedule_binding(actor, project, workflow_id, digest, task, worker, native_binding):
+    return _digest(json.dumps(["uai.workflow.schedule.v1",actor.tenant_id,project,workflow_id,
+        digest,task,actor.user_id,worker,native_binding],separators=(",",":")).encode("utf-8"))
+
+
+class PostgresWorkflowScheduler:
+    """Select and reserve one ready task, then claim via the native task fence."""
+
+    def __init__(self, database):
+        self._admission = PostgresExecutionAdmission(database)
+        self._tx = PostgresContextStore(database)._transaction
+
+    @staticmethod
+    def _graph(conn, actor, project, workflow_id, digest, *, operation, subject):
+        _identifier(workflow_id, "workflow_id")
+        authorize_project(conn, actor, project, operation=operation)
+        authorize_project(conn, actor, project, operation="task.read")
+        authorize_context(conn, actor, project, workflow_id)
+        key = (actor.tenant_id, project)
+        if _subject(conn,*key,actor.user_id)[1] != subject:
+            raise AccessDenied("eligible scheduling principal required")
+        row = conn.execute("""SELECT author,summary,content FROM uai_persistence.context_revisions
+            WHERE tenant_id=%s AND project_id=%s AND context_id=%s AND version=%s""",
+            (*key,workflow_id,1)).fetchone()
+        if row is None or row[1] != WORKFLOW_SUMMARY:
+            raise NotFound("workflow identity unavailable")
+        owner = Principal(key[0],row[0])
+        if _subject(conn,*key,owner.user_id)[1] != "human":
+            raise AccessDenied("workflow owner unavailable")
+        graph, items = PostgresWorkflowPlanner._evaluate(conn,owner,project,workflow_id,
+            version=1,expected_digest=digest)
+        PostgresWorkflowRegistry._membership(conn,owner,project,json.loads(row[2]),items)
+        # Do not use owner's privileges to reveal inaccessible task status or choose
+        # a task hidden from the acting reviewer/worker.
+        for node in graph["tasks"]:
+            PostgresTaskIntentStore._load(conn,actor,project,node["task_id"])
+        return graph
+
+    def _candidate(self,conn,reviewer,project,workflow_id,digest,worker):
+        graph = self._graph(conn,reviewer,project,workflow_id,digest,
+            operation="task.execution.approve",subject="human")
+        if not graph["ready"]:
+            raise Conflict("no workflow task currently ready for admission")
+        task = graph["ready"][0]  # canonical topological order, then task ID
+        worker_actor = Principal(reviewer.tenant_id,worker)
+        authorize_context(conn,worker_actor,project,workflow_id)
+        for node in graph["tasks"]:
+            PostgresTaskIntentStore._load(conn,worker_actor,project,node["task_id"])
+        bound = self._admission._bound(conn,reviewer,project,task,worker)
+        item, deployment, binding, limit, used = bound
+        if used+item["max_tokens"] > limit:
+            raise Conflict("cumulative output-token allowance exhausted")
+        result = dict(workflow_id=workflow_id,content_hash=digest,task_id=task,
+            worker=worker,agent_id=item["target_agent"],requested_output_tokens=item["max_tokens"],
+            remaining_output_tokens=limit-used,execution_binding=binding,
+            schedule_binding=_schedule_binding(reviewer,project,workflow_id,digest,task,worker,binding),
+            dispatch_enabled=False)
+        return result,bound
+
+    def preview(self,reviewer,project,workflow_id,worker,*,expected_digest):
+        _identifier(worker,"worker")
+        with self._tx(read_only=True) as conn:
+            result,_ = self._candidate(conn,reviewer,project,workflow_id,expected_digest,worker)
+        return result
+
+    def approve(self,reviewer,project,workflow_id,worker,*,expected_digest,schedule_binding,consent):
+        _identifier(worker,"worker")
+        if consent is not True or type(schedule_binding) is not str:
+            raise ValueError("explicit workflow scheduling consent required")
+        with self._tx(read_only=False) as conn:
+            result,bound = self._candidate(conn,reviewer,project,workflow_id,expected_digest,worker)
+            if result["schedule_binding"] != schedule_binding:
+                raise Conflict("workflow scheduling candidate changed")
+            admitted = self._admission._approve_bound(conn,reviewer,project,result["task_id"],
+                worker,result["execution_binding"],bound)
+            _audit(conn,(reviewer.tenant_id,project),reviewer.user_id,"workflow.admit",workflow_id)
+            result = dict(admitted,workflow_id=workflow_id,content_hash=expected_digest,
+                          schedule_binding=schedule_binding)
+        return result
+
+    def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding):
+        _identifier(task_id,"task_id")
+        if type(binding) is not str:
+            raise ValueError("native execution binding required")
+        with self._tx(read_only=False) as conn:
+            graph = self._graph(conn,worker,project,workflow_id,expected_digest,
+                operation="task.execution.claim",subject="service")
+            if not any(n["task_id"] == task_id and n["status"] == "admitted" for n in graph["tasks"]):
+                raise Conflict("workflow task is not currently admitted and ready to claim")
+            row = conn.execute("SELECT reviewer,worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
+                (worker.tenant_id,project,task_id)).fetchone()
+            if row is None or row[1] != worker.user_id:
+                raise NotFound("admission unavailable")
+            reviewer = Principal(worker.tenant_id,row[0])
+            authorize_context(conn,reviewer,project,workflow_id)
+            for node in graph["tasks"]:
+                PostgresTaskIntentStore._load(conn,reviewer,project,node["task_id"])
+            result = self._admission._claim_in_transaction(conn,worker,project,task_id,binding)
+            _audit(conn,(worker.tenant_id,project),worker.user_id,"workflow.claim",workflow_id)
+            result = dict(result,workflow_id=workflow_id,content_hash=expected_digest)
+        return result
