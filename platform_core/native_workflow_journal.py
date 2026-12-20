@@ -1,0 +1,189 @@
+"""Private host-local supervision history; never authority to execute or retry."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+from uuid import uuid4
+
+from .identity_cli import _existing_private_path
+from .postgres_workflow_supervisor import _STEPS
+
+_TERMINAL=("completed","claim_acquired","inspection_required","stopped","poll_limit","failed")
+_PENDING="acknowledged_at IS NULL AND (state IN ('started','claim_acquired','inspection_required','failed'))"
+_COLUMNS="run_id,scope_digest,started_at,finished_at,state,counters,acknowledged_at"
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def scope_digest(deployment,pins):
+    """Only a correlation fingerprint; contains no secret or reusable grant."""
+    value=[deployment.endpoint.host,deployment.endpoint.port,deployment.schema_version,
+           deployment.recovery_activation,
+           sorted((name,db.target.database,db.target.role) for name,db in deployment.databases.items()),
+           [(p.principal.tenant_id,p.principal.user_id,p.project,p.workflow_id,p.expected_digest) for p in pins]]
+    return hashlib.sha256(json.dumps(value,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+
+
+class NativeWorkflowJournal:
+    """Explicit, existing private SQLite file on a single trusted POSIX host.
+
+    An advisory file lock prevents overlapping journal runs and acknowledgement
+    while a cooperating process is active. PostgreSQL remains authoritative.
+    """
+    def __init__(self,path):
+        self.path=_existing_private_path(str(path))
+        if not Path(path).is_absolute():
+            raise ValueError("absolute journal path required")
+        self._fd=None
+        self._run_id=None
+        with self._connection(read_only=True) as conn:
+            self._verify(conn)
+
+    @classmethod
+    def initialize(cls,path):
+        """Explicit operator action on an existing empty mode-0600 file."""
+        if not Path(path).is_absolute():
+            raise ValueError("absolute journal path required")
+        path=_existing_private_path(str(path))
+        fd=cls._lock(path)
+        try:
+            if path.stat().st_size!=0:
+                raise ValueError("empty private journal file required")
+            conn=sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,timeout=1)
+            try:
+                conn.execute("PRAGMA synchronous=FULL")
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("""CREATE TABLE workflow_runs (
+                        run_id TEXT PRIMARY KEY, scope_digest TEXT NOT NULL, started_at TEXT NOT NULL,
+                        finished_at TEXT, state TEXT NOT NULL CHECK(state IN
+                        ('started','completed','claim_acquired','inspection_required','stopped','poll_limit','failed')),
+                        counters TEXT, acknowledged_at TEXT,
+                        CHECK((state='started' AND finished_at IS NULL AND counters IS NULL)
+                        OR (state!='started' AND finished_at IS NOT NULL AND counters IS NOT NULL))
+                    )""")
+                    conn.execute("PRAGMA user_version=1")
+            finally:
+                conn.close()
+        finally:
+            os.close(fd)
+        return cls(path)
+
+    @staticmethod
+    def _lock(path):
+        import fcntl
+        _existing_private_path(str(path))
+        fd=os.open(path,os.O_RDONLY | getattr(os,"O_NOFOLLOW",0))
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @contextmanager
+    def _connection(self,*,read_only=False):
+        _existing_private_path(str(self.path))
+        conn=sqlite3.connect(self.path.as_uri()+("?mode=ro" if read_only else "?mode=rw"),
+                             uri=True,timeout=1)
+        try:
+            if not read_only:
+                conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _verify(conn):
+        if (conn.execute("PRAGMA user_version").fetchone()!=(1,)
+                or conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
+                or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())
+                    !={("workflow_runs","table")}
+                or tuple(row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)"))!=tuple(_COLUMNS.split(","))):
+            raise RuntimeError("workflow journal inventory unavailable")
+
+    def start(self,digest):
+        if self._fd is not None or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",digest):
+            raise ValueError("valid unused journal and scope fingerprint required")
+        fd=self._lock(self.path)
+        try:
+            run_id=uuid4().hex
+            with self._connection() as conn:
+                self._verify(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
+                    raise RuntimeError("prior run requires operator inspection")
+                conn.execute("""INSERT INTO workflow_runs(run_id,scope_digest,started_at,state)
+                    VALUES (?,?,?,'started')""",(run_id,digest,_now()))
+            self._fd,self._run_id=fd,run_id
+            return run_id
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _counters(status):
+        # Persist only explicit aggregate keys, never attention, identifiers,
+        # exception text or caller-provided extra fields.
+        numeric=("workflow_count","rounds","steps_started","steps_finished","errors")
+        if (status["state"] not in _TERMINAL or status["dispatch_enabled"] is not False
+                or status["in_flight"] is not False or set(status["outcomes"])!=set(_STEPS)
+                or any(type(status[k]) is not int or not 0<=status[k]<=1920 for k in numeric)
+                or any(type(v) is not int or not 0<=v<=1920 for v in status["outcomes"].values())
+                or status["steps_finished"]!=sum(status["outcomes"].values())
+                or status["steps_started"]<status["steps_finished"]):
+            raise ValueError("invalid terminal supervisor counters")
+        return dict({k:status[k] for k in numeric},outcomes=dict(status["outcomes"]))
+
+    def finish(self,run_id,status):
+        if self._fd is None or run_id!=self._run_id:
+            raise RuntimeError("active journal run required")
+        try:
+            counters=self._counters(status)
+            with self._connection() as conn:
+                self._verify(conn)
+                result=conn.execute("""UPDATE workflow_runs SET state=?,finished_at=?,counters=?
+                    WHERE run_id=? AND state='started' AND acknowledged_at IS NULL""",
+                    (status["state"],_now(),json.dumps(counters,separators=(",",":")),run_id))
+                if result.rowcount!=1:
+                    raise RuntimeError("journal run no longer active")
+        finally:
+            os.close(self._fd)
+            self._fd,self._run_id=None,None
+
+    def snapshot(self,limit=100):
+        if type(limit) is not int or not 1<=limit<=100:
+            raise ValueError("bounded journal history required")
+        with self._connection(read_only=True) as conn:
+            self._verify(conn)
+            conn.execute("BEGIN")
+            rows=conn.execute("SELECT "+_COLUMNS+" FROM workflow_runs ORDER BY rowid DESC LIMIT ?",(limit,)).fetchall()
+            pending=conn.execute("SELECT count(*) FROM workflow_runs WHERE "+_PENDING).fetchone()[0]
+        records=[]
+        for row in rows:
+            record=dict(zip(_COLUMNS.split(","),row))
+            record["counters"]=json.loads(record["counters"]) if record["counters"] is not None else None
+            records.append(record)
+        return dict(runs=records,pending_review=pending,authority="host_local_observation")
+
+    def acknowledge(self,run_id,*,confirmed=False):
+        """Attest external inspection, never change a historical outcome."""
+        if confirmed is not True or type(run_id) is not str or not re.fullmatch(r"[a-f0-9]{32}",run_id):
+            raise ValueError("explicit inspected run acknowledgement required")
+        fd=self._lock(self.path)
+        try:
+            with self._connection() as conn:
+                self._verify(conn)
+                result=conn.execute("UPDATE workflow_runs SET acknowledged_at=? WHERE run_id=? AND "+_PENDING,
+                                    (_now(),run_id))
+                if result.rowcount!=1:
+                    raise RuntimeError("unreviewed run not found")
+        finally:
+            os.close(fd)
