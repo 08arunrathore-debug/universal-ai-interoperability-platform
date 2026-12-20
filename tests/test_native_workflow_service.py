@@ -1,5 +1,7 @@
 """Controlled supervisor lifecycle through the existing native readiness gate."""
 import asyncio
+from pathlib import Path
+import tempfile
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -9,6 +11,7 @@ import httpx
 from platform_core.context_store import Principal
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint, DeploymentError
 from platform_core.native_workflow_service import NativeWorkflowService
+from platform_core.native_workflow_journal import NativeWorkflowJournal
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
 
@@ -174,3 +177,64 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(service.report())
             async with self.client(app) as client:
                 self.assertEqual((await client.get("/readyz")).status_code,503)
+
+
+    def journal_service(self):
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path=Path(directory.name)/"history.sqlite"
+        path.touch(mode=0o600)
+        journal=NativeWorkflowJournal.initialize(path)
+        service=NativeWorkflowService(self.deployment,[self.pin],max_rounds=1,journal=journal)
+        return journal,service
+
+    async def test_journal_records_terminal_and_hides_private_metadata(self):
+        journal,service=self.journal_service()
+        app=service.create_app()
+        claim=dict(task_id="private-task",claim_id="private-claim",task_status="claimed",event_id="private-event")
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch.object(service._supervisor.scheduler,"worker_step",return_value=self.result("claim_acquired",claim)):
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+                self.assertEqual(service.report()["attention"]["claim"],claim)
+                async with self.client(app) as client:
+                    result=await client.get("/ops/workflow-status")
+                    self.assertEqual(result.json()["journal_status"],"recorded")
+                    self.assertNotIn("private-claim",result.text)
+                    self.assertNotIn("run_id",result.text)
+        reopened=NativeWorkflowJournal(journal.path).snapshot()
+        self.assertEqual(reopened["pending_review"],1)
+        self.assertEqual(reopened["runs"][0]["state"],"claim_acquired")
+        self.assertNotIn("private-claim",str(reopened))
+
+    async def test_journal_start_failure_blocks_polling(self):
+        journal,service=self.journal_service()
+        run=journal.start("a"*64)
+        try:
+            app=service.create_app()
+            with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                    patch.object(service._supervisor.scheduler,"worker_step") as step:
+                with self.assertRaises(ValueError):
+                    async with app.router.lifespan_context(app):
+                        self.fail("occupied journal must not start")
+                step.assert_not_called()
+        finally:
+            journal.finish(run,dict(state="stopped",workflow_count=1,rounds=0,steps_started=0,
+                steps_finished=0,errors=0,in_flight=False,dispatch_enabled=False,
+                outcomes=dict(idle=0,completed=0,claim_acquired=0,inspection_required=0)))
+
+    async def test_terminal_write_failure_preserves_in_memory_claim_and_leaves_pending(self):
+        journal,service=self.journal_service()
+        app=service.create_app()
+        claim=dict(task_id="private-task",claim_id="private-claim",task_status="claimed",event_id="private-event")
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch.object(service._supervisor.scheduler,"worker_step",return_value=self.result("claim_acquired",claim)), \
+                patch.object(journal,"_counters",side_effect=RuntimeError("fixture persistence error")):
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+                self.assertEqual(service.report()["attention"]["claim"],claim)
+                async with self.client(app) as client:
+                    result=await client.get("/ops/workflow-status")
+                    self.assertEqual(result.json()["journal_status"],"unconfirmed")
+                    self.assertEqual((await client.get("/readyz")).status_code,503)
+        self.assertEqual(NativeWorkflowJournal(journal.path).snapshot()["pending_review"],1)
