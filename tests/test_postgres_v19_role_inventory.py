@@ -10,6 +10,19 @@ TABLE = "execution_token_usage"
 
 
 class CandidateRoleInventoryTests(unittest.TestCase):
+    def test_workflow_predecessor_access_is_read_only_and_additive(self):
+        database = PostgresDatabase(PostgresTarget("db", "owner"), lambda: None)
+        for version in (17, 18, 19):
+            for name, expected in (("execution", ("SELECT",) if version >= 18 else ()),
+                                   ("attempt", ("SELECT", "INSERT")),
+                                   ("dispatch", ("SELECT", "INSERT")),
+                                   ("intent", ())):
+                with self.subTest(version=version, profile=name):
+                    profile = _PROFILES[name](database, "runtime")
+                    tables, _ = profile._profile(version)
+                    for table in ("execution_attempts", "execution_outcomes"):
+                        self.assertEqual(tables[table], expected)
+
     def test_every_profile_preserves_v18_and_denies_unrelated_usage_access(self):
         database = PostgresDatabase(PostgresTarget("db", "owner"), lambda: None)
         profiles = dict(_PROFILES, external=ExternalActionRuntimeRole)
