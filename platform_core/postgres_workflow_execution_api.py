@@ -2,7 +2,7 @@
 import asyncio
 
 from fastapi import Header, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from .content_policy import ContentRejected
 from .context_store import AccessDenied, Conflict, ContextStore, NotFound
@@ -11,6 +11,7 @@ from .postgres_api import NativeHumanBindings, _HumanDatabase, _native_http_base
 from .postgres_persistence import PostgresDatabase
 from .postgres_workflow_execution import PostgresWorkflowDispatch, PostgresWorkflowRecovery
 from .postgres_workflow_monitor import PostgresWorkflowMonitor
+from .postgres_workflow_history import PostgresWorkflowHistory
 from .postgres_workload_api import NativeServiceBindings, _ServiceDatabase
 from .token_verifier import TokenVerifier
 from .workload_identity import WorkloadRegistry, workload_required
@@ -19,6 +20,19 @@ from .workload_identity import WorkloadRegistry, workload_required
 class WorkflowPin(BaseModel):
     model_config=ConfigDict(extra="forbid")
     expected_digest: StrictStr=Field(min_length=71,max_length=71)
+
+
+class DiscoveryQuery(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    query: StrictStr | None=Field(default=None,min_length=1,max_length=128)
+    state: StrictStr | None=Field(default=None,min_length=1,max_length=32)
+    after: StrictStr | None=Field(default=None,min_length=1,max_length=128)
+    limit: StrictInt=Field(default=10,ge=1,le=20)
+
+
+class HistoryQuery(WorkflowPin):
+    task_id: StrictStr | None=Field(default=None,min_length=1,max_length=128)
+    event_kind: StrictStr | None=Field(default=None,min_length=1,max_length=64)
 
 
 class ClaimPin(WorkflowPin):
@@ -93,6 +107,39 @@ def create_postgres_workflow_execution_app(attempt_database,dispatch_database,bi
             except (ValueError,TypeError):
                 raise HTTPException(422,"Invalid workflow monitor request") from None
 
+        async def read_catalog(project_id,body,authorization):
+            actor=await actor_for(authorization,"task.execution.recover")
+            try:
+                store=PostgresWorkflowHistory(guard(attempt_database,actor))
+                return await asyncio.to_thread(store.discover,actor,project_id,**body.model_dump())
+            except (AccessDenied,NotFound,ContentRejected):
+                raise HTTPException(404,"Not found") from None
+            except Conflict:
+                raise HTTPException(409,"Workflow discovery unavailable; narrow search or inspect current state") from None
+            except (ValueError,TypeError):
+                raise HTTPException(422,"Invalid workflow discovery request") from None
+
+        async def read_history(project_id,workflow_id,body,authorization):
+            actor=await actor_for(authorization,"task.execution.recover")
+            try:
+                store=PostgresWorkflowHistory(guard(attempt_database,actor))
+                return await asyncio.to_thread(store.history,actor,project_id,workflow_id,**body.model_dump())
+            except (AccessDenied,NotFound,ContentRejected):
+                raise HTTPException(404,"Not found") from None
+            except Conflict:
+                raise HTTPException(409,"Workflow history unavailable; inspect current state") from None
+            except (ValueError,TypeError):
+                raise HTTPException(422,"Invalid workflow history request") from None
+
+        @app.post("/v1/projects/{project_id}/workflows/discover")
+        async def discover(project_id:str,body:DiscoveryQuery,authorization:list[str]|None=Header(default=None)):
+            return await read_catalog(project_id,body,authorization)
+
+        @app.post("/v1/projects/{project_id}/workflows/{workflow_id}/history")
+        async def history(project_id:str,workflow_id:str,body:HistoryQuery,
+                          authorization:list[str]|None=Header(default=None)):
+            return await read_history(project_id,workflow_id,body,authorization)
+
         @app.post("/v1/projects/{project_id}/workflows/{workflow_id}/monitor")
         async def snapshot(project_id:str,workflow_id:str,body:WorkflowPin,
                            authorization:list[str]|None=Header(default=None)):
@@ -123,7 +170,9 @@ def create_postgres_workflow_execution_app(attempt_database,dispatch_database,bi
                                 workflow_id,task_id,body,recovery=True,consent=body.consent)
         if browser_port is not None:
             from .native_workflow_dashboard import install_workflow_dashboard
-            install_workflow_dashboard(app,browser_port,read_snapshot,quarantine,WorkflowPin,RecoveryConsent)
+            install_workflow_dashboard(app,browser_port,read_snapshot,quarantine,WorkflowPin,RecoveryConsent,
+                                       read_catalog=read_catalog,read_history=read_history,
+                                       CatalogBody=DiscoveryQuery,HistoryBody=HistoryQuery)
     else:
         @app.post(root+"/dispatch/run")
         async def run(project_id:str,workflow_id:str,task_id:str,body:DispatchPin,
