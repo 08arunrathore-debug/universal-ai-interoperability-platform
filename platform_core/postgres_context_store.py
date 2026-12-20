@@ -139,22 +139,63 @@ class PostgresContextStore:
             if current != expected_version:
                 raise Conflict("context revision changed")
             version = current + 1
-            digest = "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
-            created = datetime.now(timezone.utc).isoformat()
-            conn.execute("""INSERT INTO uai_persistence.context_revisions
-                (tenant_id,project_id,context_id,version,author,summary,content,content_hash,created_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                         (tenant, project_id, context_id, version, principal.user_id,
-                          summary, content, digest, created))
-            conn.execute("""INSERT INTO uai_persistence.audit_events
-                (event_id,tenant_id,project_id,actor_id,operation,resource_id,
-                 resource_version,outcome,created_at)
-                VALUES (%s,%s,%s,%s,'context.publish',%s,%s,'success',%s)""",
-                         (str(uuid4()), tenant, project_id, principal.user_id,
-                          context_id, version, created))
-            result = _record((tenant, project_id, context_id, version, principal.user_id,
-                              summary, digest, created, content), include_content=True)
+            result = self._insert_revision(conn,principal,project_id,context_id,version,summary,content)
         return result  # commit must succeed before exposing the result
+
+    @staticmethod
+    def _insert_revision(conn, principal, project_id, context_id, version, summary, content):
+        tenant = principal.tenant_id
+        digest = "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+        created = datetime.now(timezone.utc).isoformat()
+        conn.execute("""INSERT INTO uai_persistence.context_revisions
+            (tenant_id,project_id,context_id,version,author,summary,content,content_hash,created_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                     (tenant, project_id, context_id, version, principal.user_id,
+                      summary, content, digest, created))
+        conn.execute("""INSERT INTO uai_persistence.audit_events
+            (event_id,tenant_id,project_id,actor_id,operation,resource_id,
+             resource_version,outcome,created_at)
+            VALUES (%s,%s,%s,%s,'context.publish',%s,%s,'success',%s)""",
+                     (str(uuid4()), tenant, project_id, principal.user_id,
+                      context_id, version, created))
+        result = _record((tenant, project_id, context_id, version, principal.user_id,
+                          summary, digest, created, content), include_content=True)
+        return result
+
+    def _publish_once(self, principal, project_id, context_id, summary, content, *, guard_context=None):
+        """Internal deterministic creation, never exposed by the generic context API.
+
+        Return the exact original revision on an explicit replay; do not
+        auto-retry a conflict or ambiguous commit. A same-ID different
+        author, marker or body is a conflict. All writes and audit are atomic.
+        """
+        _identifier(context_id, "context_id")
+        _pg_text(summary, "summary", 4096)
+        _pg_text(content, "content", 1024 * 1024)
+        key = (principal.tenant_id,project_id,context_id)
+        with self._transaction(read_only=False) as conn:
+            authorize_publication(conn,principal,project_id,summary,content)
+            if guard_context is not None:
+                authorize_context(conn,principal,project_id,guard_context)
+            exists = conn.execute("""SELECT 1 FROM uai_persistence.contexts
+                WHERE tenant_id=%s AND project_id=%s AND context_id=%s""",key).fetchone()
+            if exists:
+                authorize_context(conn,principal,project_id,context_id)
+                row = conn.execute("SELECT "+_METADATA+", r.content FROM uai_persistence.context_revisions r"
+                    " WHERE r.tenant_id=%s AND r.project_id=%s AND r.context_id=%s AND r.version=%s",
+                    (*key,1)).fetchone()
+                if row is None:
+                    raise IntegrityError("deterministic context revision unavailable")
+                result = _record(row,include_content=True)
+                _checked_read(result["summary"],result["content"],_read_dlp_mode(conn,key[:2]))
+                if (result["author"] != principal.user_id or result["summary"] != summary
+                        or result["content"] != content):
+                    raise Conflict("deterministic context identity already used")
+            else:
+                conn.execute("""INSERT INTO uai_persistence.contexts
+                    (tenant_id,project_id,context_id) VALUES (%s,%s,%s)""",key)
+                result = self._insert_revision(conn,principal,project_id,context_id,1,summary,content)
+        return result
 
     def get(self, principal, project_id, context_id, *, version=None):
         _identifier(context_id, "context_id")
@@ -243,3 +284,4 @@ class PostgresContextStore:
     def search_page(self, principal, project_id, query, *, limit=100, after=None):
         _pg_text(query, "query", 256)
         return self._discover(principal, project_id, query=query, limit=limit, after=after, paged=True)
+
