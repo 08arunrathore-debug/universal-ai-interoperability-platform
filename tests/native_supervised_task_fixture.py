@@ -25,7 +25,7 @@ from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
 
-async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker,*,schema_version=18,recovery_activation=None):
+async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,reviewer,worker,*,schema_version=18,recovery_activation=None,workflow_fixture=None):
     project="native-supervised-task" if recovery_activation is None else "v19-recovered-supervised-task"
     with database.transaction() as conn:
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(project,))
@@ -150,7 +150,22 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 test.assertEqual(admitted["states"]["admitted"],{"count":1,"reserved_output_tokens":32})
                 test.assertEqual(admitted["remaining_output_tokens"],96)
                 await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
-                claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
+                workflow_service=None
+                if workflow_fixture is not None:
+                    from native_v19_workflow_service_fixture import (
+                        create_v19_workflow_service,run_v19_workflow_service,verify_recovered_workflow_denials,
+                    )
+                    raw_roles,deployment=workflow_fixture
+                    workflow_service,pin=create_v19_workflow_service(test,database,raw_roles,deployment,
+                        writer,worker,project,task["task_id"])
+                    await verify_recovered_workflow_denials(test,database,raw_roles,workflow_service.deployment,pin)
+                    report=await run_v19_workflow_service(test,workflow_service,"claim_acquired")
+                    claim=report["attention"]["claim"]
+                    test.assertEqual(claim["task_id"],task["task_id"])
+                    test.assertEqual(local.calls,0)
+                    await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
+                else:
+                    claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
                 claimed=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
                 dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":claim["claim_id"]})
@@ -163,6 +178,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     result=await call(w,"POST",item+"/dispatch/run","worker",200,body)
                     test.assertEqual(result["result"],"Supervised result")
                     await call(w,"POST",item+"/dispatch/run","worker",409,body)
+                    test.assertEqual(local.calls,1)
+                if workflow_service is not None:
+                    from platform_core.native_workflow_service import NativeWorkflowService
+                    restarted=NativeWorkflowService(workflow_service.deployment,[pin],max_rounds=1)
+                    terminal=await run_v19_workflow_service(test,restarted,"completed")
+                    test.assertIsNone(terminal["attention"])
                     test.assertEqual(local.calls,1)
                 usage=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(usage["states"]["completed"],{"count":1,"reserved_output_tokens":32})
