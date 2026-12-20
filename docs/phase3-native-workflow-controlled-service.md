@@ -1,6 +1,6 @@
 # Controlled native workflow supervision service
 
-The opt-in private ASGI service combines the bounded supervisor with the existing native deployment readiness gate. This slice is intentionally restricted to the v18 native execution and outbox profiles (distinct roles on one verified TLS endpoint). It does not activate v19 scheduling or migrate any database.
+The opt-in private ASGI service combines the bounded supervisor with the existing native deployment readiness gate. Supports explicitly selected v18 and fresh v19 native execution and outbox profiles (distinct roles on one verified TLS endpoint). Recovered v19 activation remains excluded pending a dedicated recovery rehearsal. No database is migrated or activated by this feature.
 
 Trusted host setup, after separate offline owner preflight and independent workload authentication:
 
@@ -25,3 +25,7 @@ Private GET endpoints:
 - /ops/readiness-metrics is available only when explicitly configured with the existing durable probe-counter store.
 
 The trusted in-process host may inspect `service.report()` for a completed run's claim metadata; the report is not durable or exposed over HTTP. PostgreSQL remains the durable authority. Restrict the monitoring routes at the network/proxy layer. This dedicated app has no dispatch, approval or scheduling HTTP routes. No automatic service deployment, public bind, provider call, new credentials, database migration or global concurrency fence is included.
+
+## Disposable v19 compatibility rehearsal
+
+The existing v19 task activation fixture now creates a pinned one-node workflow for its existing approved and admitted task. The controlled service uses actual verified TLS PostgreSQL execution/outbox roles to acquire the claim, then the existing independently consented task HTTP dispatch completes that same task with v19 durable usage accounting. A new service instance observes completion and closes readiness without another claim or provider call. The other v19 fixture project still exercises the original workload HTTP claim path. The service status endpoints are exercised in-process using ASGI transport; this is not a production network deployment test. No new task, reservation, measured usage row, or provider invocation is added.

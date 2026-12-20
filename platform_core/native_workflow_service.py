@@ -16,7 +16,8 @@ class NativeWorkflowService:
 
     def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0):
         if (type(deployment) is not NativeDeployment
-                or deployment.schema_version!=18
+                or deployment.schema_version not in (18,19)
+                or deployment.recovery_activation is not None
                 or set(deployment.databases)!={"execution","outbox"}
                 or type(pins) not in (list,tuple) or not pins
                 or any(type(pin) is not WorkflowWorkerPin for pin in pins)):

@@ -116,7 +116,20 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             await call(h,"GET",path,403)
             await call(bare,"POST",path+"/admission/claim",401,{"binding":preview["binding"]})
             await call(w,"POST",path+"/decision",404,{"approved":True,"expected_revision":1,"binding":task["binding"]})
-            claim=await call(w,"POST",path+"/admission/claim",200,{"binding":preview["binding"]})
+            # Reuse this fixture's existing v19 reservation and measured task:
+            # no extra task, provider call, or usage row is introduced.
+            workflow_service=None
+            if schema_version==19 and project=="native-task-api" and deployment is not None:
+                from native_v19_workflow_service_fixture import create_v19_workflow_service, run_v19_workflow_service
+                workflow_service,pin=create_v19_workflow_service(test,database,roles,deployment,
+                    writer,worker,project,task["task_id"])
+                supervised=await run_v19_workflow_service(test,workflow_service,"claim_acquired")
+                claim=supervised["attention"]["claim"]
+                test.assertEqual(claim["task_id"],task["task_id"])
+                test.assertNotIn("binding",str(supervised))
+                test.assertEqual(local.calls,0)
+            else:
+                claim=await call(w,"POST",path+"/admission/claim",200,{"binding":preview["binding"]})
             await call(w,"POST",path+"/admission/claim",409,{"binding":preview["binding"]})
             claims["sub"]="reviewer"
             await call(w,"GET",path,403)
@@ -135,6 +148,12 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             test.assertEqual(result["result"],"Synthetic task result")
             await call(w,"POST",path+"/dispatch/run",409,run)
             test.assertEqual(local.calls,1)
+            if workflow_service is not None:
+                from platform_core.native_workflow_service import NativeWorkflowService
+                restarted=NativeWorkflowService(workflow_service.deployment,[pin],max_rounds=1)
+                terminal=await run_v19_workflow_service(test,restarted,"completed")
+                test.assertIsNone(terminal["attention"])
+                test.assertEqual(local.calls,1)
             if schema_version==19:
                 with database.transaction(read_only=True) as conn:
                     row=conn.execute("""SELECT prompt_tokens,completion_tokens,model_digest,outcome_binding
