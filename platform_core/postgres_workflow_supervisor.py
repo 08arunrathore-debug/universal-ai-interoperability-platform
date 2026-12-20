@@ -1,0 +1,125 @@
+"""Bounded, opt-in supervision of independently pinned native workflows."""
+import math
+from threading import Event, Lock
+
+from .context_store import _identifier
+from .postgres_workflow_scheduler import PostgresWorkflowScheduler
+from .postgres_workflow_worker import WorkflowWorkerPin
+
+_STEPS=("idle","completed","claim_acquired","inspection_required")
+
+
+class PostgresWorkflowSupervisor:
+    """One serial run for an explicit workload/project, with no dispatch authority.
+
+    The first new claim or inspection barrier ends the entire invocation.
+    Workflow-level database guards remain authoritative; this is not a global
+    concurrency fence across other supervisor instances or independent APIs.
+    """
+
+    def __init__(self,scheduler,pins,*,max_rounds=60,interval_seconds=1.0):
+        if (not isinstance(scheduler,PostgresWorkflowScheduler)
+                or type(pins) not in (tuple,list) or not 1<=len(pins)<=32
+                or any(type(pin) is not WorkflowWorkerPin for pin in pins)):
+            raise ValueError("explicit native scheduler and 1–32 workflow pins required")
+        first=pins[0]
+        if (any(pin.principal!=first.principal or pin.project!=first.project for pin in pins)
+                or len({pin.workflow_id for pin in pins})!=len(pins)):
+            raise ValueError("one workload/project and unique workflow identities required")
+        if (type(max_rounds) is not int or not 1<=max_rounds<=60
+                or type(interval_seconds) not in (int,float)
+                or not math.isfinite(interval_seconds) or not 0.1<=interval_seconds<=60):
+            raise ValueError("bounded supervision configuration required")
+        self.scheduler,self.pins=scheduler,tuple(pins)
+        self.max_rounds,self.interval_seconds=max_rounds,interval_seconds
+        self._lock=Lock()
+        self._state="ready"
+        self._rounds=0
+        self._started=0
+        self._counts=dict.fromkeys(_STEPS,0)
+        self._errors=0
+        self._in_flight=False
+
+    def status(self):
+        """Thread-safe run-local aggregate metrics, not a database health probe."""
+        with self._lock:
+            return dict(state=self._state,workflow_count=len(self.pins),rounds=self._rounds,
+                        steps_started=self._started,steps_finished=sum(self._counts.values()),
+                        outcomes=dict(self._counts),errors=self._errors,in_flight=self._in_flight,
+                        dispatch_enabled=False)
+
+    @staticmethod
+    def _report_step(pin,outcome):
+        if (type(outcome) is not dict or outcome.get("workflow_id")!=pin.workflow_id
+                or outcome.get("content_hash")!=pin.expected_digest
+                or outcome.get("dispatch_enabled") is not False or outcome.get("state") not in _STEPS):
+            raise ValueError("unexpected native worker response")
+        state,claim=outcome["state"],outcome.get("claim")
+        if state in ("idle","completed"):
+            if claim is not None:
+                raise ValueError("unexpected claim metadata")
+        else:
+            keys=("task_id","claim_id","task_status")
+            if state=="claim_acquired":
+                keys+=("event_id",)
+            if type(claim) is not dict or set(claim)!=set(keys):
+                raise ValueError("unexpected claim metadata")
+            for key in keys:
+                _identifier(claim[key],key)
+            claim={key:claim[key] for key in keys}
+        return dict(state=state,workflow_id=pin.workflow_id,
+                    content_hash=pin.expected_digest,claim=claim,dispatch_enabled=False)
+
+    def _finish(self,state,attention=None):
+        with self._lock:
+            self._state=state
+        return dict(self.status(),attention=attention)
+
+    def run(self,*,stop=None):
+        """Poll in stable pin order, skipping completed workflows within this run.
+
+        Cooperative stop lets an in-flight step finish. Errors propagate and
+        permanently consume this supervisor instance; no automatic retries.
+        """
+        if stop is None:
+            stop=Event()
+        if not isinstance(stop,Event):
+            raise ValueError("threading.Event shutdown signal required")
+        with self._lock:
+            if self._state!="ready":
+                raise RuntimeError("supervisor is single-use")
+            self._state="running"
+        active=list(self.pins)
+        try:
+            for round_number in range(1,self.max_rounds+1):
+                if stop.is_set():
+                    return self._finish("stopped")
+                with self._lock:
+                    self._rounds=round_number
+                for pin in tuple(active):
+                    if stop.is_set():
+                        return self._finish("stopped")
+                    with self._lock:
+                        self._started+=1
+                        self._in_flight=True
+                    outcome=self._report_step(pin,self.scheduler.worker_step(
+                        pin.principal,pin.project,pin.workflow_id,expected_digest=pin.expected_digest))
+                    state=outcome["state"]
+                    with self._lock:
+                        self._counts[state]+=1
+                        self._in_flight=False
+                    if state in ("claim_acquired","inspection_required"):
+                        return self._finish(state,outcome)
+                    if state=="completed":
+                        active.remove(pin)
+                if not active:
+                    return self._finish("completed")
+                if stop.is_set() or (round_number<self.max_rounds and stop.wait(self.interval_seconds)):
+                    return self._finish("stopped")
+            return self._finish("poll_limit")
+        except BaseException:
+            with self._lock:
+                self._errors+=1
+                self._in_flight=False
+                self._state="failed"
+            raise
