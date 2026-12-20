@@ -268,10 +268,17 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(handoff_preview["task_id"],rid)
         handoff_scheduler.approve(reviewer,project,wid,worker.user_id,expected_digest=digest,
             schedule_binding=handoff_preview["schedule_binding"],consent=True)
-        poll_result=handoff_scheduler.claim_next(worker,project,wid,expected_digest=digest)
-        test.assertEqual(poll_result["event"]["task_id"],rid)
+        from platform_core.postgres_workflow_worker import PostgresWorkflowWorker, WorkflowWorkerPin
+        worker_pin=WorkflowWorkerPin(worker,project,wid,digest)
+        poll_result=PostgresWorkflowWorker(handoff_scheduler,worker_pin,max_polls=1).run()
+        test.assertEqual(poll_result["state"],"claim_acquired")
         handoff_claim=poll_result["claim"]
-        test.assertIsNone(handoff_scheduler.claim_next(worker,project,wid,expected_digest=digest)["claim"])
+        test.assertEqual(handoff_claim["task_id"],rid)
+        restarted_scheduler=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"])
+        restarted=PostgresWorkflowWorker(restarted_scheduler,worker_pin,max_polls=1).run()
+        test.assertEqual(restarted["state"],"inspection_required")
+        test.assertEqual(restarted["claim"]["claim_id"],handoff_claim["claim_id"])
+        test.assertNotIn("binding",restarted["claim"])
         handoff_dispatch=PostgresLocalDispatch(roles["dispatch"],client=local)
         handoff_consent=handoff_dispatch.preview(reviewer,project,rid,handoff_claim["claim_id"])
         test.assertEqual(handoff_consent["result_handoffs"][0]["source_task_id"],task["task_id"])
@@ -282,6 +289,8 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         handed=await handoff_dispatch.run(worker,project,rid,handoff_claim["claim_id"],
             dispatch_binding=handoff_consent["dispatch_binding"])
         test.assertEqual(handed["status"],"completed")
+        test.assertEqual(PostgresWorkflowWorker(restarted_scheduler,worker_pin,max_polls=1).run()["state"],
+                         "completed")
         test.assertEqual(local.calls,2)
         from platform_core.postgres_workflow_scheduler_api import create_postgres_workflow_scheduler_app
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,8 +328,10 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 await call(sb,"POST",schedule_path+"/claim",401,claim_body)
                 poll_body={"expected_digest":identity["content_hash"]}
                 await call(sw,"POST",schedule_path+"/pending-claim",403,poll_body)
+                await call(sw,"POST",schedule_path+"/worker-step",403,poll_body)
                 claims["scope"]=scopes+" context.read task.outbox.deliver"
                 await call(sb,"POST",schedule_path+"/pending-claim",401,poll_body)
+                await call(sb,"POST",schedule_path+"/worker-step",401,poll_body)
                 pending=await call(sw,"POST",schedule_path+"/pending-claim",200,poll_body)
                 test.assertEqual(pending["event"]["task_id"],child["task_id"])
                 test.assertEqual(pending["event"]["kind"],"execution.admitted")
@@ -333,6 +344,9 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 drained=await call(sw,"POST",schedule_path+"/claim-next",200,poll_body)
                 test.assertIsNone(drained["claim"])
                 test.assertIsNone(drained["event"])
+                inspected=await call(sw,"POST",schedule_path+"/worker-step",200,poll_body)
+                test.assertEqual(inspected["state"],"inspection_required")
+                test.assertEqual(inspected["claim"]["task_id"],task["task_id"])
         admission=PostgresExecutionAdmission(roles["execution"])
         with test.assertRaises(Conflict):
             admission.claim(worker,project,child["task_id"],binding=admitted["binding"])

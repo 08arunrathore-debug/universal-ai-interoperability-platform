@@ -200,3 +200,51 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.outbox_receipts").fetchone()[0],0)
         self.assertIsNotNone(scheduler.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)["claim"])
+
+    def test_worker_restart_inspects_existing_claim_without_reclaim(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        from platform_core.postgres_workflow_worker import PostgresWorkflowWorker, WorkflowWorkerPin
+        pin=WorkflowWorkerPin(self.w,"p",self.workflow,self.digest)
+        first=PostgresWorkflowWorker(scheduler,pin,max_polls=1).run()
+        self.assertEqual(first["state"],"claim_acquired")
+        self.assertEqual(first["claim"]["task_id"],self.child)
+        self.assertNotIn("binding",str(first))
+        restarted=PostgresWorkflowWorker(self.outbox_scheduler(),pin,max_polls=1).run()
+        self.assertEqual(restarted["state"],"inspection_required")
+        self.assertEqual(restarted["claim"]["claim_id"],first["claim"]["claim_id"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
+        from datetime import timedelta
+        self.clock+=timedelta(seconds=91)
+        expired=self.outbox_scheduler().worker_step(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.assertEqual(expired["state"],"inspection_required")
+        self.assertEqual(expired["claim"]["task_status"],"expired")
+        self.assertNotIn("binding",str(expired))
+
+    def test_worker_barrier_rechecked_inside_final_claim_transaction(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        # Existing task plus a second independently admitted task in the same graph.
+        other=self.intents.submit(self.a,"p","agent","Other task","worker-other",
+            ["text.generate"],[],max_tokens=32)
+        oid=other["task_id"]
+        self.intents.decide(self.r,"p",oid,True,expected_revision=1,binding=other["binding"])
+        native=self.service.preview(self.r,"p",oid,self.w.user_id)
+        self.service.approve(self.r,"p",oid,self.w.user_id,binding=native["binding"],consent=True)
+        graph=self.registry.create(self.a,"p",{self.ident:[],self.child:[self.ident],oid:[]})
+        self.f.db.execute("INSERT INTO uai_persistence.execution_outbox VALUES (?,?,?,?,?,?)",
+            ("t","p","other-event",oid,"execution.admitted",self.clock.timestamp()))
+        original=scheduler._outbox.admission_event
+        def race(actor,project,task):
+            event=original(actor,project,task)
+            competing=self.child if task==oid else oid
+            pending=self.f.db.execute("SELECT binding FROM uai_persistence.execution_admissions WHERE task_id=?",
+                                     (competing,)).fetchone()[0]
+            self.service.claim(self.w,"p",competing,binding=pending)
+            return event
+        with patch.object(scheduler._outbox,"admission_event",side_effect=race):
+            with self.assertRaises(Conflict):
+                scheduler.worker_step(self.w,"p",graph["workflow_id"],expected_digest=graph["content_hash"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
+        recovered=scheduler.worker_step(self.w,"p",graph["workflow_id"],expected_digest=graph["content_hash"])
+        self.assertEqual(recovered["state"],"inspection_required")
