@@ -3,7 +3,7 @@ import unittest
 from datetime import timedelta
 from unittest.mock import patch
 
-from platform_core.context_store import AccessDenied, IntegrityError
+from platform_core.context_store import AccessDenied, Conflict, IntegrityError
 from platform_core.postgres_context_store import PostgresContextStore
 from platform_core.postgres_workflow_planner import PostgresWorkflowPlanner, _order
 from test_postgres_execution_attempts import AttemptFixture
@@ -67,3 +67,50 @@ class WorkflowPlannerTests(AttemptFixture, unittest.TestCase):
             self.recover()
             self.assertEqual([n["status"] for n in inspect()["tasks"]],["unknown","dependency_violation"])
             self.assertEqual(inspect()["ready"],[])
+
+    def dependent(self, graph_tasks, key="dependent", *, malformed=False):
+        planner=PostgresWorkflowPlanner(self.database)
+        plan=planner.prepare(self.a,"p",graph_tasks)
+        ref=PostgresContextStore(self.database).publish(self.a,"p",plan["dependency_summary"],
+            "{}" if malformed else plan["content"])
+        item=self.intents.submit(self.a,"p","agent","Dependent work",key,["text.generate"],
+            [{"context_id":ref["context_id"],"version":1}],max_tokens=32)
+        self.intents.decide(self.r,"p",item["task_id"],True,expected_revision=1,binding=item["binding"])
+        return item["task_id"]
+
+    def test_dependency_gate_rechecks_at_preview_approval_and_claim(self):
+        child=self.dependent({self.ident:[]})
+        with patch("platform_core.postgres_workflow_planner._clock",side_effect=lambda conn:self.clock):
+            with self.assertRaises(Conflict):
+                self.preview(child)
+            with self.assertRaises(Conflict):
+                self.service.approve(self.r,"p",child,"worker",binding="sha256:"+"0"*64,consent=True)
+            self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_admissions").fetchone()[0],1)
+            self.finish(self.start())
+            preview=self.preview(child)
+            admission=self.service.approve(self.r,"p",child,"worker",binding=preview["binding"],consent=True)
+            self.intents.cancel(self.a,"p",self.ident,expected_revision=2)
+            with self.assertRaises(Conflict):
+                self.service.claim(self.w,"p",child,binding=admission["binding"])
+            self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_valid_predecessor_allows_claim_and_attempt(self):
+        child=self.dependent({self.ident:[]})
+        with patch("platform_core.postgres_workflow_planner._clock",side_effect=lambda conn:self.clock):
+            self.finish(self.start())
+            admission=self.admit(child)
+            claim=self.service.claim(self.w,"p",child,binding=admission["binding"])
+            attempt=self.attempts.start(self.w,"p",child,claim["claim_id"],"text.generate")
+            self.assertFalse(attempt["dispatch_enabled"])
+            grandchild=self.dependent({child:[]},"grandchild")
+            self.attempts.finish(self.w,"p",child,claim["claim_id"],attempt["attempt_id"],
+                action_binding=attempt["action_binding"],result="child answer",reported_tokens=4)
+            self.preview(grandchild)
+            self.intents.cancel(self.a,"p",self.ident,expected_revision=2)
+            with self.assertRaises(Conflict):
+                self.preview(grandchild)
+
+    def test_malformed_reserved_context_fails_closed(self):
+        child=self.dependent({self.ident:[]},malformed=True)
+        with self.assertRaises(IntegrityError):
+            self.preview(child)
