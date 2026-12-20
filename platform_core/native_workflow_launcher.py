@@ -1,0 +1,151 @@
+"""Explicit single-run private workflow listener; no activation or dispatch."""
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+
+import uvicorn
+
+from .context_store import Principal
+from .native_content_service import _check_server_certificate, _pairs, _private, _read, _secret
+from .native_deployment import DeploymentError, NativeDeployment, NativeEndpoint
+from .native_workflow_service import NativeWorkflowService
+from .postgres_persistence import PostgresDatabase, PostgresTarget
+from .postgres_workflow_worker import WorkflowWorkerPin
+
+_PROFILES=("execution","outbox")
+_FIELDS={"version","port","database","host","db_port","db_ca","roles","certificate","key",
+    "tenant","worker","project","workflows","max_rounds","interval_seconds",
+    "monitor_interval","probe_deadline","schema_version"}
+
+
+@dataclass(frozen=True)
+class WorkflowLaunchConfig:
+    port:int
+    endpoint:NativeEndpoint
+    db_ca:Path
+    roles:tuple
+    certificate:Path
+    key:Path
+    pins:tuple
+    max_rounds:int
+    interval_seconds:float
+    monitor_interval:int
+    probe_deadline:int
+    schema_version:int
+    recovery_activation:str | None
+
+
+def _bounded(value, minimum, maximum, *, fractional=False):
+    if type(value) not in ((int,float) if fractional else (int,)) or not minimum<=value<=maximum:
+        raise ValueError("invalid bounded configuration")
+    return value
+
+
+def load_config(path):
+    """Only a trusted operator's existing private version-one JSON file."""
+    try:
+        source=_private(str(path))
+        obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
+        if (type(obj) is not dict or set(obj) not in (_FIELDS,_FIELDS|{"recovery_activation"})
+                or type(obj["version"]) is not int or obj["version"]!=1):
+            raise ValueError("unsupported workflow configuration")
+        schema=_bounded(obj["schema_version"],18,19)
+        activation=obj.get("recovery_activation")
+        if "recovery_activation" in obj and (schema!=19 or type(activation) is not str
+                or not re.fullmatch(r"[a-f0-9]{64}",activation)):
+            raise ValueError("explicit recovered v19 activation digest required")
+        endpoint=NativeEndpoint(obj["host"],obj["db_port"])
+        if type(obj["roles"]) is not dict or set(obj["roles"])!=set(_PROFILES):
+            raise ValueError("dedicated role inventory required")
+        roles=[]
+        for name in _PROFILES:
+            row=obj["roles"][name]
+            if type(row) is not dict or set(row)!={"role","password_file"}:
+                raise ValueError("explicit role and secret path required")
+            roles.append((name,PostgresTarget(obj["database"],row["role"]),_private(row["password_file"])))
+        if roles[0][1].role==roles[1][1].role:
+            raise ValueError("distinct roles required")
+        ca,cert,key=(_private(obj[field]) for field in ("db_ca","certificate","key"))
+        if len({source,ca,cert,key,*(item[2] for item in roles)})!=6:
+            raise ValueError("distinct private files required")
+        actor=Principal(obj["tenant"],obj["worker"])
+        workflows=obj["workflows"]
+        if type(workflows) is not list or not 1<=len(workflows)<=32:
+            raise ValueError("1–32 workflow pins required")
+        pins=[]
+        for row in workflows:
+            if type(row) is not dict or set(row)!={"workflow_id","digest"}:
+                raise ValueError("explicit immutable workflow pin required")
+            pins.append(WorkflowWorkerPin(actor,obj["project"],row["workflow_id"],row["digest"]))
+        if len({pin.workflow_id for pin in pins})!=len(pins):
+            raise ValueError("unique workflow identities required")
+        return WorkflowLaunchConfig(_bounded(obj["port"],1024,65535),endpoint,ca,tuple(roles),
+            cert,key,tuple(pins),_bounded(obj["max_rounds"],1,60),
+            _bounded(obj["interval_seconds"],0.1,60,fractional=True),
+            _bounded(obj["monitor_interval"],5,300),_bounded(obj["probe_deadline"],5,60),
+            schema,activation)
+    except Exception:
+        raise DeploymentError("invalid or unavailable private workflow configuration") from None
+
+
+def _deployment(config):
+    if any(name.startswith("PG") for name in os.environ):
+        raise DeploymentError("ambient PostgreSQL configuration forbidden")
+    databases={}
+    for name,target,path in config.roles:
+        password=_secret(path)
+        def connect(target=target,password=password):
+            import psycopg
+            return psycopg.connect(host=config.endpoint.host,port=config.endpoint.port,
+                dbname=target.database,user=target.role,password=password,sslmode="verify-full",
+                sslrootcert=str(config.db_ca),gssencmode="disable",connect_timeout=5,
+                application_name="uaip-native-workflow",autocommit=True)
+        databases[name]=PostgresDatabase(target,connect,statement_timeout_ms=15000,lock_timeout_ms=5000)
+    return NativeDeployment(config.endpoint,databases,schema_version=config.schema_version,
+                            recovery_activation=config.recovery_activation)
+
+
+def prepare(config):
+    """Verify roles and TLS before creating the unstarted private service."""
+    if type(config) is not WorkflowLaunchConfig:
+        raise DeploymentError("validated workflow configuration required")
+    deployment=_deployment(config)
+    deployment.verify_runtime()
+    _check_server_certificate(config)
+    service=NativeWorkflowService(deployment,config.pins,max_rounds=config.max_rounds,
+                                  interval_seconds=config.interval_seconds)
+    app=service.create_app(monitor_interval=config.monitor_interval,probe_deadline=config.probe_deadline)
+    server=uvicorn.Config(app,host="127.0.0.1",port=config.port,http="h11",lifespan="on",
+        proxy_headers=False,access_log=False,log_level="warning",workers=1,reload=False,
+        ssl_certfile=str(config.certificate),ssl_keyfile=str(config.key),ssl_keyfile_password="",
+        timeout_keep_alive=5,timeout_graceful_shutdown=60,limit_concurrency=64)
+    server.load()
+    server.ssl.minimum_version=ssl.TLSVersion.TLSv1_3
+    return server,service
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description="Private bounded native workflow supervisor")
+    parser.add_argument("command",choices=("check","serve"))
+    parser.add_argument("--config",required=True)
+    args=parser.parse_args(argv)
+    try:
+        config,service=prepare(load_config(args.config))
+        if args.command=="check":
+            print("native workflow preflight passed; no polling performed",flush=True)
+            return
+        server=uvicorn.Server(config)
+        server.run()
+        if not server.started or service.status()["state"] in ("ready","running","failed"):
+            raise DeploymentError("native workflow startup or run failed")
+        print("native workflow stopped:",service.status()["state"],flush=True)
+    except Exception:
+        parser.exit(2,"Native workflow configuration or run failed; inspect before restart\n")
+
+
+if __name__=="__main__":
+    main()
