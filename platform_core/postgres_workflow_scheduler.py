@@ -14,7 +14,7 @@ from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _au
 from .postgres_knowledge_authorization import _subject
 from .postgres_task_intents import PostgresTaskIntentStore
 from .postgres_workflow_planner import PostgresWorkflowPlanner
-from .postgres_workflow_registry import PostgresWorkflowRegistry, WORKFLOW_SUMMARY
+from .postgres_workflow_registry import PostgresWorkflowRegistry, WORKFLOW_SUMMARY, workflow_closed
 
 
 def _schedule_binding(actor, project, workflow_id, digest, task, worker, native_binding):
@@ -49,6 +49,8 @@ class PostgresWorkflowScheduler:
         graph, items = PostgresWorkflowPlanner._evaluate(conn,owner,project,workflow_id,
             version=1,expected_digest=digest)
         PostgresWorkflowRegistry._membership(conn,owner,project,json.loads(row[2]),items)
+        if workflow_closed(conn,owner,project,workflow_id,digest):
+            raise Conflict("workflow scheduling is closed")
         # Do not use owner's privileges to reveal inaccessible task status or choose
         # a task hidden from the acting reviewer/worker.
         for node in graph["tasks"]:
@@ -118,3 +120,4 @@ class PostgresWorkflowScheduler:
             _audit(conn,(worker.tenant_id,project),worker.user_id,"workflow.claim",workflow_id)
             result = dict(result,workflow_id=workflow_id,content_hash=expected_digest)
         return result
+
