@@ -99,7 +99,7 @@ async def verify_fresh_lifecycle(test,database,dsn,roles,role_dsns,deployment,di
         await verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,worker,
             schema_version=19,recovery_activation=digest)
     await verify_supervised_task(test,database,dsn,guarded,role_dsns,writer,reviewer,worker,
-        schema_version=19,recovery_activation=digest)
+        schema_version=19,recovery_activation=digest,workflow_fixture=(roles,deployment))
     with database.transaction(read_only=True) as conn:
         test.assertEqual(conn.execute("""SELECT prompt_tokens,completion_tokens
             FROM uai_persistence.execution_token_usage
