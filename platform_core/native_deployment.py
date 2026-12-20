@@ -202,10 +202,16 @@ _LOG=logging.getLogger("uaip.native.readiness")
 def _close_readiness(state):
     if state["ready"]:
         state["ready"]=False
+        service=state.get("workflow_service")
+        if service is not None:
+            service._request_stop()
         _LOG.warning("native readiness lost; controlled restart required")
 
 
 def _fresh(state):
+    service=state.get("workflow_service")
+    if state["ready"] and service is not None and service.status()["state"] not in ("ready","running"):
+        _close_readiness(state)
     if state["interval"] is not None and state["ready"]:
         if time.monotonic()-state["checked"]>state["interval"]+state["deadline"]:
             _close_readiness(state)
@@ -256,6 +262,16 @@ async def _monitor(state,deployment):
                 state["checked"]=time.monotonic()
 
 
+async def _run_supervision(state,service):
+    try:
+        await asyncio.to_thread(service._run)
+    except Exception:
+        # Do not place database errors or private claim metadata in logs.
+        _LOG.warning("native workflow supervision failed; operator inspection required")
+    finally:
+        _close_readiness(state)
+
+
 class _ReadinessGate:
     def __init__(self,app,state,deployment):
         self.app,self.state,self.deployment=app,state,deployment
@@ -265,6 +281,10 @@ class _ReadinessGate:
             return await self.app(scope,receive,send)
         if scope["path"]=="/livez" and scope["method"]=="GET":
             return await JSONResponse({"status":"alive"},headers={"Cache-Control":"no-store"})(scope,receive,send)
+        if (scope["path"]=="/ops/workflow-status" and scope["method"]=="GET"
+                and self.state.get("workflow_service") is not None):
+            return await JSONResponse(self.state["workflow_service"].status(),
+                headers={"Cache-Control":"no-store"})(scope,receive,send)
         if (scope["path"]=="/ops/readiness-metrics" and scope["method"]=="GET"
                 and self.state.get("metrics") is not None):
             try:
@@ -294,7 +314,8 @@ class _ReadinessGate:
         return await self.app(scope,receive,send)
 
 
-def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=30,metrics=None):
+def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=30,metrics=None,
+                          _workflow_service=None):
     """Install before serving; operator must separately run owner preflight.
 
     Readiness failure latches the listener closed until controlled restart.
@@ -308,8 +329,13 @@ def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=
     if (monitor_interval is not None and (type(monitor_interval) is not int or not 1<=monitor_interval<=300)
             or type(probe_deadline) is not int or not 1<=probe_deadline<=60):
         raise ValueError("bounded readiness timing required")
+    if _workflow_service is not None:
+        from .native_workflow_service import NativeWorkflowService
+        if (type(_workflow_service) is not NativeWorkflowService
+                or _workflow_service.deployment is not deployment or monitor_interval is None):
+            raise ValueError("explicit continuously monitored workflow service required")
     state={"ready":False,"lock":None,"interval":monitor_interval,
-           "deadline":probe_deadline,"checked":0.0,"metrics":metrics}
+           "deadline":probe_deadline,"checked":0.0,"metrics":metrics,"workflow_service":_workflow_service}
     previous=app.router.lifespan_context
 
     @asynccontextmanager
@@ -321,19 +347,29 @@ def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=
         except Exception:
             raise DeploymentError("native startup preflight failed") from None
         async with previous(application) as value:
+            if _workflow_service is not None:
+                _workflow_service._begin()
             state["checked"]=time.monotonic()
             state["ready"]=True
             task=asyncio.create_task(_monitor(state,deployment)) if monitor_interval is not None else None
+            supervision=(asyncio.create_task(_run_supervision(state,_workflow_service))
+                         if _workflow_service is not None else None)
             try:
                 yield value
             finally:
                 state["ready"]=False
+                if _workflow_service is not None:
+                    _workflow_service._request_stop()
                 if task is not None:
                     task.cancel()
                     try:
                         await task
                     except asyncio.CancelledError:
                         pass
+                if supervision is not None:
+                    # Do not cancel a thread that might have committed a claim.
+                    # The host must allow bounded database calls to drain.
+                    await asyncio.shield(supervision)
 
     app.router.lifespan_context=lifespan
     app.add_middleware(_ReadinessGate,state=state,deployment=deployment)
