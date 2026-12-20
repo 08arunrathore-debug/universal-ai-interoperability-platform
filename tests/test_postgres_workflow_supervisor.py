@@ -1,0 +1,114 @@
+"""Multi-workflow polling, health reporting and fail-closed boundaries."""
+import unittest
+from threading import Event
+from unittest.mock import Mock, patch
+
+from platform_core.context_store import Principal
+from platform_core.postgres_persistence import PersistenceError
+from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
+from platform_core.postgres_workflow_worker import WorkflowWorkerPin
+
+
+class SupervisorTests(unittest.TestCase):
+    def setUp(self):
+        self.scheduler=Mock(spec=PostgresWorkflowScheduler)
+        self.principal=Principal("t","service")
+        self.pins=[WorkflowWorkerPin(self.principal,"p",name,"sha256:"+"a"*64)
+                   for name in ("w1","w2","w3")]
+        self.supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins,max_rounds=2,
+                                                   interval_seconds=0.1)
+
+    def result(self,pin,state="idle",claim=None):
+        return dict(workflow_id=pin.workflow_id,content_hash=pin.expected_digest,
+                    state=state,claim=claim,dispatch_enabled=False)
+
+    def test_bounded_rounds_skip_completed_and_report_metrics(self):
+        self.scheduler.worker_step.side_effect=[self.result(self.pins[0],"completed"),
+            self.result(self.pins[1]),self.result(self.pins[2]),
+            self.result(self.pins[1],"completed"),self.result(self.pins[2])]
+        report=self.supervisor.run()
+        self.assertEqual(report["state"],"poll_limit")
+        self.assertEqual(report["rounds"],2)
+        self.assertEqual(report["steps_started"],5)
+        self.assertEqual(report["steps_finished"],5)
+        self.assertEqual(report["outcomes"],dict(idle=3,completed=2,claim_acquired=0,inspection_required=0))
+        self.assertEqual([c.args[2] for c in self.scheduler.worker_step.call_args_list],["w1","w2","w3","w2","w3"])
+        self.assertFalse(report["dispatch_enabled"])
+        report["outcomes"]["idle"]=999
+        self.assertEqual(self.supervisor.status()["outcomes"]["idle"],3)
+
+    def test_first_claim_and_inspection_end_run(self):
+        for state in ("claim_acquired","inspection_required"):
+            supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins,max_rounds=2)
+            claim=dict(task_id="t1",claim_id="c1",task_status="claimed")
+            if state=="claim_acquired":
+                claim["event_id"]="e1"
+            self.scheduler.worker_step.reset_mock()
+            self.scheduler.worker_step.side_effect=[self.result(self.pins[0]),
+                self.result(self.pins[1],state,claim)]
+            report=supervisor.run()
+            self.assertEqual(report["state"],state)
+            self.assertEqual(report["attention"]["claim"],claim)
+            self.assertEqual(self.scheduler.worker_step.call_count,2)
+            self.assertNotIn("claim_id",str(supervisor.status()))
+            with self.assertRaises(RuntimeError):
+                supervisor.run()
+
+    def test_shutdown_reports_committed_claim_and_live_health(self):
+        stop=Event()
+        self.assertEqual(self.supervisor.status()["state"],"ready")
+        def claim(*args,**kwargs):
+            self.assertEqual(self.supervisor.status()["state"],"running")
+            self.assertTrue(self.supervisor.status()["in_flight"])
+            stop.set()
+            with self.assertRaises(RuntimeError):
+                self.supervisor.run()
+            return self.result(self.pins[0],"claim_acquired",
+                dict(task_id="t",claim_id="c",task_status="claimed",event_id="e"))
+        self.scheduler.worker_step.side_effect=claim
+        self.assertEqual(self.supervisor.run(stop=stop)["state"],"claim_acquired")
+        self.assertFalse(self.supervisor.status()["in_flight"])
+        self.scheduler.worker_step.assert_called_once()
+
+    def test_stop_before_step_or_between_rounds(self):
+        stop=Event()
+        stop.set()
+        self.assertEqual(self.supervisor.run(stop=stop)["steps_started"],0)
+        self.scheduler.worker_step.assert_not_called()
+        stop.clear()
+        supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins,max_rounds=2)
+        self.scheduler.worker_step.side_effect=[self.result(p) for p in self.pins]
+        def wait(seconds):
+            stop.set()
+            return True
+        with patch.object(stop,"wait",side_effect=wait):
+            self.assertEqual(supervisor.run(stop=stop)["state"],"stopped")
+        self.assertEqual(self.scheduler.worker_step.call_count,3)
+
+    def test_failure_and_invalid_response_never_retry(self):
+        for failure in (PersistenceError("private connection detail"),self.result(self.pins[1])):
+            supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins)
+            self.scheduler.worker_step.reset_mock()
+            self.scheduler.worker_step.side_effect=[failure]
+            with self.assertRaises((PersistenceError,ValueError)):
+                supervisor.run()
+            self.scheduler.worker_step.assert_called_once()
+            status=supervisor.status()
+            self.assertEqual(status["state"],"failed")
+            self.assertEqual(status["errors"],1)
+            self.assertEqual(status["steps_finished"],0)
+            self.assertNotIn("private",str(status))
+            with self.assertRaises(RuntimeError):
+                supervisor.run()
+
+    def test_all_completed_and_invalid_config(self):
+        self.scheduler.worker_step.side_effect=[self.result(p,"completed") for p in self.pins]
+        self.assertEqual(self.supervisor.run()["state"],"completed")
+        for pins in ([],[self.pins[0]]*2,[self.pins[0],WorkflowWorkerPin(self.principal,"other","w2","sha256:"+"a"*64)],
+                     [self.pins[0],WorkflowWorkerPin(Principal("other","service"),"p","w2","sha256:"+"a"*64)]):
+            with self.assertRaises(ValueError):
+                PostgresWorkflowSupervisor(self.scheduler,pins)
+        for kwargs in (dict(max_rounds=True),dict(max_rounds=61),dict(interval_seconds=float("inf"))):
+            with self.assertRaises(ValueError):
+                PostgresWorkflowSupervisor(self.scheduler,self.pins,**kwargs)
