@@ -1,0 +1,72 @@
+"""Opt-in private host lifecycle for a single bounded native supervisor run."""
+from copy import deepcopy
+from threading import Event, Lock
+
+from fastapi import FastAPI
+
+from .native_deployment import NativeDeployment, guard_native_listener
+from .postgres_workload_api import _ServiceDatabase
+from .postgres_workflow_scheduler import PostgresWorkflowScheduler
+from .postgres_workflow_supervisor import PostgresWorkflowSupervisor
+from .postgres_workflow_worker import WorkflowWorkerPin
+
+
+class NativeWorkflowService:
+    """Host-configured workload pins, not an HTTP scheduling or activation API."""
+
+    def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0):
+        if (type(deployment) is not NativeDeployment
+                or deployment.schema_version!=18
+                or set(deployment.databases)!={"execution","outbox"}
+                or type(pins) not in (list,tuple) or not pins
+                or any(type(pin) is not WorkflowWorkerPin for pin in pins)):
+            raise ValueError("dedicated execution/outbox deployment and workflow pins required")
+        principal=pins[0].principal
+        scheduler=PostgresWorkflowScheduler(
+            _ServiceDatabase(deployment.runtime_database("execution"),principal),
+            outbox_database=_ServiceDatabase(deployment.runtime_database("outbox"),principal))
+        self.deployment=deployment
+        self._supervisor=PostgresWorkflowSupervisor(scheduler,pins,max_rounds=max_rounds,
+                                                    interval_seconds=interval_seconds)
+        self._stop=Event()
+        self._lock=Lock()
+        self._started=False
+        self._app_built=False
+        self._report=None
+
+    def create_app(self,*,monitor_interval=10,probe_deadline=30,metrics=None):
+        """Explicit single-use private ASGI app; lifespan must be enabled."""
+        if monitor_interval is None:
+            raise ValueError("continuous readiness monitoring required")
+        with self._lock:
+            if self._app_built:
+                raise RuntimeError("workflow service already has a listener")
+            app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+            guard_native_listener(app,self.deployment,monitor_interval=monitor_interval,
+                                  probe_deadline=probe_deadline,metrics=metrics,
+                                  _workflow_service=self)
+            self._app_built=True
+            return app
+
+    def status(self):
+        """Safe aggregate view, with no workflow, task or claim identifiers."""
+        return self._supervisor.status()
+
+    def report(self):
+        """Trusted in-process operator only; not exposed through HTTP."""
+        with self._lock:
+            return deepcopy(self._report)
+
+    def _begin(self):
+        with self._lock:
+            if self._started:
+                raise RuntimeError("workflow service cannot restart; inspect outcome first")
+            self._started=True
+
+    def _run(self):
+        report=self._supervisor.run(stop=self._stop)
+        with self._lock:
+            self._report=report
+
+    def _request_stop(self):
+        self._stop.set()
