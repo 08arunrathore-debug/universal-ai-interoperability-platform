@@ -136,21 +136,28 @@ class PostgresExecutionAdmission:
         if consent is not True or not isinstance(binding,str):
             raise ValueError("explicit configuration-bound consent required")
         with self._tx(read_only=False) as conn:
-            key=(reviewer.tenant_id,project)
-            item,deployment,actual,limit,used=self._bound(conn,reviewer,project,task_id,worker)
-            if actual!=binding:
-                raise Conflict("execution binding changed")
-            if conn.execute("SELECT 1 FROM uai_persistence.execution_admissions WHERE "+_TASK,(*key,task_id)).fetchone():
-                raise Conflict("execution admission already recorded")
-            tokens=item["max_tokens"]
-            if used+tokens>limit:
-                raise Conflict("cumulative output-token allowance exhausted")
-            conn.execute("""INSERT INTO uai_persistence.execution_admissions
-                (tenant_id,project_id,task_id,reviewer,worker,binding,deployment_binding,tokens,created_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,reviewer.user_id,worker,binding,
-                deployment["binding"],tokens,_now()))
-            _audit(conn,key,reviewer.user_id,"execution.admit",task_id)
-            result=dict(task_id=task_id,binding=binding,worker=worker,reserved_tokens=tokens,dispatch_enabled=False)
+            bound=self._bound(conn,reviewer,project,task_id,worker)
+            result=self._approve_bound(conn,reviewer,project,task_id,worker,binding,bound)
+        return result
+
+    @staticmethod
+    def _approve_bound(conn,reviewer,project,task_id,worker,binding,bound):
+        """Append exactly one admission from a bound snapshot in this transaction."""
+        key=(reviewer.tenant_id,project)
+        item,deployment,actual,limit,used=bound
+        if actual!=binding:
+            raise Conflict("execution binding changed")
+        if conn.execute("SELECT 1 FROM uai_persistence.execution_admissions WHERE "+_TASK,(*key,task_id)).fetchone():
+            raise Conflict("execution admission already recorded")
+        tokens=item["max_tokens"]
+        if used+tokens>limit:
+            raise Conflict("cumulative output-token allowance exhausted")
+        conn.execute("""INSERT INTO uai_persistence.execution_admissions
+            (tenant_id,project_id,task_id,reviewer,worker,binding,deployment_binding,tokens,created_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,reviewer.user_id,worker,binding,
+            deployment["binding"],tokens,_now()))
+        _audit(conn,key,reviewer.user_id,"execution.admit",task_id)
+        result=dict(task_id=task_id,binding=binding,worker=worker,reserved_tokens=tokens,dispatch_enabled=False)
         return result
 
     def claim(self,principal,project,task_id,*,binding):
@@ -158,24 +165,29 @@ class PostgresExecutionAdmission:
         if not isinstance(binding,str):
             raise ValueError("execution binding required")
         with self._tx(read_only=False) as conn:
-            authorize_project(conn,principal,project,operation="task.execution.claim")
-            key=(principal.tenant_id,project)
-            if _subject(conn,*key,principal.user_id)[1]!="service":
-                raise AccessDenied("service worker required")
-            row=conn.execute("""SELECT reviewer,worker,binding,deployment_binding,tokens
-                FROM uai_persistence.execution_admissions WHERE """+_TASK,(*key,task_id)).fetchone()
-            if row is None or row[1]!=principal.user_id:
-                raise NotFound("admission unavailable")
-            reviewer,worker,stored,deployment_binding,tokens=row
-            item,deployment,actual,_,_=self._bound(conn,Principal(key[0],reviewer),project,task_id,worker)
-            if binding!=stored or actual!=stored or deployment["binding"]!=deployment_binding or tokens!=item["max_tokens"]:
-                raise Conflict("execution admission changed")
-            if conn.execute("SELECT 1 FROM uai_persistence.execution_claims WHERE "+_TASK,(*key,task_id)).fetchone():
-                raise Conflict("task already claimed; no automatic replay")
-            fence=str(uuid4())
-            conn.execute("""INSERT INTO uai_persistence.execution_claims
-                (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,worker,stored,fence,_now()))
-            _audit(conn,key,worker,"execution.claim",task_id)
-            result=dict(task_id=task_id,claim_id=fence,binding=stored,reserved_tokens=tokens,dispatch_enabled=False)
+            result=self._claim_in_transaction(conn,principal,project,task_id,binding)
+        return result
+
+    def _claim_in_transaction(self,conn,principal,project,task_id,binding):
+        """Reuse the native task fence from a caller-owned serializable transaction."""
+        authorize_project(conn,principal,project,operation="task.execution.claim")
+        key=(principal.tenant_id,project)
+        if _subject(conn,*key,principal.user_id)[1]!="service":
+            raise AccessDenied("service worker required")
+        row=conn.execute("""SELECT reviewer,worker,binding,deployment_binding,tokens
+            FROM uai_persistence.execution_admissions WHERE """+_TASK,(*key,task_id)).fetchone()
+        if row is None or row[1]!=principal.user_id:
+            raise NotFound("admission unavailable")
+        reviewer,worker,stored,deployment_binding,tokens=row
+        item,deployment,actual,_,_=self._bound(conn,Principal(key[0],reviewer),project,task_id,worker)
+        if binding!=stored or actual!=stored or deployment["binding"]!=deployment_binding or tokens!=item["max_tokens"]:
+            raise Conflict("execution admission changed")
+        if conn.execute("SELECT 1 FROM uai_persistence.execution_claims WHERE "+_TASK,(*key,task_id)).fetchone():
+            raise Conflict("task already claimed; no automatic replay")
+        fence=str(uuid4())
+        conn.execute("""INSERT INTO uai_persistence.execution_claims
+            (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,worker,stored,fence,_now()))
+        _audit(conn,key,worker,"execution.claim",task_id)
+        result=dict(task_id=task_id,claim_id=fence,binding=stored,reserved_tokens=tokens,dispatch_enabled=False)
         return result

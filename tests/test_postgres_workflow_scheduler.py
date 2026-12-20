@@ -1,0 +1,110 @@
+"""Workflow scheduling tests with the existing SQL-shaped native fence."""
+import unittest
+from unittest.mock import patch
+
+from platform_core.context_store import AccessDenied, Conflict, IntegrityError, NotFound
+from platform_core.postgres_persistence import PersistenceError, PostgresDatabase, PostgresTarget
+from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
+from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+from test_postgres_execution_attempts import AttemptFixture
+
+
+class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        contexts=PostgresDatabase(PostgresTarget("db","context"),lambda:None)
+        contexts.transaction=self.f.transaction
+        self.registry=PostgresWorkflowRegistry(contexts,self.database)
+        self.scheduler=PostgresWorkflowScheduler(self.database)
+        clock=patch("platform_core.postgres_workflow_planner._clock",side_effect=lambda conn:self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+        timestamps=patch("platform_core.postgres_execution_admission._now",side_effect=lambda:self.clock.isoformat())
+        timestamps.start()
+        self.addCleanup(timestamps.stop)
+        pin=self.registry.publish_predecessors(self.a,"p",{self.ident:[]})
+        child=self.intents.submit(self.a,"p","agent","Dependent work","child",["text.generate"],
+            [{"context_id":pin["context_id"],"version":1}],max_tokens=32)
+        self.child=child["task_id"]
+        self.intents.decide(self.r,"p",self.child,True,expected_revision=1,binding=child["binding"])
+        self.graph=self.registry.create(self.a,"p",{self.ident:[],self.child:[self.ident]})
+        self.workflow=self.graph["workflow_id"]
+        self.digest=self.graph["content_hash"]
+
+    def candidate(self,actor=None,worker=None,workflow=None,digest=None):
+        return self.scheduler.preview(actor or self.r,"p",workflow or self.workflow,worker or self.w.user_id,
+                                      expected_digest=digest or self.digest)
+
+    def reserve(self,candidate,**kwargs):
+        return self.scheduler.approve(self.r,"p",kwargs.get("workflow",self.workflow),self.w.user_id,
+            expected_digest=kwargs.get("digest",self.digest),schedule_binding=candidate["schedule_binding"],
+            consent=kwargs.get("consent",True))
+
+    def claim_scheduled(self,admitted,actor=None):
+        # New instance simulates a restarted scheduler.
+        return PostgresWorkflowScheduler(self.database).claim(actor or self.w,"p",self.workflow,
+            self.child,expected_digest=self.digest,binding=admitted["binding"])
+
+    def test_completion_unlocks_one_durable_approval_and_claim(self):
+        with self.assertRaises(Conflict):
+            self.candidate()
+        self.finish(self.start())
+        candidate=self.candidate()
+        self.assertEqual(candidate["task_id"],self.child)
+        self.assertNotIn("answer",str(candidate))
+        with self.assertRaises(ValueError):
+            self.reserve(candidate,consent=False)
+        with self.assertRaises(AccessDenied):
+            self.candidate(actor=self.a)
+        admitted=self.reserve(candidate)
+        with self.assertRaises(Conflict):
+            self.reserve(candidate)
+        with self.assertRaises(NotFound):
+            self.claim_scheduled(admitted,actor=self.w2)
+        claimed=self.claim_scheduled(admitted)
+        self.assertFalse(claimed["dispatch_enabled"])
+        with self.assertRaises(Conflict):
+            self.claim_scheduled(admitted)
+        with self.assertRaises(Conflict):
+            self.service.claim(self.w,"p",self.child,binding=admitted["binding"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_admissions").fetchone()[0],2)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events WHERE operation LIKE 'workflow.%'").fetchone()[0],2)
+
+    def test_digest_workflow_and_cancelled_predecessor_fail_closed(self):
+        self.finish(self.start())
+        candidate=self.candidate()
+        with self.assertRaises(IntegrityError):
+            self.candidate(digest="sha256:"+"0"*64)
+        other=self.registry.create(self.a,"p",{self.ident:[],self.child:[self.ident]})
+        with self.assertRaises(Conflict):
+            self.reserve(candidate,workflow=other["workflow_id"],digest=other["content_hash"])
+        admitted=self.reserve(candidate)
+        self.intents.cancel(self.a,"p",self.ident,expected_revision=2)
+        with self.assertRaises(Conflict):
+            self.claim_scheduled(admitted)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_audit_failure_rolls_back_reservation(self):
+        self.finish(self.start())
+        candidate=self.candidate()
+        self.f.fail=("INSERT INTO uai_persistence.audit_events","XX000")
+        with self.assertRaises(PersistenceError):
+            self.reserve(candidate)
+        self.f.fail=None
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_admissions").fetchone()[0],1)
+        self.reserve(candidate)
+
+    def test_deterministic_selection_and_stale_consent(self):
+        self.finish(self.start())
+        other=self.intents.submit(self.a,"p","agent","Other work","other",["text.generate"],[],max_tokens=32)
+        self.intents.decide(self.r,"p",other["task_id"],True,expected_revision=1,binding=other["binding"])
+        graph=self.registry.create(self.a,"p",{self.ident:[],self.child:[self.ident],other["task_id"]:[]})
+        candidate=self.candidate(workflow=graph["workflow_id"],digest=graph["content_hash"])
+        # Deterministic topological layers: remaining root precedes dependent child.
+        self.assertEqual(candidate["task_id"],other["task_id"])
+        self.service.approve(self.r,"p",other["task_id"],self.w.user_id,
+            binding=candidate["execution_binding"],consent=True)
+        with self.assertRaises(Conflict):
+            self.reserve(candidate,workflow=graph["workflow_id"],digest=graph["content_hash"])
+        self.assertEqual(self.candidate(workflow=graph["workflow_id"],digest=graph["content_hash"])["task_id"],self.child)

@@ -219,11 +219,40 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 test.assertEqual(response.status_code,500,response.text)
                 response=await client.post(workflow_path,json={},headers=headers)
                 test.assertEqual(response.status_code,405,response.text)
+        from platform_core.postgres_workflow_scheduler_api import create_postgres_workflow_scheduler_app
+        with tempfile.TemporaryDirectory() as tmp:
+            scheduler_audit=ContextStore(Path(tmp)/"scheduler-audit.sqlite")
+            scheduler_registry=WorkloadRegistry(scheduler_audit)
+            scheduler_registry.provision("e"*64,uri,"t",worker.user_id)
+            human_scheduler=create_postgres_workflow_scheduler_app(roles["execution"],
+                NativeHumanBindings(mappings),verifier,audit_store=scheduler_audit)
+            workload_scheduler=create_postgres_workflow_scheduler_app(roles["execution"],
+                NativeServiceBindings(mappings),verifier,audit_store=scheduler_audit,workloads=scheduler_registry)
+            async def schedule_adapter(scope,receive,send):
+                await workload_scheduler({**scope,"uaip.verified_peer":peer},receive,send)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human_scheduler),base_url="https://human.example") as sh, \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=schedule_adapter),base_url="https://workload.example") as sw, \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=workload_scheduler),base_url="https://workload.example") as sb:
+                schedule_path=workflow_path+"/schedule"
+                body={"expected_digest":identity["content_hash"],"worker":worker.user_id}
+                claims["sub"]="reviewer"
+                claims["scope"]=scopes
+                await call(sh,"POST",schedule_path+"/preview",403,body)
+                claims["scope"]=scopes+" context.read"
+                preview=await call(sh,"POST",schedule_path+"/preview",200,body)
+                test.assertEqual(preview["task_id"],child["task_id"])
+                approval={**body,"schedule_binding":preview["schedule_binding"],"consent":True}
+                await call(sh,"POST",schedule_path+"/approve",422,{**approval,"consent":False})
+                admitted=await call(sh,"POST",schedule_path+"/approve",200,approval)
+                test.assertFalse(admitted["dispatch_enabled"])
+                await call(sh,"POST",schedule_path+"/approve",409,approval)
+                claims["sub"]="worker"
+                claim_body={"expected_digest":identity["content_hash"],"task_id":child["task_id"],
+                            "binding":admitted["binding"]}
+                await call(sb,"POST",schedule_path+"/claim",401,claim_body)
+                intents.cancel(writer,project,task["task_id"],expected_revision=2)
+                await call(sw,"POST",schedule_path+"/claim",409,claim_body)
         admission=PostgresExecutionAdmission(roles["execution"])
-        preview=admission.preview(reviewer,project,child["task_id"],worker.user_id)
-        admitted=admission.approve(reviewer,project,child["task_id"],worker.user_id,
-            binding=preview["binding"],consent=True)
-        intents.cancel(writer,project,task["task_id"],expected_revision=2)
         with test.assertRaises(Conflict):
             admission.claim(worker,project,child["task_id"],binding=admitted["binding"])
         intents.cancel(writer,project,child["task_id"],expected_revision=2)
