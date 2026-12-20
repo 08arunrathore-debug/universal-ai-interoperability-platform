@@ -139,3 +139,32 @@ class WorkflowLauncherTests(unittest.TestCase):
                 patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}):
             with self.assertRaises(ValueError):
                 prepare(config)
+
+
+    def test_history_cli_and_check_does_not_write(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        with patch("sys.stdout",new_callable=io.StringIO):
+            main(["init-history","--journal",path])
+        self.obj["history_file"]=path
+        self.certificate()
+        before=Path(path).read_bytes()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}), \
+                patch("sys.stdout",new_callable=io.StringIO):
+            main(["check","--config",self.config()])
+        self.assertEqual(Path(path).read_bytes(),before)
+        with patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["history","--journal",path])
+            self.assertEqual(json.loads(output.getvalue())["runs"],[])
+        journal=NativeWorkflowJournal(path)
+        run=journal.start("a"*64)
+        with self.assertRaises(SystemExit):
+            main(["acknowledge","--journal",path,"--run-id",run])
+        journal.finish(run,dict(state="failed",workflow_count=1,rounds=1,steps_started=1,
+            steps_finished=0,errors=1,in_flight=False,dispatch_enabled=False,
+            outcomes=dict(idle=0,completed=0,claim_acquired=0,inspection_required=0)))
+        with patch("sys.stdout",new_callable=io.StringIO):
+            main(["acknowledge","--journal",path,"--run-id",run,"--confirm-inspected"])
+        self.assertEqual(journal.snapshot()["pending_review"],0)
+        self.assertEqual(journal.snapshot()["runs"][0]["state"],"failed")
