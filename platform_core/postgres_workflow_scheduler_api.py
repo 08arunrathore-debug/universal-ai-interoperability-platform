@@ -112,5 +112,9 @@ def create_postgres_workflow_scheduler_app(execution_database, bindings, verifie
             async def claim_next(project_id: str,workflow_id: str,body: ScopePin,
                                  authorization: list[str] | None = Header(default=None)):
                 return await poll(authorization,"claim_next",project_id,workflow_id,body.expected_digest)
+            @app.post(root+"/worker-step")
+            async def worker_step(project_id: str,workflow_id: str,body: ScopePin,
+                                  authorization: list[str] | None = Header(default=None)):
+                return await poll(authorization,"worker_step",project_id,workflow_id,body.expected_digest)
     return app
 
