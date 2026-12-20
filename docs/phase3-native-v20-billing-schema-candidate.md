@@ -1148,3 +1148,36 @@ authenticated identities; the lower-level APIs are not public endpoints.
 No distributed consensus, production listener, DB grants or payments
 are enabled. Unit acceptance uses actual SQLite stores and simulated
 confirmation interruption, local rollback, and concurrent read/staging.
+
+
+### Authenticated offline coordinator-bound reader
+
+`AuthenticatedMetadataReader` accepts a fixed, operator-pinned scope,
+signed receipt, manifest key and coordinator, with explicit consent.
+The only per-read inputs are an access token and trusted verified TLS peer
+metadata. It resolves the peer through the existing live workload
+certificate registry and independently introspects the token for the
+configured dedicated audience, platform.access and billing.metadata.read.
+The immutable OAuth identity binding and the registered certificate must
+both identify the exact service in the reviewed scope. No request can
+choose a tenant, project, role, receipt, database or revocation pin.
+Token expiry and current certificate registration are rechecked on the
+worker thread before and after the coordinated read; the actual native
+service role and project authorization are rechecked inside the isolated
+PostgreSQL transaction. An authentication outage or denial, pending
+publication, revoked receipt or enforcement rollback returns no metadata.
+
+The disposable PostgreSQL acceptance calls the actual reader with real
+SQLite anchor/enforcement and certificate registry, the actual OAuth
+verifier against a mock issuer, and synthetic trusted peer metadata. It
+compares the successful projection to the independently verified direct
+read and asserts invalid identities, expired or disabled certificates,
+missing scopes, wrong audiences, issuer outage, pending/revoked receipts
+and rollback denial before a PostgreSQL transaction is opened. No
+production TLS listener is introduced. VerifiedPeer must come from a
+trusted TLS adapter, never caller fields; existing real transport tests
+cover that adapter separately. This remains an offline owner-mediated
+rehearsal, not a live production endpoint, external IdP acceptance,
+dedicated runtime database grant or instant in-flight effect revocation.
+Independent retention of the anchor and the receipt, trusted operator
+provisioning and a reviewed authenticated transport remain prerequisites.
