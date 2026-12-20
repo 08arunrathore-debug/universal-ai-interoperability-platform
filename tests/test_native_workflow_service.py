@@ -1,0 +1,146 @@
+"""Controlled supervisor lifecycle through the existing native readiness gate."""
+import asyncio
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from platform_core.context_store import Principal
+from platform_core.native_deployment import NativeDeployment, NativeEndpoint, DeploymentError
+from platform_core.native_workflow_service import NativeWorkflowService
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
+from platform_core.postgres_workflow_worker import WorkflowWorkerPin
+
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.endpoint=NativeEndpoint("db.example")
+        self.databases={name:PostgresDatabase(PostgresTarget("db",name),lambda:None)
+                        for name in ("execution","outbox")}
+        self.deployment=NativeDeployment(self.endpoint,self.databases)
+        self.pin=WorkflowWorkerPin(Principal("t","worker"),"p","workflow","sha256:"+"a"*64)
+        self.service=NativeWorkflowService(self.deployment,[self.pin],max_rounds=3,interval_seconds=0.1)
+        self.scheduler=self.service._supervisor.scheduler
+
+    def client(self,app):
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://private.example")
+
+    def result(self,state,claim=None):
+        return dict(workflow_id=self.pin.workflow_id,content_hash=self.pin.expected_digest,
+                    state=state,claim=claim,dispatch_enabled=False)
+
+    async def until(self,predicate):
+        async def wait():
+            while not predicate():
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(wait(),timeout=5)
+
+    def test_explicit_profiles_and_monitor_required(self):
+        for deployment in (NativeDeployment(self.endpoint,{"execution":self.databases["execution"]}),
+                           NativeDeployment(self.endpoint,self.databases,schema_version=19)):
+            with self.assertRaises(ValueError):
+                NativeWorkflowService(deployment,[self.pin])
+        with self.assertRaises(ValueError):
+            self.service.create_app(monitor_interval=None)
+        with self.assertRaises(ValueError):
+            NativeWorkflowService(self.deployment,[])
+        self.service.create_app()
+        with self.assertRaises(RuntimeError):
+            self.service.create_app()
+
+    async def test_failed_startup_never_polls(self):
+        app=self.service.create_app()
+        with patch.object(self.deployment,"verify_runtime",side_effect=DeploymentError("private")), \
+                patch.object(self.scheduler,"worker_step") as step:
+            async with self.client(app) as client:
+                self.assertEqual((await client.get("/readyz")).status_code,503)
+                with self.assertRaises(DeploymentError):
+                    async with app.router.lifespan_context(app):
+                        self.fail("startup must fail")
+                step.assert_not_called()
+                self.assertEqual((await client.get("/ops/workflow-status")).json()["state"],"ready")
+                self.assertIsNone(self.service.report())
+
+    async def test_completed_run_closes_readiness_without_restart(self):
+        app=self.service.create_app()
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch.object(self.scheduler,"worker_step",return_value=self.result("completed")) as step:
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:self.service.report() is not None)
+                async with self.client(app) as client:
+                    self.assertEqual((await client.get("/readyz")).status_code,503)
+                    self.assertEqual((await client.get("/livez")).status_code,200)
+                    status=await client.get("/ops/workflow-status")
+                    self.assertEqual(status.json()["state"],"completed")
+                    self.assertEqual(status.headers["cache-control"],"no-store")
+                    self.assertNotIn(self.pin.expected_digest,status.text)
+                    self.assertEqual((await client.post("/ops/workflow-status")).status_code,503)
+            with self.assertRaises(RuntimeError):
+                async with app.router.lifespan_context(app):
+                    self.fail("repeat lifespan must not restart")
+            step.assert_called_once()
+
+    async def test_readiness_loss_cooperatively_drains_committed_claim(self):
+        app=self.service.create_app(monitor_interval=1,probe_deadline=2)
+        entered,release=Event(),Event()
+        claim=dict(task_id="private-task",claim_id="private-claim",task_status="claimed",event_id="private-event")
+        def blocked(*args,**kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("fixture timeout")
+            return self.result("claim_acquired",claim)
+        with patch.object(self.deployment,"verify_runtime",side_effect=[
+                {"verified":True},DeploymentError("private connection")]), \
+                patch.object(self.scheduler,"worker_step",side_effect=blocked) as step:
+            async with app.router.lifespan_context(app):
+                try:
+                    await self.until(entered.is_set)
+                    await self.until(self.service._stop.is_set)
+                    async with self.client(app) as client:
+                        self.assertEqual((await client.get("/readyz")).status_code,503)
+                        self.assertTrue((await client.get("/ops/workflow-status")).json()["in_flight"])
+                    self.assertIsNone(self.service.report())
+                finally:
+                    release.set()
+                await self.until(lambda:self.service.report() is not None)
+                self.assertEqual(self.service.report()["attention"]["claim"],claim)
+                async with self.client(app) as client:
+                    status=await client.get("/ops/workflow-status")
+                    self.assertEqual(status.json()["state"],"claim_acquired")
+                    self.assertNotIn("private-claim",status.text)
+            step.assert_called_once()
+
+    async def test_shutdown_waits_for_step_and_preserves_result(self):
+        app=self.service.create_app()
+        entered,release=Event(),Event()
+        def blocked(*args,**kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("fixture timeout")
+            return self.result("idle")
+        async def release_when_stopping():
+            await self.until(self.service._stop.is_set)
+            release.set()
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch.object(self.scheduler,"worker_step",side_effect=blocked) as step:
+            async with app.router.lifespan_context(app):
+                await self.until(entered.is_set)
+                release_task=asyncio.create_task(release_when_stopping())
+            await release_task
+            self.assertEqual(self.service.report()["state"],"stopped")
+            step.assert_called_once()
+
+    async def test_failed_step_latches_and_hides_exception(self):
+        app=self.service.create_app()
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch.object(self.scheduler,"worker_step",side_effect=RuntimeError("private error")) as step:
+            async with app.router.lifespan_context(app):
+                await self.until(self.service._stop.is_set)
+                async with self.client(app) as client:
+                    self.assertEqual((await client.get("/readyz")).status_code,503)
+                    status=await client.get("/ops/workflow-status")
+                    self.assertEqual(status.json()["state"],"failed")
+                    self.assertNotIn("private error",status.text)
+                self.assertIsNone(self.service.report())
+            step.assert_called_once()
