@@ -64,7 +64,7 @@ class PostgresLocalDispatch:
         self._client=client if client is not None else LiteLLMLocalClient()
         self._slot=asyncio.Semaphore(1)
 
-    def _prepare(self,conn,worker,project,task_id,claim_id):
+    def _prepare(self,conn,worker,project,task_id,claim_id,*,finishing=False):
         if self._accounting_version==19:
             # No provider call if the opt-in ledger or required append grant is
             # absent. The owner verifies its exact migration digest separately.
@@ -158,8 +158,8 @@ class PostgresLocalDispatch:
             _audit(conn,key,reviewer.user_id,"execution.local_dispatch.approve",task_id)
         return dict(task_id=task_id,dispatch_binding=binding,consented=True)
 
-    def _validate(self,conn,worker,project,task_id,claim_id,binding):
-        prepared=self._prepare(conn,worker,project,task_id,claim_id)
+    def _validate(self,conn,worker,project,task_id,claim_id,binding,*,finishing=False):
+        prepared=self._prepare(conn,worker,project,task_id,claim_id,finishing=finishing)
         state,_,_,payload,actual,_=prepared
         key,claim=state[:2]
         row=conn.execute("""SELECT claim_id,reviewer,payload_hash,dispatch_binding
@@ -214,7 +214,7 @@ class PostgresLocalDispatch:
 
     def _finish(self,worker,project,task_id,claim_id,binding,record,text,prompt_tokens,tokens):
         with self._tx(read_only=False) as conn:
-            state,target,_,_,actual,_=self._validate(conn,worker,project,task_id,claim_id,binding)
+            state,target,_,_,actual,_=self._validate(conn,worker,project,task_id,claim_id,binding,finishing=True)
             key,claim,_,attempt,deadline,_=state
             if attempt is None or attempt!=record or tokens>claim["tokens"]:
                 raise Conflict("attempt or reservation changed")
@@ -234,3 +234,4 @@ class PostgresLocalDispatch:
                     reserved_tokens=claim["tokens"])
                 insert_usage(conn,usage)
         return dict(response,execution_profile=_PROFILE,billing_status="not_accounted")
+
