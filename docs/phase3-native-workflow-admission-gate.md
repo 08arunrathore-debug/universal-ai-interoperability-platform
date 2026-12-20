@@ -34,10 +34,12 @@ dispatch consent checks are unchanged.
 The v18 execution admission role gains SELECT only on existing attempt/outcome
 tables to verify durable results; the explicit role provision/inspection
 process must be used before deploying the change. No additional writes are
-granted. Other schema profiles (including reviewed v19) are unchanged;
-dependency-bearing admission on those profiles is not supported and must fail
-closed if outcome reads are unavailable. No production grants are changed
-by this PR.
+granted. The opt-in v19 candidate inventory preserves the same read-only
+permissions, as required by its additive role contract; v19 production
+activation is not part of this change. Earlier schema profiles stay unchanged
+and dependency-bearing admission must fail closed if outcome reads are
+unavailable. No production grants are changed by this PR. Native v18 is the
+integration acceptance target.
 
 ## Verification and remaining work
 
