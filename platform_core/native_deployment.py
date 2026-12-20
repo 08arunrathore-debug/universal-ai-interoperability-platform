@@ -17,6 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 
 from .postgres_persistence import PostgresDatabase, PersistenceError, SchemaMigrator
+from .native_readiness_metrics import NativeReadinessMetrics
 from .postgres_runtime_role import (
     ContextRuntimeRole, DocumentRuntimeRole, KnowledgeRuntimeRole,
     PromotionRuntimeRole, IngestionRuntimeRole, SemanticRuntimeRole,
@@ -211,6 +212,34 @@ def _fresh(state):
     return state["ready"]
 
 
+async def _probe(state,deployment):
+    """Bound every probe, including on-demand checks; record fixed outcomes."""
+    try:
+        await asyncio.wait_for(asyncio.to_thread(deployment.verify_runtime),timeout=state["deadline"])
+        outcome="passed"
+    except asyncio.CancelledError:
+        _close_readiness(state)
+        raise
+    except asyncio.TimeoutError:
+        outcome="timed_out"
+    except Exception:
+        outcome="failed"
+    if outcome!="passed":
+        _close_readiness(state)
+    metrics=state.get("metrics")
+    if metrics is not None:
+        try:
+            await asyncio.wait_for(asyncio.to_thread(metrics.record,outcome),timeout=state["deadline"])
+        except asyncio.CancelledError:
+            _close_readiness(state)
+            raise
+        except Exception:
+            _close_readiness(state)
+            raise DeploymentError("native metrics persistence unavailable") from None
+    if outcome!="passed":
+        raise DeploymentError("native readiness probe failed")
+
+
 async def _monitor(state,deployment):
     """One bounded read-only probe at a time; failure never auto-reopens."""
     while _fresh(state):
@@ -219,8 +248,7 @@ async def _monitor(state,deployment):
             return
         async with state["lock"]:
             try:
-                await asyncio.wait_for(asyncio.to_thread(deployment.verify_runtime),
-                                       timeout=state["deadline"])
+                await _probe(state,deployment)
             except Exception:
                 _close_readiness(state)
                 return
@@ -235,13 +263,25 @@ class _ReadinessGate:
     async def __call__(self,scope,receive,send):
         if scope["type"]!="http":
             return await self.app(scope,receive,send)
+        if scope["path"]=="/livez" and scope["method"]=="GET":
+            return await JSONResponse({"status":"alive"},headers={"Cache-Control":"no-store"})(scope,receive,send)
+        if (scope["path"]=="/ops/readiness-metrics" and scope["method"]=="GET"
+                and self.state.get("metrics") is not None):
+            try:
+                report=await asyncio.wait_for(asyncio.to_thread(self.state["metrics"].snapshot),
+                                              timeout=self.state["deadline"])
+                response=JSONResponse(report,headers={"Cache-Control":"no-store"})
+            except Exception:
+                response=JSONResponse({"status":"unavailable"},status_code=503,
+                                      headers={"Cache-Control":"no-store"})
+            return await response(scope,receive,send)
         if scope["path"]=="/readyz" and scope["method"]=="GET":
             # Private health probe only; no database names, roles or errors.
             if _fresh(self.state) and self.state["interval"] is None:
                 async with self.state["lock"]:
                     if self.state["ready"]:
                         try:
-                            await asyncio.to_thread(self.deployment.verify_runtime)
+                            await _probe(self.state,self.deployment)
                         except Exception:
                             _close_readiness(self.state)
             ready=_fresh(self.state)
@@ -254,7 +294,7 @@ class _ReadinessGate:
         return await self.app(scope,receive,send)
 
 
-def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=30):
+def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=30,metrics=None):
     """Install before serving; operator must separately run owner preflight.
 
     Readiness failure latches the listener closed until controlled restart.
@@ -262,13 +302,14 @@ def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=
     This is not a continuous schema audit or a production activation grant.
     """
     if (type(app) not in (FastAPI,Starlette) or type(deployment) is not NativeDeployment
-            or getattr(app.state,"native_deployment_guard",False)):
+            or getattr(app.state,"native_deployment_guard",False)
+            or (metrics is not None and type(metrics) is not NativeReadinessMetrics)):
         raise ValueError("one explicit native deployment guard required")
     if (monitor_interval is not None and (type(monitor_interval) is not int or not 1<=monitor_interval<=300)
             or type(probe_deadline) is not int or not 1<=probe_deadline<=60):
         raise ValueError("bounded readiness timing required")
     state={"ready":False,"lock":None,"interval":monitor_interval,
-           "deadline":probe_deadline,"checked":0.0}
+           "deadline":probe_deadline,"checked":0.0,"metrics":metrics}
     previous=app.router.lifespan_context
 
     @asynccontextmanager
@@ -276,7 +317,7 @@ def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=
         state["ready"]=False
         state["lock"]=asyncio.Lock()
         try:
-            await asyncio.wait_for(asyncio.to_thread(deployment.verify_runtime),timeout=probe_deadline)
+            await _probe(state,deployment)
         except Exception:
             raise DeploymentError("native startup preflight failed") from None
         async with previous(application) as value:
