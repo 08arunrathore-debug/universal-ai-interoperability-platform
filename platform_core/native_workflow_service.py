@@ -5,6 +5,7 @@ from threading import Event, Lock
 from fastapi import FastAPI
 
 from .native_deployment import NativeDeployment, guard_native_listener
+from .native_workflow_journal import NativeWorkflowJournal, scope_digest
 from .postgres_workload_api import _ServiceDatabase
 from .postgres_workflow_scheduler import PostgresWorkflowScheduler
 from .postgres_workflow_supervisor import PostgresWorkflowSupervisor
@@ -14,10 +15,11 @@ from .postgres_workflow_worker import WorkflowWorkerPin
 class NativeWorkflowService:
     """Host-configured workload pins, not an HTTP scheduling or activation API."""
 
-    def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0):
+    def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0,journal=None):
         if (type(deployment) is not NativeDeployment
                 or deployment.schema_version not in (18,19)
                 or set(deployment.databases)!={"execution","outbox"}
+                or (journal is not None and type(journal) is not NativeWorkflowJournal)
                 or type(pins) not in (list,tuple) or not pins
                 or any(type(pin) is not WorkflowWorkerPin for pin in pins)):
             raise ValueError("dedicated execution/outbox deployment and workflow pins required")
@@ -33,6 +35,10 @@ class NativeWorkflowService:
         self._started=False
         self._app_built=False
         self._report=None
+        self._journal=journal
+        self._journal_scope=scope_digest(deployment,pins) if journal is not None else None
+        self._journal_state="not_started" if journal is not None else "disabled"
+        self._run_id=None
 
     def create_app(self,*,monitor_interval=10,probe_deadline=30,metrics=None):
         """Explicit single-use private ASGI app; lifespan must be enabled."""
@@ -50,7 +56,11 @@ class NativeWorkflowService:
 
     def status(self):
         """Safe aggregate view, with no workflow, task or claim identifiers."""
-        return self._supervisor.status()
+        result=self._supervisor.status()
+        with self._lock:
+            if self._journal is not None:
+                result["journal_status"]=self._journal_state
+        return result
 
     def report(self):
         """Trusted in-process operator only; not exposed through HTTP."""
@@ -62,11 +72,35 @@ class NativeWorkflowService:
             if self._started:
                 raise RuntimeError("workflow service cannot restart; inspect outcome first")
             self._started=True
+            if self._journal is not None:
+                self._run_id=self._journal.start(self._journal_scope)
+                self._journal_state="pending"
 
     def _run(self):
-        report=self._supervisor.run(stop=self._stop)
-        with self._lock:
-            self._report=report
+        try:
+            report=self._supervisor.run(stop=self._stop)
+        except BaseException:
+            self._finish_journal()
+            raise
+        else:
+            try:
+                self._finish_journal()
+            finally:
+                with self._lock:
+                    self._report=report
+
+    def _finish_journal(self):
+        if self._journal is None:
+            return
+        try:
+            self._journal.finish(self._run_id,self._supervisor.status())
+        except BaseException:
+            with self._lock:
+                self._journal_state="unconfirmed"
+            raise
+        else:
+            with self._lock:
+                self._journal_state="recorded"
 
     def _request_stop(self):
         self._stop.set()
