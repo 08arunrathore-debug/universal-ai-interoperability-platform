@@ -13,6 +13,7 @@ from .context_store import Principal
 from .native_content_service import _check_server_certificate, _pairs, _private, _read, _secret
 from .native_deployment import DeploymentError, NativeDeployment, NativeEndpoint
 from .native_workflow_service import NativeWorkflowService
+from .native_workflow_journal import NativeWorkflowJournal
 from .postgres_persistence import PostgresDatabase, PostgresTarget
 from .postgres_workflow_worker import WorkflowWorkerPin
 
@@ -37,6 +38,7 @@ class WorkflowLaunchConfig:
     probe_deadline:int
     schema_version:int
     recovery_activation:str | None
+    history_file:Path | None=None
 
 
 def _bounded(value, minimum, maximum, *, fractional=False):
@@ -50,7 +52,7 @@ def load_config(path):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
-        if (type(obj) is not dict or set(obj) not in (_FIELDS,_FIELDS|{"recovery_activation"})
+        if (type(obj) is not dict or not _FIELDS<=set(obj)<=_FIELDS|{"recovery_activation","history_file"}
                 or type(obj["version"]) is not int or obj["version"]!=1):
             raise ValueError("unsupported workflow configuration")
         schema=_bounded(obj["schema_version"],18,19)
@@ -70,7 +72,9 @@ def load_config(path):
         if roles[0][1].role==roles[1][1].role:
             raise ValueError("distinct roles required")
         ca,cert,key=(_private(obj[field]) for field in ("db_ca","certificate","key"))
-        if len({source,ca,cert,key,*(item[2] for item in roles)})!=6:
+        history=_private(obj["history_file"]) if "history_file" in obj else None
+        files=(source,ca,cert,key,*(item[2] for item in roles))
+        if len(set(files))!=6 or history in files:
             raise ValueError("distinct private files required")
         actor=Principal(obj["tenant"],obj["worker"])
         workflows=obj["workflows"]
@@ -87,7 +91,7 @@ def load_config(path):
             cert,key,tuple(pins),_bounded(obj["max_rounds"],1,60),
             _bounded(obj["interval_seconds"],0.1,60,fractional=True),
             _bounded(obj["monitor_interval"],5,300),_bounded(obj["probe_deadline"],5,60),
-            schema,activation)
+            schema,activation,history)
     except Exception:
         raise DeploymentError("invalid or unavailable private workflow configuration") from None
 
@@ -113,11 +117,12 @@ def prepare(config):
     """Verify roles and TLS before creating the unstarted private service."""
     if type(config) is not WorkflowLaunchConfig:
         raise DeploymentError("validated workflow configuration required")
+    journal=NativeWorkflowJournal(config.history_file) if config.history_file is not None else None
     deployment=_deployment(config)
     deployment.verify_runtime()
     _check_server_certificate(config)
     service=NativeWorkflowService(deployment,config.pins,max_rounds=config.max_rounds,
-                                  interval_seconds=config.interval_seconds)
+                                  interval_seconds=config.interval_seconds,journal=journal)
     app=service.create_app(monitor_interval=config.monitor_interval,probe_deadline=config.probe_deadline)
     server=uvicorn.Config(app,host="127.0.0.1",port=config.port,http="h11",lifespan="on",
         proxy_headers=False,access_log=False,log_level="warning",workers=1,reload=False,
@@ -130,17 +135,36 @@ def prepare(config):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Private bounded native workflow supervisor")
-    parser.add_argument("command",choices=("check","serve"))
-    parser.add_argument("--config",required=True)
+    commands=parser.add_subparsers(dest="command",required=True)
+    for command in ("check","serve"):
+        commands.add_parser(command).add_argument("--config",required=True)
+    for command in ("init-history","history","acknowledge"):
+        sub=commands.add_parser(command)
+        sub.add_argument("--journal",required=True)
+        if command=="acknowledge":
+            sub.add_argument("--run-id",required=True)
+            sub.add_argument("--confirm-inspected",action="store_true",required=True)
     args=parser.parse_args(argv)
     try:
+        if args.command=="init-history":
+            NativeWorkflowJournal.initialize(args.journal)
+            print("native workflow history initialized",flush=True)
+            return
+        if args.command=="history":
+            print(json.dumps(NativeWorkflowJournal(args.journal).snapshot()),flush=True)
+            return
+        if args.command=="acknowledge":
+            NativeWorkflowJournal(args.journal).acknowledge(args.run_id,confirmed=args.confirm_inspected)
+            print("native workflow inspection attested; outcome unchanged",flush=True)
+            return
         config,service=prepare(load_config(args.config))
         if args.command=="check":
             print("native workflow preflight passed; no polling performed",flush=True)
             return
         server=uvicorn.Server(config)
         server.run()
-        if not server.started or service.status()["state"] in ("ready","running","failed"):
+        if (not server.started or service.status()["state"] in ("ready","running","failed")
+                or service.status().get("journal_status") in ("pending","unconfirmed")):
             raise DeploymentError("native workflow startup or run failed")
         print("native workflow stopped:",service.status()["state"],flush=True)
     except Exception:
