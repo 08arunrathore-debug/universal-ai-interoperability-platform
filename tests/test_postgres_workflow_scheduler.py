@@ -108,3 +108,28 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         with self.assertRaises(Conflict):
             self.reserve(candidate,workflow=graph["workflow_id"],digest=graph["content_hash"])
         self.assertEqual(self.candidate(workflow=graph["workflow_id"],digest=graph["content_hash"])["task_id"],self.child)
+
+    def close_workflow(self):
+        return self.registry.close(self.a,"p",self.workflow,expected_digest=self.digest,consent=True)
+
+    def test_close_blocks_preview_and_stale_approval_without_affecting_other_workflows(self):
+        self.finish(self.start())
+        candidate=self.candidate()
+        other=self.registry.create(self.a,"p",{self.ident:[],self.child:[self.ident]})
+        self.close_workflow()
+        with self.assertRaises(Conflict):
+            self.candidate()
+        with self.assertRaises(Conflict):
+            self.reserve(candidate)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_admissions").fetchone()[0],1)
+        self.assertEqual(self.candidate(workflow=other["workflow_id"],digest=other["content_hash"])["task_id"],self.child)
+
+    def test_close_blocks_workflow_claim_but_does_not_cancel_task_admission(self):
+        self.finish(self.start())
+        admitted=self.reserve(self.candidate())
+        self.close_workflow()
+        with self.assertRaises(Conflict):
+            self.claim_scheduled(admitted)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        self.service.claim(self.w,"p",self.child,binding=admitted["binding"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
