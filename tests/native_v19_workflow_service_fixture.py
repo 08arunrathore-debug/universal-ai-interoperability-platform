@@ -99,3 +99,63 @@ async def verify_recovered_workflow_denials(test,database,roles,deployment,pin):
             test.assertEqual(status["outcomes"]["claim_acquired"],0)
     test.assertIsNone(service.report())
     test.assertEqual(snapshot(),before)
+
+
+async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest):
+    """Reopen a completed fresh workflow using the real private TLS launcher."""
+    import json
+    import os
+    import ssl
+    from unittest.mock import patch
+    from psycopg.conninfo import conninfo_to_dict
+    from native_mcp_tls_fixture import _listener,_serve
+    from platform_core.native_workflow_launcher import load_config,prepare
+
+    params=conninfo_to_dict(dsn)
+    test.assertEqual(params["dbname"],"uai_ci_v19_fenced")
+    def private(name,value):
+        path=root/name
+        path.write_text(value)
+        path.chmod(0o600)
+        return str(path)
+    specs={}
+    for name in ("execution","outbox"):
+        target=conninfo_to_dict(role_dsns[name])
+        specs[name]={"role":target["user"],"password_file":private("workflow-"+name+".secret",target["password"])}
+    with _listener() as listener:
+        port=listener.getsockname()[1]
+        obj={"version":1,"port":port,"database":params["dbname"],"host":params["host"],
+            "db_port":int(params["port"]),"db_ca":str(root/"db-ca.pem"),"roles":specs,
+            "certificate":str(root/"server.pem"),"key":str(root/"server.key"),
+            "tenant":pin.principal.tenant_id,"worker":pin.principal.user_id,"project":pin.project,
+            "workflows":[{"workflow_id":pin.workflow_id,"digest":pin.expected_digest}],
+            "max_rounds":1,"interval_seconds":0.1,"monitor_interval":10,"probe_deadline":30,
+            "schema_version":19,"recovery_activation":digest}
+        path=private("workflow-launcher.json",json.dumps(obj))
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
+            server,service=prepare(load_config(path))
+        test.assertEqual(service.status()["steps_started"],0)
+        test.assertEqual(server.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
+        async with _serve(server,listener):
+            context=ssl.create_default_context(cafile=str(root/"ca.pem"))
+            async with httpx.AsyncClient(verify=context,trust_env=False,timeout=15,
+                                         base_url=f"https://127.0.0.1:{port}") as client:
+                async def terminal():
+                    while True:
+                        response=await client.get("/ops/workflow-status")
+                        test.assertEqual(response.status_code,200)
+                        if response.json()["state"] not in ("ready","running"):
+                            return response
+                        await asyncio.sleep(0.02)
+                status=await asyncio.wait_for(terminal(),timeout=30)
+                test.assertEqual(status.json()["state"],"completed")
+                test.assertEqual(status.json()["steps_finished"],1)
+                test.assertFalse(status.json()["dispatch_enabled"])
+                for private_value in (pin.workflow_id,pin.expected_digest,pin.principal.user_id,digest):
+                    test.assertNotIn(private_value,status.text)
+                test.assertEqual((await client.get("/livez")).status_code,200)
+                test.assertEqual((await client.get("/readyz")).status_code,503)
+                test.assertEqual((await client.post("/ops/workflow-status")).status_code,503)
+        test.assertIsNone(service.report()["attention"])
+        test.assertEqual(service.report()["state"],"completed")
+    print("Recovered v19 private workflow launcher: real TLS status, pinned completion and no replay verified")

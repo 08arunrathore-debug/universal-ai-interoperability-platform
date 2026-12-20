@@ -33,3 +33,27 @@ The existing v19 task activation fixture now creates a pinned one-node workflow 
 ## Disposable recovered v19 compatibility rehearsal
 
 The signed recovery lifecycle reuses its fresh supervised task and reservation. The owner and both dedicated runtime profiles are verified against the existing activation; missing or incorrect activation prevents polling. A pin targeting a fenced historical project fails closed with no claim and unchanged historical admission, outbox and context row counts. The fresh pin acquires one claim, the separate mTLS task endpoint denies a replay and executes only after independent dispatch consent, and a separate supervisor observes completion. The existing v18 fixture continues to exercise the direct mTLS claim path. The disposable signed promotion profile list explicitly includes outbox; no production activation, production grants, extra usage records or provider calls are introduced.
+
+## Operator-controlled private launcher
+
+An explicit, single-process launcher now provides configuration-based startup:
+
+```sh
+python -m platform_core.native_workflow_launcher check --config /private/workflow.json
+python -m platform_core.native_workflow_launcher serve --config /private/workflow.json
+```
+
+Use a trusted operator-owned mode-0700 directory with distinct existing mode-0600 files. The strict version-one JSON configuration requires:
+
+- `version` (1), `port` (1024–65535), `host`, `db_port`, `database`, `db_ca` (absolute private file).
+- `roles`: exactly `execution` and `outbox`, each an object with distinct `role` and absolute private `password_file`.
+- `certificate` and `key`: private PEM files; certificate must be valid for 127.0.0.1.
+- `tenant`, `worker`, `project`: one independently approved workload principal and project. `workflows`: 1–32 unique objects containing `workflow_id` and independently pinned `digest` (sha256: plus 64 lowercase hex characters).
+- `max_rounds` (1–60), `interval_seconds` (0.1–60), `monitor_interval` (5–300 seconds), `probe_deadline` (5–60 seconds).
+- `schema_version` (18 or 19); optional `recovery_activation` only for signed recovered v19 (64 lowercase hex characters).
+
+Unknown fields, duplicate keys, nonprivate files, ambient PG* variables, and extra role profiles are rejected. The PostgreSQL connection uses verify-full TLS, a 5-second connect timeout, 15-second statement timeout and 5-second lock timeout. The listener binds only 127.0.0.1 with TLS 1.3, one worker and no reload/proxy headers. No OAuth enrollment, provider invocation, owner connection, migration or permission provisioning is performed.
+
+`check` validates configuration, certificate/key and actual runtime roles without starting the lifespan, binding a socket or polling a workflow. It is not proof of pin eligibility; the authorized database step checks the pin on `serve`. `serve` must only be invoked after independent owner inspection and workload authorization. Status remains available locally after terminal readiness closure until the operator stops the process. Do not configure automatic process restarts. Inspect durable task/claim/outbox records and resolve uncertain outcomes before a new invocation; a process exit or readiness failure is not permission to replay. The shutdown grace is 60 seconds for HTTP requests; the supervisor still drains its active step through ASGI lifespan, so external termination deadlines must account for database work. Localhost access is not identity authentication: keep the status listener private and restrict access through the host/network.
+
+The recovered v19 integration rehearsal starts this launcher on a disposable real loopback TLS listener after the existing independently authorized task completes. It checks the private status endpoint, terminal readiness, absence of private pin data and lack of another claim or provider call. No production service is started.
