@@ -278,6 +278,15 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(restarted["state"],"inspection_required")
         test.assertEqual(restarted["claim"]["claim_id"],handoff_claim["claim_id"])
         test.assertNotIn("binding",restarted["claim"])
+        from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
+        pending_pin=WorkflowWorkerPin(worker,project,identity["workflow_id"],identity["content_hash"])
+        supervisor=PostgresWorkflowSupervisor(restarted_scheduler,[pending_pin,worker_pin],max_rounds=1)
+        supervised=supervisor.run()
+        test.assertEqual(supervised["state"],"inspection_required")
+        test.assertEqual(supervised["steps_finished"],2)
+        test.assertEqual(supervised["outcomes"]["idle"],1)
+        test.assertEqual(supervised["attention"]["claim"]["claim_id"],handoff_claim["claim_id"])
+        test.assertNotIn("binding",str(supervised))
         from platform_core.postgres_workflow_execution_api import create_postgres_workflow_execution_app
         with tempfile.TemporaryDirectory() as execution_tmp:
             execution_audit=ContextStore(Path(execution_tmp)/"execution-audit.sqlite")
@@ -354,6 +363,10 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 test.assertFalse(history["dispatch_enabled"])
         test.assertEqual(PostgresWorkflowWorker(restarted_scheduler,worker_pin,max_polls=1).run()["state"],
                          "completed")
+        supervised=PostgresWorkflowSupervisor(restarted_scheduler,[worker_pin,pending_pin],max_rounds=1).run()
+        test.assertEqual(supervised["state"],"poll_limit")
+        test.assertEqual(supervised["outcomes"]["completed"],1)
+        test.assertEqual(supervised["outcomes"]["idle"],1)
         test.assertEqual(local.calls,2)
         from platform_core.postgres_workflow_scheduler_api import create_postgres_workflow_scheduler_app
         with tempfile.TemporaryDirectory() as tmp:
