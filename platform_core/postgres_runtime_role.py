@@ -414,6 +414,10 @@ class ExecutionAdmissionRuntimeRole(ContextRuntimeRole):
         tables["execution_budgets"] = ("SELECT",)
         tables["execution_admissions"] = ("SELECT", "INSERT")
         tables["execution_claims"] = ("SELECT", "INSERT")
+        # Native v18 dependency authorization verifies durable predecessor outcomes.
+        # Leave reviewed v19 privilege inventories unchanged.
+        if version == 18:
+            tables.update({name: ("SELECT",) for name in _ATTEMPT_TABLES})
         if version >= 14:
             tables["execution_outbox"] = ("INSERT",)
         return tables, sequence
