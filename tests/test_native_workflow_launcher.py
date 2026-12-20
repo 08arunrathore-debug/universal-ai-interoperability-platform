@@ -1,0 +1,141 @@
+"""Private workflow launcher validation with no external services."""
+from datetime import datetime, timedelta, timezone
+import io
+import ipaddress
+import json
+from pathlib import Path
+import ssl
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+from platform_core.native_deployment import DeploymentError, NativeDeployment
+from platform_core.native_workflow_launcher import load_config, main, prepare, _deployment
+
+
+class WorkflowLauncherTests(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.obj={"version":1,"port":8770,"database":"fixture","host":"db.example","db_port":5432,
+            "db_ca":self.file("db-ca"),"roles":{name:{"role":name+"_role","password_file":self.file(name)}
+                for name in ("execution","outbox")},"certificate":self.file("cert"),"key":self.file("key"),
+            "tenant":"tenant","worker":"worker","project":"project",
+            "workflows":[{"workflow_id":"workflow","digest":"sha256:"+"a"*64}],
+            "max_rounds":1,"interval_seconds":0.1,"monitor_interval":10,"probe_deadline":30,"schema_version":18}
+
+    def file(self,name,body="fixture"):
+        path=self.root/name
+        path.write_text(body)
+        path.chmod(0o600)
+        return str(path)
+
+    def config(self):
+        return self.file("config",json.dumps(self.obj))
+
+    def certificate(self):
+        key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+        name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,"fixture")])
+        now=datetime.now(timezone.utc)
+        cert=(x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now-timedelta(minutes=1))
+            .not_valid_after(now+timedelta(hours=1)).add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),critical=False)
+            .sign(key,hashes.SHA256()))
+        Path(self.obj["certificate"]).write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        Path(self.obj["key"]).write_bytes(key.private_bytes(serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+
+    def test_strict_scope_schema_and_digest(self):
+        self.assertEqual(load_config(self.config()).schema_version,18)
+        self.obj["schema_version"]=19
+        config=load_config(self.config())
+        self.assertEqual(config.pins[0].principal.user_id,"worker")
+        self.assertIsNone(config.recovery_activation)
+        self.obj["recovery_activation"]="a"*64
+        self.assertEqual(load_config(self.config()).recovery_activation,"a"*64)
+        self.obj["schema_version"]=18
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+
+    def test_no_ambient_or_extra_configuration(self):
+        for name,value in (("bind","0.0.0.0"),("owner","owner"),("provider","remote"),("workers",2),
+                           ("auto_restart",True)):
+            with self.subTest(name=name):
+                self.obj[name]=value
+                with self.assertRaises(DeploymentError):
+                    load_config(self.config())
+                del self.obj[name]
+        for name,value in (("max_rounds",True),("max_rounds",61),("interval_seconds",float("nan")),
+                           ("monitor_interval",0),("probe_deadline",61),("schema_version",20)):
+            with self.subTest(name=name):
+                original=self.obj[name]
+                self.obj[name]=value
+                with self.assertRaises(DeploymentError):
+                    load_config(self.config())
+                self.obj[name]=original
+        with patch.dict("os.environ",{"PGOPTIONS":"fixture"},clear=True), self.assertRaises(DeploymentError):
+            _deployment(load_config(self.config()))
+
+    def test_invalid_inventory_pins_and_file_rejected(self):
+        self.obj["roles"]["outbox"]["role"]="execution_role"
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        self.obj["roles"]["outbox"]["role"]="outbox_role"
+        self.obj["workflows"]*=2
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        self.obj["workflows"].pop()
+        self.obj["workflows"][0]["digest"]="unpinned"
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        self.obj["workflows"][0]["digest"]="sha256:"+"b"*64
+        self.obj["key"]=self.obj["certificate"]
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        path=self.file("duplicate",'{"version":1,"version":1}')
+        with self.assertRaises(DeploymentError):
+            load_config(path)
+        path=self.config()
+        Path(path).chmod(0o644)
+        with self.assertRaises(DeploymentError):
+            load_config(path)
+
+    def test_preflight_never_runs_and_private_tls_settings(self):
+        self.certificate()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}) as verify:
+            server,service=prepare(load_config(self.config()))
+            self.assertEqual(server.host,"127.0.0.1")
+            self.assertEqual(server.workers,1)
+            self.assertFalse(server.reload)
+            self.assertFalse(server.proxy_headers)
+            self.assertEqual(server.lifespan,"on")
+            self.assertEqual(server.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
+            self.assertEqual(service.status()["steps_started"],0)
+            self.assertIsNone(service.report())
+            verify.assert_called_once()
+            with patch("platform_core.native_workflow_launcher.uvicorn.Server") as run, \
+                    patch("sys.stdout",new_callable=io.StringIO) as output:
+                main(["check","--config",self.config()])
+                run.assert_not_called()
+                self.assertIn("no polling performed",output.getvalue())
+
+    def test_preflight_denial_and_invalid_certificate(self):
+        config=load_config(self.config())
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",side_effect=DeploymentError("denied")), \
+                patch("platform_core.native_workflow_launcher.NativeWorkflowService") as service:
+            with self.assertRaises(DeploymentError):
+                prepare(config)
+            service.assert_not_called()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}):
+            with self.assertRaises(ValueError):
+                prepare(config)
