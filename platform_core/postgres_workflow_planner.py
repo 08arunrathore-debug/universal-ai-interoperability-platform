@@ -16,6 +16,9 @@ from .postgres_execution_admission import _TASK
 from .postgres_task_intents import PostgresTaskIntentStore
 
 
+DEPENDENCY_SUMMARY = "uai.workflow.predecessors.v1"
+
+
 def _canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
@@ -85,7 +88,8 @@ class PostgresWorkflowPlanner:
             if len(body.encode("utf-8")) > 32768:
                 raise ValueError("workflow manifest byte limit exceeded")
         return dict(content=body, content_hash=_digest(body.encode("utf-8")),
-                    task_count=len(manifest["nodes"]), dispatch_enabled=False)
+                    task_count=len(manifest["nodes"]), dependency_summary=DEPENDENCY_SUMMARY,
+                    dispatch_enabled=False)
 
     @staticmethod
     def _state(conn, key, item, now):
@@ -117,57 +121,115 @@ class PostgresWorkflowPlanner:
         reported ready still requires fresh native approval/admission/claim
         and dispatch consent. No result text or provider call is made here.
         """
+        with self._tx(read_only=True) as conn:
+            return self._evaluate(conn, principal, project, context_id, version=version,
+                                  expected_digest=expected_digest)[0]
+
+    @classmethod
+    def _evaluate(cls, conn, principal, project, context_id, *, version, expected_digest):
         _identifier(context_id, "context_id")
         _version(version)
         if type(expected_digest) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest):
             raise ValueError("independently pinned graph digest required")
         key = (principal.tenant_id, project)
-        with self._tx(read_only=True) as conn:
-            authorize_context(conn, principal, project, context_id)
-            row = conn.execute("""SELECT author,summary,content,content_hash FROM uai_persistence.context_revisions
+        authorize_context(conn, principal, project, context_id)
+        row = conn.execute("""SELECT author,summary,content,content_hash FROM uai_persistence.context_revisions
+            WHERE tenant_id=%s AND project_id=%s AND context_id=%s AND version=%s""",
+            (*key, context_id, version)).fetchone()
+        if row is None:
+            raise NotFound("workflow context unavailable")
+        author, summary, body, digest = row
+        if author != principal.user_id:
+            raise AccessDenied("workflow requester must own graph revision")
+        _verify_content(body, digest, expected_type=str)
+        if digest != expected_digest or len(body.encode("utf-8")) > 32768:
+            raise IntegrityError("workflow graph commitment mismatch")
+        _dlp(conn, key, summary, body)
+        try:
+            graph = json.loads(body)
+            nodes = graph["nodes"]
+            if type(nodes) is not list or not 1 <= len(nodes) <= 32:
+                raise ValueError()
+            dependencies = {n["task_id"]: n["depends_on"] for n in nodes}
+            if len(dependencies) != len(nodes):
+                raise ValueError()
+            manifest, items, ordered = cls._build(conn, principal, project, dependencies)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise IntegrityError("invalid workflow manifest") from None
+        if _canonical(manifest) != body:
+            raise IntegrityError("workflow intent binding changed")
+        now = _clock(conn)
+        states, completed_at, results = {}, {}, []
+        for node in manifest["nodes"]:
+            task, parents = node["task_id"], node["depends_on"]
+            state, admitted_at, finished_at = cls._state(conn, key, items[task], now)
+            blockers = [p for p in parents if states[p] != "completed"]
+            early = admitted_at is not None and any(
+                p in completed_at and admitted_at < completed_at[p] for p in parents)
+            if blockers or early:
+                status = ("dependency_violation" if admitted_at is not None else
+                          "cancelled" if state == "cancelled" else "blocked")
+            else:
+                status = {"approval": "awaiting_approval", "approved": "ready_for_admission"}.get(state, state)
+            states[task] = status
+            if status == "completed":
+                completed_at[task] = finished_at
+            results.append(dict(task_id=task, agent_id=node["agent_id"],
+                depends_on=parents, blocked_by=blockers, status=status))
+        return dict(context_id=context_id, version=version, content_hash=digest,
+            max_tokens=manifest["max_tokens"], tasks=results,
+            ready=[task for task in ordered if states[task] == "ready_for_admission"],
+            dispatch_enabled=False), items
+
+
+def require_completed_predecessors(conn, requester, project, item):
+    """Immutable task refs designate graph prerequisites; do not trust API flags.
+
+    Called inside the existing serializable admission, claim and attempt
+    transactions. Only contexts referenced by this exact task are considered.
+    A separate, unrelated task is not retroactively enrolled by a planning graph.
+    """
+    key = (requester.tenant_id, project)
+    visited, active = {}, set()
+    edges = 0
+
+    def check(current, depth):
+        nonlocal edges
+        ident = current["task_id"]
+        if ident in active or depth > 8:
+            raise Conflict("workflow dependency cycle or depth exceeded")
+        if ident in visited:
+            if depth + visited[ident] > 8:
+                raise Conflict("workflow dependency depth exceeded")
+            return visited[ident]
+        if len(visited) + len(active) >= 33:
+            raise Conflict("workflow prerequisite count exceeded")
+        active.add(ident)
+        graph_ref = None
+        height = 0
+        for ref in current["context_refs"]:
+            row = conn.execute("""SELECT summary,content_hash FROM uai_persistence.context_revisions
                 WHERE tenant_id=%s AND project_id=%s AND context_id=%s AND version=%s""",
-                (*key, context_id, version)).fetchone()
+                (*key, ref["context_id"], ref["version"])).fetchone()
             if row is None:
-                raise NotFound("workflow context unavailable")
-            author, summary, body, digest = row
-            if author != principal.user_id:
-                raise AccessDenied("workflow requester must own graph revision")
-            _verify_content(body, digest, expected_type=str)
-            if digest != expected_digest or len(body.encode("utf-8")) > 32768:
-                raise IntegrityError("workflow graph commitment mismatch")
-            _dlp(conn, key, summary, body)
-            try:
-                graph = json.loads(body)
-                nodes = graph["nodes"]
-                if type(nodes) is not list or not 1 <= len(nodes) <= 32:
-                    raise ValueError()
-                dependencies = {n["task_id"]: n["depends_on"] for n in nodes}
-                if len(dependencies) != len(nodes):
-                    raise ValueError()
-                manifest, items, ordered = self._build(conn, principal, project, dependencies)
-            except (ValueError, TypeError, KeyError, RecursionError):
-                raise IntegrityError("invalid workflow manifest") from None
-            if _canonical(manifest) != body:
-                raise IntegrityError("workflow intent binding changed")
-            now = _clock(conn)
-            states, completed_at, results = {}, {}, []
-            for node in manifest["nodes"]:
-                task, parents = node["task_id"], node["depends_on"]
-                state, admitted_at, finished_at = self._state(conn, key, items[task], now)
-                blockers = [p for p in parents if states[p] != "completed"]
-                early = admitted_at is not None and any(
-                    p in completed_at and admitted_at < completed_at[p] for p in parents)
-                if blockers or early:
-                    status = ("dependency_violation" if admitted_at is not None else
-                              "cancelled" if state == "cancelled" else "blocked")
-                else:
-                    status = {"approval": "awaiting_approval", "approved": "ready_for_admission"}.get(state, state)
-                states[task] = status
-                if status == "completed":
-                    completed_at[task] = finished_at
-                results.append(dict(task_id=task, agent_id=node["agent_id"],
-                    depends_on=parents, blocked_by=blockers, status=status))
-            return dict(context_id=context_id, version=version, content_hash=digest,
-                max_tokens=manifest["max_tokens"], tasks=results,
-                ready=[task for task in ordered if states[task] == "ready_for_admission"],
-                dispatch_enabled=False)
+                raise NotFound("pinned dependency context unavailable")
+            if row[0] == DEPENDENCY_SUMMARY:
+                if graph_ref is not None:
+                    raise Conflict("at most one pinned predecessor graph required")
+                graph_ref = (ref, row[1])
+        if graph_ref is not None:
+            ref, digest = graph_ref
+            graph, items = PostgresWorkflowPlanner._evaluate(conn, requester, project, ref["context_id"],
+                version=ref["version"], expected_digest=digest)
+            edges += len(items)
+            if edges > 64:
+                raise Conflict("workflow prerequisite edge limit exceeded")
+            if any(node["status"] != "completed" for node in graph["tasks"]):
+                raise Conflict("workflow predecessors must have verified completed outcomes")
+            for node in graph["tasks"]:
+                height = max(height, 1 + check(items[node["task_id"]], depth+1))
+        active.remove(ident)
+        visited[ident] = height
+        return height
+
+    check(item, 0)
