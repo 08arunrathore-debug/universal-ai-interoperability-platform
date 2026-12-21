@@ -9,7 +9,7 @@ from unittest.mock import patch
 from platform_core.context_store import AccessDenied, NotFound
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
 from platform_core.native_workflow_journal import NativeWorkflowJournal, scope_digest
-from platform_core.native_workflow_reconciliation import acknowledge_workflow_review, reconcile_workflow_run
+from platform_core.native_workflow_reconciliation import acknowledge_workflow_review, preflight_workflow_scope, reconcile_workflow_run
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
@@ -196,3 +196,60 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.review_ack(run,report["review_digest"])
         self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def preflight(self,pins=None):
+        return preflight_workflow_scope(self.deployment,pins or self.pins,self.journal)
+
+    def test_preflight_observes_native_barrier_and_then_completion_without_side_effects(self):
+        original=self.journal.path.read_bytes()
+        calls=len(self.f.calls)
+        flags=len(self.f.flags)
+        report=self.preflight()
+        self.assertFalse(report["preflight_passed"])
+        self.assertEqual(report["blockers"],["native_claim_inspection_required"])
+        self.assertEqual(report["inspection_required_workflows"],1)
+        self.assertTrue(report["native_evidence_checked"])
+        self.assertFalse(report["dispatch_enabled"])
+        self.assertFalse(report["run_started"])
+        self.assertTrue(all(self.f.flags[flags:]))
+        self.assertTrue(all(sql.startswith("SELECT") or sql.startswith("SHOW")
+                            for sql,_ in self.f.calls[calls:]))
+        self.assertEqual(original,self.journal.path.read_bytes())
+        for private in (self.ident,self.pin.workflow_id,self.pin.expected_digest,self.claim["claim_id"],"private-event"):
+            self.assertNotIn(private,str(report))
+        self.finish(self.start(),result="private answer")
+        after=self.preflight()
+        self.assertTrue(after["preflight_passed"])
+        self.assertEqual(after["blockers"],[])
+        self.assertEqual(after["assigned_claim_states"],{"completed":1})
+        self.assertEqual(self.journal.snapshot()["runs"],[])
+
+    def test_preflight_blocks_active_and_pending_journal_before_native_access(self):
+        run=self.journal.start(scope_digest(self.deployment,self.pins))
+        try:
+            with self.assertRaises(BlockingIOError):
+                self.preflight()
+        finally:
+            self.journal.finish(run,status("failed"))
+        original=self.journal.path.read_bytes()
+        blocked=self.preflight()
+        self.assertFalse(blocked["preflight_passed"])
+        self.assertFalse(blocked["native_evidence_checked"])
+        self.assertEqual(blocked["blockers"],["pending_journal_review"])
+        self.assertEqual(blocked["pending_review"],1)
+        self.verify.assert_not_called()
+        self.assertEqual(original,self.journal.path.read_bytes())
+
+    def test_preflight_closed_graph_and_revoked_access(self):
+        self.intents.cancel(self.a,"p",self.ident,expected_revision=2)
+        self.registry.close(self.a,"p",self.pin.workflow_id,expected_digest=self.pin.expected_digest,consent=True)
+        report=self.preflight()
+        self.assertEqual(report["blockers"],["workflow_scheduling_closed","native_claim_inspection_required"])
+        self.f.db.execute("DELETE FROM uai_persistence.memberships WHERE user_id=?",(self.w.user_id,))
+        with self.assertRaises(AccessDenied):
+            self.preflight()
+
+    def test_preflight_missing_notification_fails_closed(self):
+        self.f.db.execute("DELETE FROM uai_persistence.execution_outbox")
+        with self.assertRaises(NotFound):
+            self.preflight()
