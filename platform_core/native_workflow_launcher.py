@@ -14,7 +14,7 @@ from .native_content_service import _check_server_certificate, _pairs, _private,
 from .native_deployment import DeploymentError, NativeDeployment, NativeEndpoint
 from .native_workflow_service import NativeWorkflowService
 from .native_workflow_journal import NativeWorkflowJournal
-from .native_workflow_reconciliation import acknowledge_workflow_review, reconcile_workflow_run
+from .native_workflow_reconciliation import acknowledge_workflow_review, preflight_workflow_scope, reconcile_workflow_run
 from .postgres_persistence import PostgresDatabase, PostgresTarget
 from .postgres_workflow_worker import WorkflowWorkerPin
 
@@ -137,7 +137,7 @@ def prepare(config):
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Private bounded native workflow supervisor")
     commands=parser.add_subparsers(dest="command",required=True)
-    for command in ("check","serve"):
+    for command in ("check","serve","preflight"):
         commands.add_parser(command).add_argument("--config",required=True)
     reconcile=commands.add_parser("reconcile")
     reconcile.add_argument("--config",required=True)
@@ -169,6 +169,17 @@ def main(argv=None):
         if args.command=="acknowledge":
             NativeWorkflowJournal(args.journal).acknowledge(args.run_id,confirmed=args.confirm_inspected)
             print("native workflow inspection attested; outcome unchanged",flush=True)
+            return
+        if args.command=="preflight":
+            config=load_config(args.config)
+            if config.history_file is None:
+                raise DeploymentError("explicit initialized history file required")
+            _check_server_certificate(config)
+            report=preflight_workflow_scope(_deployment(config),config.pins,
+                                            NativeWorkflowJournal(config.history_file))
+            print(json.dumps(report),flush=True)
+            if not report["preflight_passed"]:
+                parser.exit(2,"Native workflow operational preflight blocked; inspect before restart\n")
             return
         if args.command in ("reconcile","acknowledge-reviewed"):
             config=load_config(args.config)
