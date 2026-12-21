@@ -14,6 +14,7 @@ from .native_content_service import _check_server_certificate, _pairs, _private,
 from .native_deployment import DeploymentError, NativeDeployment, NativeEndpoint
 from .native_workflow_service import NativeWorkflowService
 from .native_workflow_journal import NativeWorkflowJournal
+from .native_workflow_reconciliation import reconcile_workflow_run
 from .postgres_persistence import PostgresDatabase, PostgresTarget
 from .postgres_workflow_worker import WorkflowWorkerPin
 
@@ -138,6 +139,9 @@ def main(argv=None):
     commands=parser.add_subparsers(dest="command",required=True)
     for command in ("check","serve"):
         commands.add_parser(command).add_argument("--config",required=True)
+    reconcile=commands.add_parser("reconcile")
+    reconcile.add_argument("--config",required=True)
+    reconcile.add_argument("--run-id",required=True)
     for command in ("init-history","history","acknowledge"):
         sub=commands.add_parser(command)
         sub.add_argument("--journal",required=True)
@@ -156,6 +160,14 @@ def main(argv=None):
         if args.command=="acknowledge":
             NativeWorkflowJournal(args.journal).acknowledge(args.run_id,confirmed=args.confirm_inspected)
             print("native workflow inspection attested; outcome unchanged",flush=True)
+            return
+        if args.command=="reconcile":
+            config=load_config(args.config)
+            if config.history_file is None:
+                raise DeploymentError("explicit initialized history file required")
+            report=reconcile_workflow_run(_deployment(config),config.pins,
+                NativeWorkflowJournal(config.history_file),args.run_id)
+            print(json.dumps(report),flush=True)
             return
         config,service=prepare(load_config(args.config))
         if args.command=="check":
