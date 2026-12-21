@@ -312,3 +312,45 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 await self.until(lambda:service.report() is not None)
             step.assert_called_once()
         self.assertEqual(journal.snapshot()["runs"][0]["state"],"completed")
+
+    async def test_v3_strict_startup_receipt_is_durable_before_poll_and_private(self):
+        journal,_=self.journal_service(strict=True)
+        journal.upgrade(target_version=3)
+        service=NativeWorkflowService(self.deployment,[self.pin],journal=journal,
+            require_operational_preflight=True,expected_preflight_digest="a"*64)
+        app=service.create_app()
+        def step(*args,**kwargs):
+            record=journal.snapshot()["runs"][0]
+            self.assertEqual(record["state"],"started")
+            self.assertEqual(record["startup_receipt"]["preflight_digest"],"a"*64)
+            self.assertEqual(record["startup_receipt"]["expected_preflight_digest"],"a"*64)
+            return self.result("completed")
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch("platform_core.native_workflow_service._native_preflight",
+                      return_value=({"preflight_digest":"a"*64,"execution_as_of":"2026-01-01T00:00:00+00:00"},[])), \
+                patch.object(service._supervisor.scheduler,"worker_step",side_effect=step) as worker:
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+                async with self.client(app) as client:
+                    response=await client.get("/ops/workflow-status")
+                    self.assertNotIn("a"*64,response.text)
+                    self.assertNotIn("startup_receipt",response.text)
+            worker.assert_called_once()
+        self.assertEqual(journal.snapshot()["runs"][0]["state"],"completed")
+
+    async def test_v3_receipt_failure_blocks_polling(self):
+        journal,_=self.journal_service(strict=True)
+        journal.upgrade(target_version=3)
+        service=NativeWorkflowService(self.deployment,[self.pin],journal=journal,
+            require_operational_preflight=True)
+        app=service.create_app()
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch("platform_core.native_workflow_service._native_preflight",
+                      return_value=({"preflight_digest":"a"*64,"execution_as_of":"2026-01-01T00:00:00+00:00"},[])), \
+                patch.object(journal,"_insert_startup_receipt",side_effect=RuntimeError("storage failure")), \
+                patch.object(service._supervisor.scheduler,"worker_step") as worker:
+            with self.assertRaises(RuntimeError):
+                async with app.router.lifespan_context(app):
+                    self.fail("failed receipt must not start")
+            worker.assert_not_called()
+        self.assertEqual(journal.snapshot()["runs"],[])

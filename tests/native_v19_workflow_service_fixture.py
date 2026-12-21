@@ -128,6 +128,8 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         specs[name]={"role":target["user"],"password_file":private("workflow-"+name+".secret",target["password"])}
     history=private("workflow-history.sqlite","")
     NativeWorkflowJournal.initialize(history)
+    with patch("sys.stdout",new_callable=io.StringIO):
+        main(["upgrade-history","--journal",history,"--target-version","3"])
     with _listener() as listener:
         port=listener.getsockname()[1]
         obj={"version":1,"port":port,"database":params["dbname"],"host":params["host"],
@@ -149,6 +151,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             preflight=json.loads(output.getvalue())
         test.assertTrue(preflight["preflight_passed"])
         test.assertTrue(preflight["native_evidence_checked"])
+        test.assertEqual(preflight["journal_version"],3)
         test.assertEqual(preflight["assigned_claim_states"],{"completed":1})
         test.assertFalse(preflight["run_started"])
         test.assertEqual(NativeWorkflowJournal(history).snapshot()["runs"],[])
@@ -186,6 +189,10 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(len(saved["runs"]),1)
         test.assertEqual(saved["runs"][0]["state"],"completed")
         test.assertEqual(saved["runs"][0]["counters"]["steps_finished"],1)
+        startup=saved["runs"][0]["startup_receipt"]
+        test.assertEqual(startup["preflight_digest"],obj["expected_preflight_digest"])
+        test.assertEqual(startup["expected_preflight_digest"],obj["expected_preflight_digest"])
+        test.assertEqual(startup["run_id"],saved["runs"][0]["run_id"])
         for private_value in (pin.workflow_id,pin.expected_digest,pin.principal.user_id,digest):
             test.assertNotIn(private_value,str(saved))
         before=NativeWorkflowJournal(history).snapshot()
@@ -194,6 +201,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             main(["reconcile","--config",path,"--run-id",saved["runs"][0]["run_id"]])
             reconciliation=json.loads(output.getvalue())
         test.assertEqual(reconciliation["comparison"],"completion_observed")
+        test.assertEqual(reconciliation["startup_receipt"],startup)
         test.assertEqual(reconciliation["assigned_claim_states"],{"completed":1})
         test.assertEqual(reconciliation["admission_notifications_verified"],1)
         test.assertEqual(reconciliation["unresolved_assigned_claims"],0)
@@ -220,6 +228,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertFalse(preflight["native_evidence_checked"])
         run=interrupted["runs"][0]["run_id"]
         test.assertEqual(interrupted["runs"][0]["state"],"started")
+        test.assertIsNone(interrupted["runs"][0]["startup_receipt"])
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
                 patch("sys.stdout",new_callable=io.StringIO) as output:
             main(["reconcile","--config",path,"--run-id",run])

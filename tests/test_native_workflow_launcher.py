@@ -267,3 +267,12 @@ class WorkflowLauncherTests(unittest.TestCase):
             self.assertEqual(config.expected_preflight_digest,"a"*64)
             _,service=prepare(config)
             self.assertEqual(service._expected_preflight_digest,"a"*64)
+
+    def test_explicit_v3_journal_upgrade_cli(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        with patch("sys.stdout",new_callable=io.StringIO):
+            main(["upgrade-history","--journal",path,"--target-version","3"])
+        with NativeWorkflowJournal(path).preflight() as state:
+            self.assertEqual(state["version"],3)

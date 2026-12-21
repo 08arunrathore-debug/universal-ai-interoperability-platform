@@ -68,7 +68,7 @@ def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review
         raise ValueError("explicit inspected review digest required")
     pins,digest=_scope(deployment,pins,journal)
     with journal.review(run_id,digest) as recorded:
-        if recorded["version"]!=2:
+        if recorded["version"]<2:
             raise RuntimeError("upgrade journal before recording review receipts")
         if recorded["acknowledged"] or recorded["state"] not in (
                 "started","claim_acquired","inspection_required","failed"):
@@ -123,12 +123,17 @@ def _observe(deployment,pins,run_id,digest,recorded):
         if local in ("claim_acquired","inspection_required") else "current_evidence_only")
     # Scope, record state and exact current native observations; omit volatile clock
     # values so unchanged evidence can be reviewed by a separate invocation.
-    review_digest=hashlib.sha256(json.dumps(["native-workflow-review-v1",run_id,digest,local,
-        recorded["acknowledged"],graph_evidence,task_evidence,events],
+    binding=["native-workflow-review-v1",run_id,digest,local,
+        recorded["acknowledged"],graph_evidence,task_evidence,events]
+    # Preserve the digest contract for old runs, including migrated v2 history.
+    if recorded.get("startup_receipt") is not None:
+        binding.extend(["startup-receipt-v1",recorded["startup_receipt"]])
+    review_digest=hashlib.sha256(json.dumps(binding,
         sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
     return dict(run_id=run_id,review_digest=review_digest,journal_state=local,journal_acknowledged=recorded["acknowledged"],
         comparison=comparison,**evidence,authority="current_native_records_not_run_attribution",
-        operator_review_required=True,dispatch_enabled=False,acknowledgement_performed=False)
+        operator_review_required=True,dispatch_enabled=False,acknowledgement_performed=False,
+        **({"startup_receipt":recorded["startup_receipt"]} if "startup_receipt" in recorded else {}))
 
 
 def _collect(deployment,pins,*,inspect_barriers=False):

@@ -304,3 +304,6 @@ Native OpenAI provider cost evidence: [bounded read-only Costs API retrieval, ex
 Native v19 encrypted billing evidence retention: [optional atomic AES-GCM evidence storage, verified legacy retention, authorized retrieval and second recovery coverage](phase3-native-v19-encrypted-billing-evidence.md). Dedicated evidence/accounting schema, key lifecycle, historical forensic access and retention/deletion governance remain pending.
 
 Native v20 dedicated billing schema candidate: [four scoped accounting/evidence tables, constraints, candidate manifest and rollback-only PostgreSQL rehearsal](phase3-native-v20-billing-schema-candidate.md). Staged only: the supported migration chain remains v19 and the default remains v18. Durable transition, dedicated API cutover, role review and full v20 archive/recovery remain pending.
+
+
+Native workflow operational evidence (partial): [controlled supervision and local startup receipts](phase3-native-workflow-controlled-service.md) supports optional strict startup preflight and matching inspected digest, with explicit v3 host-local journal upgrade for atomic durable run-start observations. Independent deployment, cross-host fencing, and production operations evidence remain open; local receipts do not authorize execution or replay.

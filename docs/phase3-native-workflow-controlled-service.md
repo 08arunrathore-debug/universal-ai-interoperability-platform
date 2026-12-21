@@ -133,3 +133,17 @@ This is an additional fail-closed local startup gate, not authorization to execu
 The standalone operational preflight includes a `preflight_digest` when native evidence is available. After independently reviewing a passing report, the operator may set `"expected_preflight_digest": "<64 lowercase hexadecimal characters>"` in the trusted private configuration alongside `"require_operational_preflight": true`. Startup re-observes the evidence under the same journal lock and refuses to record a run or poll if the digest is absent or different. Existing configurations without an expected digest retain their previous behavior. Blocked observations cannot authorize a start even if their digest matches. Pending journal review still blocks before native inspection.
 
 The digest binds deployment and ordered pin scope, exact observed task, admission, claim, attempt, outcome and notification records, and blockers, not just aggregate counts. Clock-only changes do not alter the digest unless the observed state changes. After any mismatch, run preflight again and independently inspect the resulting evidence before manually updating the configuration. Never automatically copy a new digest to bypass review. This is a private correlation fingerprint, not authentication, a signature, a global lock, a complete database snapshot, or authority to dispatch/replay; independent runtime authorization remains mandatory. No extra grants or provider calls are introduced. The disposable recovered v19 TLS launcher rehearsal uses the inspected digest at startup.
+
+### Optional durable startup observation receipts (local journal v3)
+
+Version 2 remains the initialization default. Stop the supervisor, back up the private journal, and explicitly upgrade an existing v2 journal to v3:
+
+```sh
+python -m platform_core.native_workflow_launcher upgrade-history --journal /private/workflow-history.sqlite --target-version 3
+```
+
+A v1 journal must first be upgraded to v2 using the existing command. Upgrades are locked, transactional and preserve existing runs and review receipts; they do not reconstruct missing startup evidence.
+
+With a v3 journal, an enforced operational startup records a minimal receipt (exact observed preflight digest, optional matching expected digest, execution observation timestamp and run/scope linkage) in the same SQLite transaction as the start record. Missing/malformed evidence or receipt write failure leaves no new run and prevents polling. Even abrupt termination after that transaction preserves both the receipt and pending-run review. Legacy non-strict starts have no receipt; existing v1/v2 operation remains unchanged. The clock is the native execution snapshot time, not proof of an atomic execution/outbox snapshot.
+
+The private `history` and `reconcile` outputs show `startup_receipt` (null for runs without a recorded observation); the public-facing status route remains aggregate-only. Evidence-bound review incorporates a recorded receipt into the review digest; legacy runs retain their existing digest contract even after upgrading. The original outcome and previous review receipts remain unchanged. The receipt is only a host-local observation, not authenticated approval, historical attribution, execution authorization, continuous verification, or a global fence. It is not a tamper-proof audit log. No PostgreSQL schema, grants, paid provider calls or production deployment are introduced. The disposable recovered v19 launcher rehearsal upgrades to v3 and verifies the observation survives startup and reconciliation.

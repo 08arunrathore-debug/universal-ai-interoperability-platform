@@ -267,3 +267,28 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(changed["assigned_claim_states"],before["assigned_claim_states"])
         self.assertNotEqual(changed["preflight_digest"],before["preflight_digest"])
         self.assertNotIn("replacement-event",str(changed))
+
+    def test_v3_review_binds_startup_receipt_and_preserves_old_digest(self):
+        self.finish(self.start(),result="private answer")
+        legacy=self.record("completed")
+        old=self.reconcile(legacy)["review_digest"]
+        self.journal.upgrade(target_version=3)
+        self.assertEqual(self.reconcile(legacy)["review_digest"],old)
+        self.assertIsNone(self.reconcile(legacy)["startup_receipt"])
+        inspected=self.preflight()
+        run=self.journal.start(scope_digest(self.deployment,self.pins),before_start=lambda:
+            dict(preflight_digest=inspected["preflight_digest"],expected_preflight_digest=None,
+                 execution_as_of=inspected["execution_as_of"]))
+        self.journal.finish(run,status("failed"))
+        before=self.reconcile(run)
+        self.assertEqual(before["startup_receipt"]["preflight_digest"],inspected["preflight_digest"])
+        # Simulate a changed local receipt; no count or PostgreSQL evidence changes.
+        with sqlite3.connect(self.journal.path) as conn:
+            conn.execute("UPDATE workflow_startup_receipts SET expected_preflight_digest=preflight_digest WHERE run_id=?",
+                         (run,))
+        changed=self.reconcile(run)
+        self.assertNotEqual(before["review_digest"],changed["review_digest"])
+        with self.assertRaises(RuntimeError):
+            self.review_ack(run,before["review_digest"])
+        self.review_ack(run,changed["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
