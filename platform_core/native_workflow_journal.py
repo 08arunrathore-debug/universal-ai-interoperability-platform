@@ -173,6 +173,24 @@ class NativeWorkflowJournal:
             records.append(record)
         return dict(runs=records,pending_review=pending,authority="host_local_observation")
 
+    @contextmanager
+    def review(self,run_id,digest):
+        """Read one exact matching run under the cooperative local lock."""
+        if (type(run_id) is not str or not re.fullmatch(r"[a-f0-9]{32}",run_id)
+                or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",digest)):
+            raise ValueError("explicit run and scope fingerprint required")
+        fd=self._lock(self.path)
+        try:
+            with self._connection(read_only=True) as conn:
+                self._verify(conn)
+                row=conn.execute("""SELECT state,acknowledged_at FROM workflow_runs
+                    WHERE run_id=? AND scope_digest=?""",(run_id,digest)).fetchone()
+            if row is None:
+                raise RuntimeError("matching journal observation unavailable")
+            yield dict(state=row[0],acknowledged=row[1] is not None)
+        finally:
+            os.close(fd)
+
     def acknowledge(self,run_id,*,confirmed=False):
         """Attest external inspection, never change a historical outcome."""
         if confirmed is not True or type(run_id) is not str or not re.fullmatch(r"[a-f0-9]{32}",run_id):
