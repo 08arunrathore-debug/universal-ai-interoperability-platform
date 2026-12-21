@@ -142,6 +142,15 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             server,service=prepare(load_config(path))
         test.assertEqual(service.status()["steps_started"],0)
         test.assertEqual(NativeWorkflowJournal(history).snapshot()["runs"],[])
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["preflight","--config",path])
+            preflight=json.loads(output.getvalue())
+        test.assertTrue(preflight["preflight_passed"])
+        test.assertTrue(preflight["native_evidence_checked"])
+        test.assertEqual(preflight["assigned_claim_states"],{"completed":1})
+        test.assertFalse(preflight["run_started"])
+        test.assertEqual(NativeWorkflowJournal(history).snapshot()["runs"],[])
         test.assertEqual(server.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
         async with _serve(server,listener):
             context=ssl.create_default_context(cafile=str(root/"ca.pem"))
@@ -195,6 +204,14 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             history,saved["runs"][0]["scope_digest"]],check=True,timeout=15)
         interrupted=NativeWorkflowJournal(history).snapshot()
         test.assertEqual(interrupted["pending_review"],1)
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            with test.assertRaises(SystemExit) as blocked:
+                main(["preflight","--config",path])
+            test.assertEqual(blocked.exception.code,2)
+            preflight=json.loads(output.getvalue())
+        test.assertEqual(preflight["blockers"],["pending_journal_review"])
+        test.assertFalse(preflight["native_evidence_checked"])
         run=interrupted["runs"][0]["run_id"]
         test.assertEqual(interrupted["runs"][0]["state"],"started")
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
@@ -214,4 +231,10 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(receipt["receipt"]["review_digest"],reviewed["review_digest"])
         test.assertFalse(receipt["dispatch_enabled"])
         test.assertEqual(after["runs"][1],saved["runs"][0])
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["preflight","--config",path])
+            preflight=json.loads(output.getvalue())
+        test.assertTrue(preflight["preflight_passed"])
+        test.assertEqual(NativeWorkflowJournal(history).snapshot(),after)
     print("Recovered v19 private workflow launcher: real TLS, pinned completion, review receipt and no replay verified")
