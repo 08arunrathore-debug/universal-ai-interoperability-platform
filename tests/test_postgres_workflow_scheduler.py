@@ -248,3 +248,99 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
         recovered=scheduler.worker_step(self.w,"p",graph["workflow_id"],expected_digest=graph["content_hash"])
         self.assertEqual(recovered["state"],"inspection_required")
+
+    def independent_cohort_member(self):
+        other=self.intents.submit(self.a,"p","agent","Independent work","cohort-other",
+            ["text.generate"],[],max_tokens=32)
+        task=other["task_id"]
+        self.intents.decide(self.r,"p",task,True,expected_revision=1,binding=other["binding"])
+        native=self.service.preview(self.r,"p",task,self.w.user_id)
+        admitted=self.service.approve(self.r,"p",task,self.w.user_id,binding=native["binding"],consent=True)
+        graph=self.registry.create(self.a,"p",{task:[]})
+        self.f.db.execute("INSERT INTO uai_persistence.execution_outbox VALUES (?,?,?,?,?,?)",
+            ("t","p","cohort-event",task,"execution.admitted",self.clock.timestamp()))
+        cohort=((self.workflow,self.digest),(graph["workflow_id"],graph["content_hash"]))
+        return task,admitted,graph,cohort
+
+    def test_cohort_inspects_other_graph_before_polling_current_graph(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        task,admitted,other,cohort=self.independent_cohort_member()
+        claim=self.service.claim(self.w,"p",task,binding=admitted["binding"])
+        with patch.object(scheduler._outbox,"admission_event") as event:
+            report=scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+            event.assert_not_called()
+        self.assertEqual(report["state"],"inspection_required")
+        self.assertEqual(report["workflow_id"],other["workflow_id"])
+        self.assertEqual(report["content_hash"],other["content_hash"])
+        self.assertEqual(report["claim"]["claim_id"],claim["claim_id"])
+        self.assertEqual(report["claim"]["task_id"],task)
+        self.assertNotIn("binding",str(report))
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
+
+    def test_cohort_rechecks_other_graph_after_admission_event_read(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        task,admitted,other,cohort=self.independent_cohort_member()
+        original=scheduler._outbox.admission_event
+        def race(actor,project,selected):
+            self.assertEqual(selected,self.child)
+            event=original(actor,project,selected)
+            self.service.claim(self.w,"p",task,binding=admitted["binding"])
+            return event
+        with patch.object(scheduler._outbox,"admission_event",side_effect=race):
+            with self.assertRaises(Conflict):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
+            (self.child,)).fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.outbox_receipts").fetchone()[0],0)
+        recovered=scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+        self.assertEqual(recovered["workflow_id"],other["workflow_id"])
+        self.assertEqual(recovered["state"],"inspection_required")
+
+    def test_cohort_closure_and_invalid_pin_fail_closed(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        _,_,other,cohort=self.independent_cohort_member()
+        with patch.object(scheduler._outbox,"admission_event") as event:
+            with self.assertRaises(IntegrityError):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,
+                    _cohort=(cohort[0],(other["workflow_id"],"sha256:"+"0"*64)))
+            self.registry.close(self.a,"p",other["workflow_id"],
+                expected_digest=other["content_hash"],consent=True)
+            with self.assertRaises(Conflict):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+            for invalid in ((),[cohort[0]],(cohort[1],),(cohort[0],cohort[0])):
+                with self.assertRaises(ValueError):
+                    scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=invalid)
+            event.assert_not_called()
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_cohort_revalidates_closure_in_final_claim_transaction(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        _,_,other,cohort=self.independent_cohort_member()
+        original=scheduler._outbox.admission_event
+        def close_other(*args):
+            event=original(*args)
+            self.registry.close(self.a,"p",other["workflow_id"],expected_digest=other["content_hash"],consent=True)
+            return event
+        with patch.object(scheduler._outbox,"admission_event",side_effect=close_other):
+            with self.assertRaises(Conflict):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_cohort_allows_one_claim_then_blocks_other_pin(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        other_task,_,other,cohort=self.independent_cohort_member()
+        result=scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+        self.assertEqual(result["state"],"claim_acquired")
+        self.assertEqual(result["claim"]["task_id"],self.child)
+        next_result=scheduler.worker_step(self.w,"p",other["workflow_id"],
+            expected_digest=other["content_hash"],_cohort=cohort)
+        self.assertEqual(next_result["state"],"inspection_required")
+        self.assertEqual(next_result["workflow_id"],self.workflow)
+        self.assertEqual(next_result["claim"]["claim_id"],result["claim"]["claim_id"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
+            (other_task,)).fetchone()[0],0)

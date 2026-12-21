@@ -13,8 +13,9 @@ class PostgresWorkflowSupervisor:
     """One serial run for an explicit workload/project, with no dispatch authority.
 
     The first new claim or inspection barrier ends the entire invocation.
-    Workflow-level database guards remain authoritative; this is not a global
-    concurrency fence across other supervisor instances or independent APIs.
+    The complete ordered cohort is checked by the native scheduler before
+    every step and rechecked in claim transactions. This is not a global fence
+    across different pin sets or independent APIs.
     """
 
     def __init__(self,scheduler,pins,*,max_rounds=60,interval_seconds=1.0):
@@ -31,6 +32,7 @@ class PostgresWorkflowSupervisor:
                 or not math.isfinite(interval_seconds) or not 0.1<=interval_seconds<=60):
             raise ValueError("bounded supervision configuration required")
         self.scheduler,self.pins=scheduler,tuple(pins)
+        self._cohort=tuple((p.workflow_id,p.expected_digest) for p in self.pins)
         self.max_rounds,self.interval_seconds=max_rounds,interval_seconds
         self._lock=Lock()
         self._state="ready"
@@ -48,13 +50,15 @@ class PostgresWorkflowSupervisor:
                         outcomes=dict(self._counts),errors=self._errors,in_flight=self._in_flight,
                         dispatch_enabled=False)
 
-    @staticmethod
-    def _report_step(pin,outcome):
-        if (type(outcome) is not dict or outcome.get("workflow_id")!=pin.workflow_id
-                or outcome.get("content_hash")!=pin.expected_digest
-                or outcome.get("dispatch_enabled") is not False or outcome.get("state") not in _STEPS):
+    def _report_step(self,pin,outcome):
+        if (type(outcome) is not dict or outcome.get("dispatch_enabled") is not False
+                or outcome.get("state") not in _STEPS):
             raise ValueError("unexpected native worker response")
         state,claim=outcome["state"],outcome.get("claim")
+        identity=(outcome.get("workflow_id"),outcome.get("content_hash"))
+        allowed=self._cohort if state=="inspection_required" else ((pin.workflow_id,pin.expected_digest),)
+        if identity not in allowed:
+            raise ValueError("unexpected native worker response")
         if state in ("idle","completed"):
             if claim is not None:
                 raise ValueError("unexpected claim metadata")
@@ -67,8 +71,8 @@ class PostgresWorkflowSupervisor:
             for key in keys:
                 _identifier(claim[key],key)
             claim={key:claim[key] for key in keys}
-        return dict(state=state,workflow_id=pin.workflow_id,
-                    content_hash=pin.expected_digest,claim=claim,dispatch_enabled=False)
+        return dict(state=state,workflow_id=identity[0],
+                    content_hash=identity[1],claim=claim,dispatch_enabled=False)
 
     def _finish(self,state,attention=None):
         with self._lock:
@@ -102,8 +106,11 @@ class PostgresWorkflowSupervisor:
                     with self._lock:
                         self._started+=1
                         self._in_flight=True
+                    # Completed pins remain in the cohort because current native
+                    # state/authorization may have changed since an earlier step.
+                    options={"_cohort":self._cohort} if len(self._cohort)>1 else {}
                     outcome=self._report_step(pin,self.scheduler.worker_step(
-                        pin.principal,pin.project,pin.workflow_id,expected_digest=pin.expected_digest))
+                        pin.principal,pin.project,pin.workflow_id,expected_digest=pin.expected_digest,**options))
                     state=outcome["state"]
                     with self._lock:
                         self._counts[state]+=1
