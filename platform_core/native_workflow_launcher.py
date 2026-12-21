@@ -161,6 +161,8 @@ def main(argv=None):
     for command in ("init-history","upgrade-history","history","acknowledge"):
         sub=commands.add_parser(command)
         sub.add_argument("--journal",required=True)
+        if command=="upgrade-history":
+            sub.add_argument("--target-version",type=int,choices=(2,3),default=2)
         if command=="acknowledge":
             sub.add_argument("--run-id",required=True)
             sub.add_argument("--confirm-inspected",action="store_true",required=True)
@@ -171,7 +173,7 @@ def main(argv=None):
             print("native workflow history initialized",flush=True)
             return
         if args.command=="upgrade-history":
-            NativeWorkflowJournal(args.journal).upgrade()
+            NativeWorkflowJournal(args.journal).upgrade(target_version=args.target_version)
             print("native workflow history upgraded",flush=True)
             return
         if args.command=="history":

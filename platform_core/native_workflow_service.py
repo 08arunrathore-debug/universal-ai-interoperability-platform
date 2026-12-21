@@ -102,6 +102,9 @@ class NativeWorkflowService:
             observed=evidence.get("preflight_digest")
             if type(observed) is not str or not hmac.compare_digest(observed,self._expected_preflight_digest):
                 raise DeploymentError("native workflow startup evidence changed; inspect again")
+        return dict(preflight_digest=evidence.get("preflight_digest"),
+                    expected_preflight_digest=self._expected_preflight_digest,
+                    execution_as_of=evidence.get("execution_as_of"))
 
     def _run(self):
         try:

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from platform_core.native_workflow_journal import NativeWorkflowJournal
 
@@ -148,3 +149,82 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(old,new)
         with self.assertRaises(RuntimeError):
             self.journal.upgrade()
+
+    def test_v3_upgrade_preserves_old_history_and_review_receipts(self):
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,status("failed"))
+        with self.journal.review(run,"a"*64):
+            self.journal._commit_review(run,"a"*64,"failed","c"*64,"2026-01-01T00:00:00+00:00")
+        before=self.journal.snapshot()
+        self.journal.upgrade(target_version=3)
+        after=self.journal.snapshot()
+        self.assertIsNone(after["runs"][0].pop("startup_receipt"))
+        self.assertEqual(before,after)
+        with self.assertRaises(RuntimeError):
+            self.journal.upgrade(target_version=3)
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,status())
+        self.assertIsNone(self.journal.snapshot()["runs"][0]["startup_receipt"])
+
+    @staticmethod
+    def startup_evidence(expected=None):
+        return dict(preflight_digest="c"*64,expected_preflight_digest=expected,
+                    execution_as_of="2026-01-01T00:00:00+00:00")
+
+    def test_v3_observation_commits_with_start_and_survives_terminal(self):
+        self.journal.upgrade(target_version=3)
+        other=NativeWorkflowJournal(self.path)
+        def inspect():
+            self.assertEqual(other.snapshot()["runs"],[])
+            with self.assertRaises(BlockingIOError):
+                other.start("b"*64)
+            return self.startup_evidence("c"*64)
+        run=self.journal.start("a"*64,before_start=inspect)
+        started=other.snapshot()["runs"][0]
+        self.assertEqual(started["state"],"started")
+        receipt=dict(run_id=run,scope_digest="a"*64,**self.startup_evidence("c"*64))
+        self.assertEqual(started["startup_receipt"],receipt)
+        self.journal.finish(run,status("failed"))
+        with other.review(run,"a"*64) as record:
+            self.assertEqual(record["startup_receipt"],receipt)
+        self.assertEqual(other.snapshot()["runs"][0]["startup_receipt"],receipt)
+
+    def test_v3_receipt_failure_and_invalid_evidence_leave_no_start(self):
+        self.journal.upgrade(target_version=3)
+        for invalid in (None,{},self.startup_evidence("b"*64),
+                        {**self.startup_evidence(),"execution_as_of":"private text"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.journal.start("a"*64,before_start=lambda:invalid)
+            self.assertEqual(self.journal.snapshot()["runs"],[])
+        with patch.object(self.journal,"_insert_startup_receipt",side_effect=sqlite3.IntegrityError("fixture")), \
+                self.assertRaises(sqlite3.IntegrityError):
+            self.journal.start("a"*64,before_start=self.startup_evidence)
+        self.assertEqual(self.journal.snapshot()["runs"],[])
+        self.journal.finish(self.journal.start("a"*64,before_start=self.startup_evidence),status())
+        self.assertIsNone(self.journal.snapshot()["runs"][0]["startup_receipt"]["expected_preflight_digest"])
+
+    def test_v3_abrupt_exit_retains_receipt_and_pending_review(self):
+        self.journal.upgrade(target_version=3)
+        result=subprocess.run([sys.executable,"-c",
+            "import sys,os,json; from platform_core.native_workflow_journal import NativeWorkflowJournal; "
+            "NativeWorkflowJournal(sys.argv[1]).start('a'*64,before_start=lambda:json.loads(sys.argv[2])); os._exit(0)",
+            str(self.path),json.dumps(self.startup_evidence("c"*64))],capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        snapshot=NativeWorkflowJournal(self.path).snapshot()
+        self.assertEqual(snapshot["pending_review"],1)
+        self.assertEqual(snapshot["runs"][0]["state"],"started")
+        self.assertEqual(snapshot["runs"][0]["startup_receipt"]["preflight_digest"],"c"*64)
+
+    def test_upgrade_refuses_skipping_v1_and_active_run(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DROP TABLE workflow_review_receipts")
+            conn.execute("PRAGMA user_version=1")
+        with self.assertRaises(RuntimeError):
+            self.journal.upgrade(target_version=3)
+        self.journal.upgrade()
+        run=self.journal.start("a"*64)
+        try:
+            with self.assertRaises(BlockingIOError):
+                NativeWorkflowJournal(self.path).upgrade(target_version=3)
+        finally:
+            self.journal.finish(run,status())

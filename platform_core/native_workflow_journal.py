@@ -22,6 +22,14 @@ _RECEIPT_SQL="""CREATE TABLE workflow_review_receipts (
     execution_as_of TEXT NOT NULL, acknowledged_at TEXT NOT NULL
 )"""
 
+_STARTUP_COLUMNS="run_id,scope_digest,preflight_digest,expected_preflight_digest,execution_as_of"
+_STARTUP_SQL="""CREATE TABLE workflow_startup_receipts (
+    run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
+    scope_digest TEXT NOT NULL, preflight_digest TEXT NOT NULL,
+    expected_preflight_digest TEXT, execution_as_of TEXT NOT NULL,
+    CHECK(expected_preflight_digest IS NULL OR expected_preflight_digest=preflight_digest)
+)"""
+
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
@@ -110,31 +118,79 @@ class NativeWorkflowJournal:
     @staticmethod
     def _verify(conn):
         version=conn.execute("PRAGMA user_version").fetchone()
-        if version not in ((1,),(2,)):
+        if version not in ((1,),(2,),(3,)):
             raise RuntimeError("workflow journal inventory unavailable")
         expected={("workflow_runs","table")}
-        if version==(2,):
+        if version[0]>=2:
             expected.add(("workflow_review_receipts","table"))
+        if version==(3,):
+            expected.add(("workflow_startup_receipts","table"))
         if (conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
                 or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())!=expected
                 or tuple(row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)"))!=tuple(_COLUMNS.split(","))
-                or (version==(2,) and tuple(row[1] for row in conn.execute(
-                    "PRAGMA table_info(workflow_review_receipts)"))!=tuple(_RECEIPT_COLUMNS.split(",")))):
+                or (version[0]>=2 and tuple(row[1] for row in conn.execute(
+                    "PRAGMA table_info(workflow_review_receipts)"))!=tuple(_RECEIPT_COLUMNS.split(",")))
+                or (version==(3,) and tuple(row[1] for row in conn.execute(
+                    "PRAGMA table_info(workflow_startup_receipts)"))!=tuple(_STARTUP_COLUMNS.split(",")))):
             raise RuntimeError("workflow journal inventory unavailable")
         return version[0]
 
-    def upgrade(self):
-        """Explicit locked local v1-to-v2 upgrade; preserve all old observations."""
+    def upgrade(self,*,target_version=2):
+        """Explicit locked one-version upgrade; preserve all old observations."""
+        if type(target_version) is not int or target_version not in (2,3):
+            raise ValueError("explicit supported journal upgrade target required")
         fd=self._lock(self.path)
         try:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if self._verify(conn)!=1:
-                    raise RuntimeError("version-one journal required")
-                conn.execute(_RECEIPT_SQL)
-                conn.execute("PRAGMA user_version=2")
+                if self._verify(conn)!=target_version-1:
+                    raise RuntimeError("previous journal version required")
+                if target_version==2:
+                    conn.execute(_RECEIPT_SQL)
+                    conn.execute("PRAGMA user_version=2")
+                else:
+                    conn.execute(_STARTUP_SQL)
+                    conn.execute("PRAGMA user_version=3")
         finally:
             os.close(fd)
+
+    @staticmethod
+    def _startup_fields(evidence):
+        """Allow only a bounded observed digest, optional expected digest and clock."""
+        if type(evidence) is not dict or set(evidence)!={"preflight_digest","expected_preflight_digest","execution_as_of"}:
+            raise ValueError("valid startup observation required")
+        observed=evidence["preflight_digest"]
+        expected=evidence["expected_preflight_digest"]
+        as_of=evidence["execution_as_of"]
+        if (type(observed) is not str or not re.fullmatch(r"[a-f0-9]{64}",observed)
+                or (expected is not None and (type(expected) is not str or expected!=observed))
+                or type(as_of) is not str or len(as_of)>64):
+            raise ValueError("valid startup observation required")
+        try:
+            stamp=datetime.fromisoformat(as_of)
+            if stamp.utcoffset() is None or stamp.isoformat()!=as_of:
+                raise ValueError()
+        except (ValueError,OverflowError):
+            raise ValueError("valid startup observation timestamp required") from None
+        return observed,expected,as_of
+
+    @staticmethod
+    def _insert_startup_receipt(conn,run_id,digest,fields):
+        conn.execute("INSERT INTO workflow_startup_receipts VALUES (?,?,?,?,?)",
+                     (run_id,digest,*fields))
+
+    @classmethod
+    def _read_startup_receipt(cls,conn,run_id,digest):
+        row=conn.execute("SELECT "+_STARTUP_COLUMNS+
+            " FROM workflow_startup_receipts WHERE run_id=?",(run_id,)).fetchone()
+        if row is None:
+            return None
+        receipt=dict(zip(_STARTUP_COLUMNS.split(","),row))
+        if receipt["scope_digest"]!=digest:
+            raise RuntimeError("startup receipt scope mismatch")
+        cls._startup_fields({k:receipt[k] for k in
+                            ("preflight_digest","expected_preflight_digest","execution_as_of")})
+        return receipt
 
     def start(self,digest,*,before_start=None):
         """Optionally inspect startup gates under the same cooperative run lock."""
@@ -144,21 +200,29 @@ class NativeWorkflowJournal:
             raise ValueError("valid unused journal and scope fingerprint required")
         fd=self._lock(self.path)
         try:
+            fields=None
+            inspected_version=None
             if before_start is not None:
                 # Do not hold a SQLite write transaction during native inspection.
                 with self._connection(read_only=True) as conn:
-                    self._verify(conn)
+                    inspected_version=self._verify(conn)
                     if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
                         raise RuntimeError("prior run requires operator inspection")
-                before_start()
+                observed=before_start()
+                if inspected_version==3:
+                    fields=self._startup_fields(observed)
             run_id=uuid4().hex
             with self._connection() as conn:
-                self._verify(conn)
                 conn.execute("BEGIN IMMEDIATE")
+                version=self._verify(conn)
+                if inspected_version is not None and version!=inspected_version:
+                    raise RuntimeError("journal inventory changed during startup")
                 if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
                     raise RuntimeError("prior run requires operator inspection")
                 conn.execute("""INSERT INTO workflow_runs(run_id,scope_digest,started_at,state)
                     VALUES (?,?,?,'started')""",(run_id,digest,_now()))
+                if fields is not None:
+                    self._insert_startup_receipt(conn,run_id,digest,fields)
             self._fd,self._run_id=fd,run_id
             return run_id
         except BaseException:
@@ -207,10 +271,12 @@ class NativeWorkflowJournal:
             for row in rows:
                 record=dict(zip(_COLUMNS.split(","),row))
                 record["counters"]=json.loads(record["counters"]) if record["counters"] is not None else None
-                if version==2:
+                if version>=2:
                     receipt=conn.execute("SELECT "+_RECEIPT_COLUMNS+
                         " FROM workflow_review_receipts WHERE run_id=?",(record["run_id"],)).fetchone()
                     record["review_receipt"]=dict(zip(_RECEIPT_COLUMNS.split(","),receipt)) if receipt else None
+                if version==3:
+                    record["startup_receipt"]=self._read_startup_receipt(conn,record["run_id"],record["scope_digest"])
                 records.append(record)
         return dict(runs=records,pending_review=pending,authority="host_local_observation")
 
@@ -236,12 +302,16 @@ class NativeWorkflowJournal:
         fd=self._lock(self.path)
         try:
             with self._connection(read_only=True) as conn:
+                conn.execute("BEGIN")
                 version=self._verify(conn)
                 row=conn.execute("""SELECT state,acknowledged_at FROM workflow_runs
                     WHERE run_id=? AND scope_digest=?""",(run_id,digest)).fetchone()
-            if row is None:
-                raise RuntimeError("matching journal observation unavailable")
-            yield dict(state=row[0],acknowledged=row[1] is not None,version=version)
+                if row is None:
+                    raise RuntimeError("matching journal observation unavailable")
+                recorded=dict(state=row[0],acknowledged=row[1] is not None,version=version)
+                if version==3:
+                    recorded["startup_receipt"]=self._read_startup_receipt(conn,run_id,digest)
+            yield recorded
         finally:
             os.close(fd)
 
@@ -253,7 +323,7 @@ class NativeWorkflowJournal:
         stamp=_now()
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if self._verify(conn)!=2:
+            if self._verify(conn)<2:
                 raise RuntimeError("upgrade journal before recording review receipts")
             result=conn.execute("UPDATE workflow_runs SET acknowledged_at=? WHERE run_id=? AND scope_digest=? AND state=? AND "+_PENDING,
                                 (stamp,run_id,digest,state))
