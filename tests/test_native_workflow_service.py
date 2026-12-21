@@ -279,3 +279,36 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.json()["journal_status"],"unconfirmed")
                     self.assertEqual((await client.get("/readyz")).status_code,503)
         self.assertEqual(NativeWorkflowJournal(journal.path).snapshot()["pending_review"],1)
+
+    async def test_expected_preflight_digest_mismatch_blocks_even_clear_gates(self):
+        for evidence in ({},{"preflight_digest":"b"*64}):
+            with self.subTest(evidence=evidence):
+                journal,_=self.journal_service(strict=True)
+                service=NativeWorkflowService(self.deployment,[self.pin],journal=journal,
+                    require_operational_preflight=True,expected_preflight_digest="a"*64)
+                app=service.create_app()
+                before=journal.path.read_bytes()
+                with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                        patch("platform_core.native_workflow_service._native_preflight",return_value=(evidence,[])), \
+                        patch.object(service._supervisor.scheduler,"worker_step") as step:
+                    with self.assertRaises(DeploymentError):
+                        async with app.router.lifespan_context(app):
+                            self.fail("stale evidence must not start")
+                    step.assert_not_called()
+                self.assertEqual(journal.path.read_bytes(),before)
+                with journal.preflight() as state:
+                    self.assertEqual(state["pending_review"],0)
+
+    async def test_expected_preflight_digest_matches_before_poll(self):
+        journal,_=self.journal_service(strict=True)
+        service=NativeWorkflowService(self.deployment,[self.pin],journal=journal,
+            require_operational_preflight=True,expected_preflight_digest="a"*64)
+        app=service.create_app()
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch("platform_core.native_workflow_service._native_preflight",
+                      return_value=({"preflight_digest":"a"*64},[])), \
+                patch.object(service._supervisor.scheduler,"worker_step",return_value=self.result("completed")) as step:
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+            step.assert_called_once()
+        self.assertEqual(journal.snapshot()["runs"][0]["state"],"completed")

@@ -101,12 +101,16 @@ def preflight_workflow_scope(deployment,pins,journal):
 
 def _native_preflight(deployment,pins):
     """Shared native observation; caller is responsible for the local journal lock."""
-    evidence,_,_,_=_collect(deployment,pins,inspect_barriers=True)
+    evidence,graphs,tasks,events=_collect(deployment,pins,inspect_barriers=True)
     blockers=[]
     if any(item["scheduling_closed"] for item in evidence["workflows"]):
         blockers.append("workflow_scheduling_closed")
     if evidence["inspection_required_workflows"]:
         blockers.append("native_claim_inspection_required")
+    # Bind exact observations, not volatile observation timestamps or raw identifiers.
+    evidence["preflight_digest"]=hashlib.sha256(json.dumps([
+        "native-workflow-preflight-v1",scope_digest(deployment,pins),graphs,tasks,events,blockers],
+        sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
     return evidence,blockers
 
 

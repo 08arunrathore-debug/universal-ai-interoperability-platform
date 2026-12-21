@@ -152,6 +152,11 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(preflight["assigned_claim_states"],{"completed":1})
         test.assertFalse(preflight["run_started"])
         test.assertEqual(NativeWorkflowJournal(history).snapshot()["runs"],[])
+        test.assertRegex(preflight["preflight_digest"],r"^[a-f0-9]{64}$")
+        obj["expected_preflight_digest"]=preflight["preflight_digest"]
+        private("workflow-launcher.json",json.dumps(obj))
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
+            server,service=prepare(load_config(path))
         test.assertEqual(server.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
         async with _serve(server,listener):
             context=ssl.create_default_context(cafile=str(root/"ca.pem"))
