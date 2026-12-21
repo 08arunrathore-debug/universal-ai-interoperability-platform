@@ -108,3 +108,16 @@ python -m platform_core.native_workflow_launcher acknowledge-reviewed --config /
 The command revalidates runtime authorization and scope, and re-observes evidence under the local journal lock. If the evidence changed, access fails, or an assigned claim is still claimed, started or expired, it refuses to acknowledge. An unknown terminal outcome still requires independent human assessment and is not permission to retry. A receipt and the acknowledgement timestamp commit together in SQLite; failure does not clear the pending review. The prior outcome is unchanged. History shows the receipt for evidence-bound review and null for legacy manual acknowledgements in version 2. No provider or execution dispatch is called.
 
 The digest is a correlation fingerprint, not a signature, authenticated operator identity, historical attribution or global database fence. The execution and outbox snapshots remain separate; other authorized activity may change the database after inspection. A review receipt attests matching observed evidence and explicit operator consent, not proof of success or permission to replay. No new PostgreSQL grants, migrations, or production activation are required.
+
+
+## Read-only operational launch preflight
+
+For a journal-backed configuration, before an independently authorized start:
+
+```sh
+python -m platform_core.native_workflow_launcher preflight --config /private/workflow.json
+```
+
+Unlike the existing transport/configuration `check`, this command inspects the exact pinned native graph, task visibility, worker eligibility, runtime roles and recovery fences. It checks the certificate and requires an initialized private journal. The cooperative journal lock is held throughout; an active journal fails, and a pending review returns a blocked report before connecting to PostgreSQL. Otherwise it reads the same authorized execution and immutable admission notification evidence as reconciliation, and checks the existing native worker inspection barrier for every pin. Closed graphs and assigned claims requiring inspection return explicit aggregate blockers and a nonzero exit. A missing notification, invalid pin or revoked access fails closed without a partial success report.
+
+The JSON report contains counts and fixed blocker codes, not task or claim identities. A passing preflight means these particular gates were clear at observation time, not that a task is currently ready, an execution grant exists, or a launch is authorized. It does not reserve the journal, bind a listener, poll, consume outbox events, start a claim, or change any record. Native authorization, claim fencing and local start checks remain authoritative during every actual invocation. Separate read-only execution/outbox snapshots and cooperating host-local locking are not a global transaction or cross-host lock. No production activation or new database grants are needed.

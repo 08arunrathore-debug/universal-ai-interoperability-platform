@@ -1,8 +1,10 @@
 """Opt-in host-local aggregate readiness probe counters, durable across restarts."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
 import stat
+from threading import Lock
 
 _OUTCOMES=("passed","failed","timed_out")
 
@@ -12,6 +14,7 @@ class NativeReadinessMetrics:
 
     def __init__(self,path):
         self.path=Path(path)
+        self._access=Lock()
         if not self.path.is_absolute() or not self.path.parent.is_dir():
             raise ValueError("absolute metrics path in a trusted existing directory required")
         try:
@@ -40,16 +43,30 @@ class NativeReadinessMetrics:
         return sqlite3.connect(self.path.as_uri()+"?mode=rw",uri=True,timeout=1.0,
                                factory=_ClosingConnection)
 
+    @contextmanager
+    def _serialized_connection(self):
+        # Competing threads using the same store should not compete for
+        # SQLite's writer lock. Bound the wait and retain SQLite's busy
+        # timeout for independently opened stores/processes. Never retry
+        # a transaction whose commit status may be uncertain.
+        if not self._access.acquire(timeout=1.0):
+            raise TimeoutError("metrics store access timed out")
+        try:
+            with self._connection() as conn:
+                yield conn
+        finally:
+            self._access.release()
+
     def record(self,outcome):
         if outcome not in _OUTCOMES:
             raise ValueError("fixed probe outcome required")
-        with self._connection() as conn:
+        with self._serialized_connection() as conn:
             result=conn.execute("UPDATE readiness_counts SET count=count+1 WHERE outcome=?",(outcome,))
             if result.rowcount!=1:
                 raise RuntimeError("metrics inventory unavailable")
 
     def snapshot(self):
-        with self._connection() as conn:
+        with self._serialized_connection() as conn:
             rows=conn.execute("SELECT outcome,count FROM readiness_counts").fetchall()
         counts=dict(rows)
         if set(counts)!=set(_OUTCOMES) or any(type(n) is not int or n<0 for n in counts.values()):

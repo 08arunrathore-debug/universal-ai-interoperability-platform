@@ -84,7 +84,44 @@ def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review
                     historical_outcome_changed=False,dispatch_enabled=False)
 
 
+def preflight_workflow_scope(deployment,pins,journal):
+    """Inspect current operational gates without reserving a run or claiming work."""
+    pins,_=_scope(deployment,pins,journal)
+    with journal.preflight() as history:
+        report=dict(journal_version=history["version"],pending_review=history["pending_review"],
+                    authority="current_observation_not_launch_authorization",
+                    dispatch_enabled=False,run_started=False)
+        if history["pending_review"]:
+            return dict(report,preflight_passed=False,blockers=["pending_journal_review"],
+                        native_evidence_checked=False)
+        evidence,_,_,_=_collect(deployment,pins,inspect_barriers=True)
+        blockers=[]
+        if any(item["scheduling_closed"] for item in evidence["workflows"]):
+            blockers.append("workflow_scheduling_closed")
+        if evidence["inspection_required_workflows"]:
+            blockers.append("native_claim_inspection_required")
+        return dict(report,**evidence,preflight_passed=not blockers,blockers=blockers,
+                    native_evidence_checked=True)
+
+
 def _observe(deployment,pins,run_id,digest,recorded):
+    evidence,graph_evidence,task_evidence,events=_collect(deployment,pins)
+    completed=all(graph["completed"] for graph in evidence["workflows"])
+    local=recorded["state"]
+    comparison=("completion_observed" if completed else "completion_not_observed") if local=="completed" else (
+        ("assigned_claim_observed" if evidence["assigned_claim_states"] else "assigned_claim_not_observed")
+        if local in ("claim_acquired","inspection_required") else "current_evidence_only")
+    # Scope, record state and exact current native observations; omit volatile clock
+    # values so unchanged evidence can be reviewed by a separate invocation.
+    review_digest=hashlib.sha256(json.dumps(["native-workflow-review-v1",run_id,digest,local,
+        recorded["acknowledged"],graph_evidence,task_evidence,events],
+        sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+    return dict(run_id=run_id,review_digest=review_digest,journal_state=local,journal_acknowledged=recorded["acknowledged"],
+        comparison=comparison,**evidence,authority="current_native_records_not_run_attribution",
+        operator_review_required=True,dispatch_enabled=False,acknowledgement_performed=False)
+
+
+def _collect(deployment,pins,*,inspect_barriers=False):
     actor,project=pins[0].principal,pins[0].project
     deployment.verify_runtime()
     execution=_ServiceDatabase(deployment.runtime_database("execution"),actor)
@@ -95,6 +132,7 @@ def _observe(deployment,pins,run_id,digest,recorded):
     graph_evidence=[]
     assigned=set()
     claims=Counter()
+    barriers=0
     with PostgresContextStore(execution)._transaction(read_only=True) as conn:
         authorize_project(conn,actor,project,operation="task.outbox.deliver")
         now=_clock(conn)
@@ -102,6 +140,8 @@ def _observe(deployment,pins,run_id,digest,recorded):
         for index,pin in enumerate(pins,1):
             graph=PostgresWorkflowScheduler._graph(conn,actor,project,pin.workflow_id,pin.expected_digest,
                 operation="task.execution.claim",subject="service",allow_closed=True)
+            if inspect_barriers and PostgresWorkflowScheduler._worker_barrier(conn,actor,project,graph) is not None:
+                barriers+=1
             graph_evidence.append([pin.workflow_id,graph["scheduling_closed"],graph["tasks"]])
             counts=Counter(node["status"] for node in graph["tasks"])
             graphs.append(dict(pin_index=index,task_count=len(graph["tasks"]),
@@ -130,20 +170,10 @@ def _observe(deployment,pins,run_id,digest,recorded):
         checked=len(events)
         if checked!=len(assigned):
             raise IntegrityError("admission notification inventory mismatch")
-    completed=all(graph["completed"] for graph in graphs)
-    local=recorded["state"]
-    comparison=("completion_observed" if completed else "completion_not_observed") if local=="completed" else (
-        ("assigned_claim_observed" if claims else "assigned_claim_not_observed")
-        if local in ("claim_acquired","inspection_required") else "current_evidence_only")
-    # Scope, record state and exact current native observations; omit volatile clock
-    # values so unchanged evidence can be reviewed by a separate invocation.
-    review_digest=hashlib.sha256(json.dumps(["native-workflow-review-v1",run_id,digest,local,
-        recorded["acknowledged"],graph_evidence,task_evidence,events],
-        sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
-    return dict(run_id=run_id,review_digest=review_digest,journal_state=local,journal_acknowledged=recorded["acknowledged"],
-        comparison=comparison,execution_as_of=as_of,workflows=graphs,unique_tasks=len(task_evidence),
+    evidence=dict(execution_as_of=as_of,workflows=graphs,unique_tasks=len(task_evidence),
         assigned_admissions=len(assigned),assigned_claim_states=dict(sorted(claims.items())),
         admission_notifications_verified=checked,
-        unresolved_assigned_claims=sum(claims[state] for state in ("claimed","started","expired","unknown")),
-        authority="current_native_records_not_run_attribution",operator_review_required=True,
-        dispatch_enabled=False,acknowledgement_performed=False)
+        unresolved_assigned_claims=sum(claims[state] for state in ("claimed","started","expired","unknown")))
+    if inspect_barriers:
+        evidence["inspection_required_workflows"]=barriers
+    return evidence,graph_evidence,task_evidence,events

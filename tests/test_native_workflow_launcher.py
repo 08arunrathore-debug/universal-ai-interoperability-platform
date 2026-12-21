@@ -204,3 +204,23 @@ class WorkflowLauncherTests(unittest.TestCase):
             self.assertEqual(acknowledge.call_args.kwargs,
                              {"expected_review_digest":"b"*64,"confirmed":True})
             self.assertEqual(json.loads(output.getvalue()),{"dispatch_enabled":False})
+
+    def test_operational_preflight_no_listener_and_blocked_exit(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        args=["preflight","--config",self.config()]
+        with patch.dict("os.environ",{},clear=True), \
+                patch("platform_core.native_workflow_launcher.prepare") as listener, \
+                patch("platform_core.native_workflow_launcher._check_server_certificate") as cert, \
+                patch("platform_core.native_workflow_launcher.preflight_workflow_scope",
+                      return_value={"preflight_passed":False,"blockers":["pending_journal_review"]}) as preflight, \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            with self.assertRaises(SystemExit) as failure:
+                main(args)
+            self.assertEqual(failure.exception.code,2)
+            listener.assert_not_called()
+            cert.assert_called_once()
+            preflight.assert_called_once()
+            self.assertEqual(json.loads(output.getvalue())["blockers"],["pending_journal_review"])
