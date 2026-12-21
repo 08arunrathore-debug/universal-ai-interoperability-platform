@@ -94,14 +94,20 @@ def preflight_workflow_scope(deployment,pins,journal):
         if history["pending_review"]:
             return dict(report,preflight_passed=False,blockers=["pending_journal_review"],
                         native_evidence_checked=False)
-        evidence,_,_,_=_collect(deployment,pins,inspect_barriers=True)
-        blockers=[]
-        if any(item["scheduling_closed"] for item in evidence["workflows"]):
-            blockers.append("workflow_scheduling_closed")
-        if evidence["inspection_required_workflows"]:
-            blockers.append("native_claim_inspection_required")
+        evidence,blockers=_native_preflight(deployment,pins)
         return dict(report,**evidence,preflight_passed=not blockers,blockers=blockers,
                     native_evidence_checked=True)
+
+
+def _native_preflight(deployment,pins):
+    """Shared native observation; caller is responsible for the local journal lock."""
+    evidence,_,_,_=_collect(deployment,pins,inspect_barriers=True)
+    blockers=[]
+    if any(item["scheduling_closed"] for item in evidence["workflows"]):
+        blockers.append("workflow_scheduling_closed")
+    if evidence["inspection_required_workflows"]:
+        blockers.append("native_claim_inspection_required")
+    return evidence,blockers
 
 
 def _observe(deployment,pins,run_id,digest,recorded):

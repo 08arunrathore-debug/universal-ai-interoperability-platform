@@ -59,6 +59,24 @@ class JournalTests(unittest.TestCase):
             reopened.acknowledge(run,confirmed=True)
         reopened.finish(reopened.start("b"*64),status())
 
+    def test_startup_inspection_holds_lock_and_denial_leaves_no_run(self):
+        other=NativeWorkflowJournal(self.path)
+        def blocked():
+            self.assertEqual(other.snapshot()["runs"],[])
+            with self.assertRaises(BlockingIOError):
+                other.start("b"*64)
+            raise RuntimeError("native gate blocked")
+        with self.assertRaisesRegex(RuntimeError,"native gate blocked"):
+            self.journal.start("a"*64,before_start=blocked)
+        self.assertEqual(other.snapshot()["runs"],[])
+        calls=[]
+        run=other.start("b"*64,before_start=lambda:calls.append("checked"))
+        self.assertEqual(calls,["checked"])
+        other.finish(run,status("failed"))
+        with self.assertRaises(RuntimeError):
+            self.journal.start("a"*64,before_start=lambda:calls.append("unexpected"))
+        self.assertEqual(calls,["checked"])
+
     def test_active_run_locked_until_terminal(self):
         run=self.journal.start("a"*64)
         try:

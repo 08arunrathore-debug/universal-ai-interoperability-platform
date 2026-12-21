@@ -64,6 +64,27 @@ class WorkflowLauncherTests(unittest.TestCase):
         with self.assertRaises(DeploymentError):
             load_config(self.config())
 
+    def test_strict_operational_preflight_requires_explicit_journal(self):
+        self.assertFalse(load_config(self.config()).require_operational_preflight)
+        self.obj["require_operational_preflight"]=True
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        self.assertTrue(load_config(self.config()).require_operational_preflight)
+        self.certificate()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}):
+            _,service=prepare(load_config(self.config()))
+        self.assertTrue(service._require_operational_preflight)
+        self.assertEqual(NativeWorkflowJournal(path).snapshot()["runs"],[])
+        for invalid in (1,"true",None):
+            self.obj["require_operational_preflight"]=invalid
+            with self.assertRaises(DeploymentError):
+                load_config(self.config())
+
     def test_no_ambient_or_extra_configuration(self):
         for name,value in (("bind","0.0.0.0"),("owner","owner"),("provider","remote"),("workers",2),
                            ("auto_restart",True)):

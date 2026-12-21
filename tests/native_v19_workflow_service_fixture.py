@@ -136,7 +136,8 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             "tenant":pin.principal.tenant_id,"worker":pin.principal.user_id,"project":pin.project,
             "workflows":[{"workflow_id":pin.workflow_id,"digest":pin.expected_digest}],
             "max_rounds":1,"interval_seconds":0.1,"monitor_interval":10,"probe_deadline":30,
-            "schema_version":19,"recovery_activation":digest,"history_file":history}
+            "schema_version":19,"recovery_activation":digest,"history_file":history,
+            "require_operational_preflight":True}
         path=private("workflow-launcher.json",json.dumps(obj))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
             server,service=prepare(load_config(path))

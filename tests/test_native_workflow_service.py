@@ -179,14 +179,55 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.get("/readyz")).status_code,503)
 
 
-    def journal_service(self):
+    def journal_service(self,*,strict=False):
         directory=tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path=Path(directory.name)/"history.sqlite"
         path.touch(mode=0o600)
         journal=NativeWorkflowJournal.initialize(path)
-        service=NativeWorkflowService(self.deployment,[self.pin],max_rounds=1,journal=journal)
+        service=NativeWorkflowService(self.deployment,[self.pin],max_rounds=1,journal=journal,
+                                      require_operational_preflight=strict)
         return journal,service
+
+    async def test_strict_startup_blocks_before_poll_or_journal_write(self):
+        for outcome in (({},["native_claim_inspection_required"]),RuntimeError("private evidence")):
+            with self.subTest(outcome=type(outcome).__name__):
+                journal,service=self.journal_service(strict=True)
+                app=service.create_app()
+                before=journal.path.read_bytes()
+                options={"side_effect":outcome} if isinstance(outcome,Exception) else {"return_value":outcome}
+                with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                        patch("platform_core.native_workflow_service._native_preflight",**options) as inspect, \
+                        patch.object(service._supervisor.scheduler,"worker_step") as step:
+                    with self.assertRaises(DeploymentError) as failure:
+                        async with app.router.lifespan_context(app):
+                            self.fail("blocked startup must not run")
+                    self.assertNotIn("private evidence",str(failure.exception))
+                    inspect.assert_called_once()
+                    step.assert_not_called()
+                self.assertEqual(journal.path.read_bytes(),before)
+                async with self.client(app) as client:
+                    self.assertEqual((await client.get("/readyz")).status_code,503)
+
+    async def test_strict_startup_inspects_before_record_and_polls_after_record(self):
+        journal,service=self.journal_service(strict=True)
+        app=service.create_app()
+        def inspect(*args):
+            self.assertEqual(journal.snapshot()["runs"],[])
+            with self.assertRaises(BlockingIOError):
+                NativeWorkflowJournal(journal.path).start("a"*64)
+            return {},[]
+        def step(*args,**kwargs):
+            self.assertEqual(journal.snapshot()["runs"][0]["state"],"started")
+            return self.result("completed")
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch("platform_core.native_workflow_service._native_preflight",side_effect=inspect) as gate, \
+                patch.object(service._supervisor.scheduler,"worker_step",side_effect=step) as worker:
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+            gate.assert_called_once()
+            worker.assert_called_once()
+        self.assertEqual(journal.snapshot()["runs"][0]["state"],"completed")
 
     async def test_journal_records_terminal_and_hides_private_metadata(self):
         journal,service=self.journal_service()
