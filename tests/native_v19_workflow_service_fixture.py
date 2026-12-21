@@ -110,6 +110,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
     from psycopg.conninfo import conninfo_to_dict
     from native_mcp_tls_fixture import _listener,_serve
     from platform_core.native_workflow_launcher import load_config,prepare
+    from platform_core.native_workflow_journal import NativeWorkflowJournal
 
     params=conninfo_to_dict(dsn)
     test.assertEqual(params["dbname"],"uai_ci_v19_fenced")
@@ -122,6 +123,8 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
     for name in ("execution","outbox"):
         target=conninfo_to_dict(role_dsns[name])
         specs[name]={"role":target["user"],"password_file":private("workflow-"+name+".secret",target["password"])}
+    history=private("workflow-history.sqlite","")
+    NativeWorkflowJournal.initialize(history)
     with _listener() as listener:
         port=listener.getsockname()[1]
         obj={"version":1,"port":port,"database":params["dbname"],"host":params["host"],
@@ -130,11 +133,12 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             "tenant":pin.principal.tenant_id,"worker":pin.principal.user_id,"project":pin.project,
             "workflows":[{"workflow_id":pin.workflow_id,"digest":pin.expected_digest}],
             "max_rounds":1,"interval_seconds":0.1,"monitor_interval":10,"probe_deadline":30,
-            "schema_version":19,"recovery_activation":digest}
+            "schema_version":19,"recovery_activation":digest,"history_file":history}
         path=private("workflow-launcher.json",json.dumps(obj))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
             server,service=prepare(load_config(path))
         test.assertEqual(service.status()["steps_started"],0)
+        test.assertEqual(NativeWorkflowJournal(history).snapshot()["runs"],[])
         test.assertEqual(server.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
         async with _serve(server,listener):
             context=ssl.create_default_context(cafile=str(root/"ca.pem"))
@@ -158,4 +162,12 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
                 test.assertEqual((await client.post("/ops/workflow-status")).status_code,503)
         test.assertIsNone(service.report()["attention"])
         test.assertEqual(service.report()["state"],"completed")
+        test.assertEqual(service.status()["journal_status"],"recorded")
+        saved=NativeWorkflowJournal(history).snapshot()
+        test.assertEqual(saved["pending_review"],0)
+        test.assertEqual(len(saved["runs"]),1)
+        test.assertEqual(saved["runs"][0]["state"],"completed")
+        test.assertEqual(saved["runs"][0]["counters"]["steps_finished"],1)
+        for private_value in (pin.workflow_id,pin.expected_digest,pin.principal.user_id,digest):
+            test.assertNotIn(private_value,str(saved))
     print("Recovered v19 private workflow launcher: real TLS status, pinned completion and no replay verified")

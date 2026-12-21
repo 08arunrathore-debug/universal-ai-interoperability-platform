@@ -57,3 +57,23 @@ Unknown fields, duplicate keys, nonprivate files, ambient PG* variables, and ext
 `check` validates configuration, certificate/key and actual runtime roles without starting the lifespan, binding a socket or polling a workflow. It is not proof of pin eligibility; the authorized database step checks the pin on `serve`. `serve` must only be invoked after independent owner inspection and workload authorization. Status remains available locally after terminal readiness closure until the operator stops the process. Do not configure automatic process restarts. Inspect durable task/claim/outbox records and resolve uncertain outcomes before a new invocation; a process exit or readiness failure is not permission to replay. The shutdown grace is 60 seconds for HTTP requests; the supervisor still drains its active step through ASGI lifespan, so external termination deadlines must account for database work. Localhost access is not identity authentication: keep the status listener private and restrict access through the host/network.
 
 The recovered v19 integration rehearsal starts this launcher on a disposable real loopback TLS listener after the existing independently authorized task completes. It checks the private status endpoint, terminal readiness, absence of private pin data and lack of another claim or provider call. No production service is started.
+
+## Optional durable host-local run journal
+
+The operator can select a separate, existing private file in the launcher JSON via `history_file` (absolute path, distinct from the configuration, credentials and certificates). Initialize an empty mode-0600 file in a mode-0700 operator-owned directory explicitly:
+
+```sh
+# Create the private empty file separately; never truncate an existing journal.
+python -m platform_core.native_workflow_launcher init-history --journal /private/workflow-history.sqlite
+python -m platform_core.native_workflow_launcher history --journal /private/workflow-history.sqlite
+```
+
+The check command only reads an initialized journal. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
+
+An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Only then explicitly attest review of the matching local run ID:
+
+```sh
+python -m platform_core.native_workflow_launcher acknowledge --journal /private/workflow-history.sqlite --run-id RUN_ID --confirm-inspected
+```
+
+Acknowledgement records the review time but does not change the previous state, certify success, release a claim, grant access or authorize dispatch. It neither retries nor resumes execution. The next run is independently configured and still subject to the normal database authorization fences. Never acknowledge a still-active process; never delete an unresolved journal to bypass review. A local advisory lock is not a global database concurrency fence and does not protect against other journal files, malicious local processes or noncooperating writers. Use a trusted local filesystem, maintain private backups and monitor disk usage; history returns at most the 100 most recent records without pruning. No new PostgreSQL grants, schema migrations or production activation are involved.
