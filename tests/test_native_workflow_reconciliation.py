@@ -1,0 +1,143 @@
+"""Current evidence only; SQL-shaped fence plus real local journal."""
+from datetime import timedelta
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from platform_core.context_store import AccessDenied, NotFound
+from platform_core.native_deployment import NativeDeployment, NativeEndpoint
+from platform_core.native_workflow_journal import NativeWorkflowJournal, scope_digest
+from platform_core.native_workflow_reconciliation import reconcile_workflow_run
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
+from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
+from platform_core.postgres_workflow_worker import WorkflowWorkerPin
+from test_native_workflow_journal import status
+from test_postgres_execution_attempts import AttemptFixture
+
+
+class ReconciliationTests(AttemptFixture,unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        contexts=PostgresDatabase(PostgresTarget("db","context"),lambda:None)
+        contexts.transaction=self.f.transaction
+        self.registry=PostgresWorkflowRegistry(contexts,self.database)
+        graph=self.registry.create(self.a,"p",{self.ident:[]})
+        self.pin=WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])
+        self.pins=[self.pin]
+        self.f.db.executescript("""CREATE TABLE uai_persistence.execution_outbox
+            (tenant_id,project_id,event_id,task_id,kind,created_at);
+            CREATE TABLE uai_persistence.outbox_leases(tenant_id,project_id,event_id);
+            CREATE TABLE uai_persistence.outbox_receipts(tenant_id,project_id,event_id);""")
+        self.f.db.execute("INSERT INTO uai_persistence.execution_outbox VALUES ('t','p','private-event',?,'execution.admitted',?)",
+                          (self.ident,self.clock.timestamp()-1))
+        self.deployment=NativeDeployment(NativeEndpoint("db.example"),
+            {name:PostgresDatabase(PostgresTarget("db",name),lambda:None) for name in ("execution","outbox")})
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path=Path(tmp.name)/"journal.sqlite"
+        path.touch(mode=0o600)
+        self.journal=NativeWorkflowJournal.initialize(path)
+        for name in ("platform_core.native_workflow_reconciliation._clock","platform_core.postgres_workflow_planner._clock"):
+            p=patch(name,side_effect=lambda conn:self.clock)
+            p.start()
+            self.addCleanup(p.stop)
+        p=patch("platform_core.postgres_execution_outbox._now",side_effect=lambda _:self.clock.timestamp())
+        p.start()
+        self.addCleanup(p.stop)
+        # SQL-shaped fixture; real TLS/role verification covered by hosted CI.
+        p=patch("platform_core.native_workflow_reconciliation._ServiceDatabase",return_value=self.database)
+        p.start()
+        self.addCleanup(p.stop)
+        p=patch.object(self.deployment,"verify_runtime",return_value={"verified":True})
+        self.verify=p.start()
+        self.addCleanup(p.stop)
+
+    def record(self,state="claim_acquired"):
+        run=self.journal.start(scope_digest(self.deployment,self.pins))
+        self.journal.finish(run,status(state))
+        return run
+
+    def reconcile(self,run,pins=None):
+        return reconcile_workflow_run(self.deployment,pins or self.pins,self.journal,run)
+
+    def test_claim_evidence_is_read_only_and_not_attributed(self):
+        run=self.record()
+        original=self.journal.path.read_bytes()
+        call_count=len(self.f.calls)
+        flags=len(self.f.flags)
+        report=self.reconcile(run)
+        self.assertEqual(report["comparison"],"assigned_claim_observed")
+        self.assertEqual(report["assigned_claim_states"],{"claimed":1})
+        self.assertEqual(report["admission_notifications_verified"],1)
+        self.assertEqual(report["unresolved_assigned_claims"],1)
+        self.assertTrue(report["operator_review_required"])
+        self.assertFalse(report["acknowledgement_performed"])
+        self.assertEqual(self.journal.path.read_bytes(),original)
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+        self.assertTrue(all(self.f.flags[flags:]))
+        self.assertTrue(all(sql.startswith("SELECT") or sql.startswith("SHOW")
+                            for sql,_ in self.f.calls[call_count:]))
+        for private in (self.ident,self.pin.workflow_id,self.pin.expected_digest,self.claim["claim_id"],"private-event"):
+            self.assertNotIn(private,str(report))
+
+    def test_completion_is_current_evidence_only(self):
+        run=self.record("completed")
+        self.assertEqual(self.reconcile(run)["comparison"],"completion_not_observed")
+        self.finish(self.start(),result="private answer")
+        report=self.reconcile(run)
+        self.assertEqual(report["comparison"],"completion_observed")
+        self.assertEqual(report["assigned_claim_states"],{"completed":1})
+        self.assertEqual(report["unresolved_assigned_claims"],0)
+        self.assertNotIn("private answer",str(report))
+
+    def test_cancelled_expired_claim_remains_visible_without_recovery(self):
+        run=self.record()
+        self.intents.cancel(self.a,"p",self.ident,expected_revision=2)
+        self.clock+=timedelta(seconds=100)
+        self.registry.close(self.a,"p",self.pin.workflow_id,expected_digest=self.pin.expected_digest,consent=True)
+        report=self.reconcile(run)
+        self.assertEqual(report["workflows"][0]["task_states"],{"cancelled":1})
+        self.assertTrue(report["workflows"][0]["scheduling_closed"])
+        self.assertEqual(report["assigned_claim_states"],{"expired":1})
+        self.assertEqual(report["unresolved_assigned_claims"],1)
+
+    def test_scope_mismatch_active_journal_and_access_revocation(self):
+        run=self.record()
+        bad=WorkflowWorkerPin(self.w,"p",self.pin.workflow_id,"sha256:"+"0"*64)
+        with self.assertRaises(RuntimeError):
+            self.reconcile(run,[bad])
+        self.verify.assert_not_called()
+        self.journal.acknowledge(run,confirmed=True)
+        active=self.journal.start(scope_digest(self.deployment,self.pins))
+        try:
+            with self.assertRaises(BlockingIOError):
+                self.reconcile(active)
+            self.verify.assert_not_called()
+        finally:
+            self.journal.finish(active,status("failed"))
+        self.f.db.execute("DELETE FROM uai_persistence.memberships WHERE user_id=?",(self.w.user_id,))
+        with self.assertRaises(AccessDenied):
+            self.reconcile(active)
+
+    def test_missing_outbox_never_returns_partial_success(self):
+        run=self.record()
+        self.f.db.execute("DELETE FROM uai_persistence.execution_outbox")
+        with self.assertRaises(NotFound):
+            self.reconcile(run)
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+
+    def test_shared_tasks_are_counted_once_and_pin_order_is_bound(self):
+        graph=self.registry.create(self.a,"p",{self.ident:[]},request_key="another-workflow")
+        second=WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])
+        self.pins.append(second)
+        run=self.record()
+        report=self.reconcile(run)
+        self.assertEqual(len(report["workflows"]),2)
+        self.assertEqual(report["unique_tasks"],1)
+        self.assertEqual(report["assigned_admissions"],1)
+        self.assertEqual(report["assigned_claim_states"],{"claimed":1})
+        self.assertEqual(report["admission_notifications_verified"],1)
+        with self.assertRaises(RuntimeError):
+            self.reconcile(run,list(reversed(self.pins)))
