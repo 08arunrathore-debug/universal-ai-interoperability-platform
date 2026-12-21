@@ -253,3 +253,17 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.f.db.execute("DELETE FROM uai_persistence.execution_outbox")
         with self.assertRaises(NotFound):
             self.preflight()
+
+    def test_preflight_digest_binds_exact_evidence_not_observation_time(self):
+        self.finish(self.start(),result="private answer")
+        before=self.preflight()
+        self.assertTrue(before["preflight_passed"])
+        self.assertRegex(before["preflight_digest"],r"^[a-f0-9]{64}$")
+        self.clock+=timedelta(seconds=1)
+        self.assertEqual(self.preflight()["preflight_digest"],before["preflight_digest"])
+        self.f.db.execute("UPDATE uai_persistence.execution_outbox SET event_id='replacement-event'")
+        changed=self.preflight()
+        self.assertTrue(changed["preflight_passed"])
+        self.assertEqual(changed["assigned_claim_states"],before["assigned_claim_states"])
+        self.assertNotEqual(changed["preflight_digest"],before["preflight_digest"])
+        self.assertNotIn("replacement-event",str(changed))

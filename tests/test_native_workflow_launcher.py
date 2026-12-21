@@ -245,3 +245,25 @@ class WorkflowLauncherTests(unittest.TestCase):
             cert.assert_called_once()
             preflight.assert_called_once()
             self.assertEqual(json.loads(output.getvalue())["blockers"],["pending_journal_review"])
+
+    def test_expected_preflight_digest_requires_strict_configuration(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        self.obj["expected_preflight_digest"]="a"*64
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        self.obj["require_operational_preflight"]=True
+        for invalid in (None,True,"A"*64,"a"*63):
+            self.obj["expected_preflight_digest"]=invalid
+            with self.assertRaises(DeploymentError):
+                load_config(self.config())
+        self.obj["expected_preflight_digest"]="a"*64
+        self.certificate()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}):
+            config=load_config(self.config())
+            self.assertEqual(config.expected_preflight_digest,"a"*64)
+            _,service=prepare(config)
+            self.assertEqual(service._expected_preflight_digest,"a"*64)

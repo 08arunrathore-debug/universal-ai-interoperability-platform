@@ -1,5 +1,7 @@
 """Opt-in private host lifecycle for a single bounded native supervisor run."""
 from copy import deepcopy
+import hmac
+import re
 from threading import Event, Lock
 
 from fastapi import FastAPI
@@ -17,13 +19,16 @@ class NativeWorkflowService:
     """Host-configured workload pins, not an HTTP scheduling or activation API."""
 
     def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0,journal=None,
-                 require_operational_preflight=False):
+                 require_operational_preflight=False,expected_preflight_digest=None):
         if (type(deployment) is not NativeDeployment
                 or deployment.schema_version not in (18,19)
                 or set(deployment.databases)!={"execution","outbox"}
                 or (journal is not None and type(journal) is not NativeWorkflowJournal)
                 or type(require_operational_preflight) is not bool
                 or (require_operational_preflight and journal is None)
+                or (expected_preflight_digest is not None and (not require_operational_preflight
+                    or type(expected_preflight_digest) is not str
+                    or not re.fullmatch(r"[a-f0-9]{64}",expected_preflight_digest)))
                 or type(pins) not in (list,tuple) or not pins
                 or any(type(pin) is not WorkflowWorkerPin for pin in pins)):
             raise ValueError("dedicated execution/outbox deployment and workflow pins required")
@@ -42,6 +47,7 @@ class NativeWorkflowService:
         self._journal=journal
         self._startup_pins=tuple(pins)
         self._require_operational_preflight=require_operational_preflight
+        self._expected_preflight_digest=expected_preflight_digest
         self._journal_scope=scope_digest(deployment,pins) if journal is not None else None
         self._journal_state="not_started" if journal is not None else "disabled"
         self._run_id=None
@@ -87,11 +93,15 @@ class NativeWorkflowService:
 
     def _check_operational_start(self):
         try:
-            _,blockers=_native_preflight(self.deployment,self._startup_pins)
+            evidence,blockers=_native_preflight(self.deployment,self._startup_pins)
         except Exception:
             raise DeploymentError("native workflow startup evidence unavailable") from None
         if blockers:
             raise DeploymentError("native workflow operational startup blocked")
+        if self._expected_preflight_digest is not None:
+            observed=evidence.get("preflight_digest")
+            if type(observed) is not str or not hmac.compare_digest(observed,self._expected_preflight_digest):
+                raise DeploymentError("native workflow startup evidence changed; inspect again")
 
     def _run(self):
         try:
