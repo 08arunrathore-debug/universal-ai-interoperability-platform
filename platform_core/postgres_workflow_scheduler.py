@@ -5,6 +5,7 @@ existing execution role performs graph validation and reservation in the
 same serializable transaction. A workflow identity never grants task access.
 """
 import json
+import re
 
 from .context_store import AccessDenied, Conflict, NotFound, Principal, _identifier
 from .postgres_authorization import authorize_context, authorize_project
@@ -110,18 +111,43 @@ class PostgresWorkflowScheduler:
                           schedule_binding=schedule_binding)
         return result
 
+    @staticmethod
+    def _validate_cohort(workflow_id,digest,cohort):
+        """Trusted host's bounded, exact ordered pins; never discover extra graphs."""
+        if cohort is None:
+            return ((workflow_id,digest),)
+        if (type(cohort) is not tuple or not 1<=len(cohort)<=32
+                or any(type(pin) is not tuple or len(pin)!=2 or type(pin[0]) is not str
+                       or type(pin[1]) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}",pin[1])
+                       for pin in cohort)
+                or (workflow_id,digest) not in cohort
+                or len({pin[0] for pin in cohort})!=len(cohort)):
+            raise ValueError("exact unique workflow cohort pins required")
+        for key,_ in cohort:
+            _identifier(key,"workflow_id")
+        return cohort
+
+    def _cohort_graphs(self,conn,worker,project,pins):
+        return [(key,digest,self._graph(conn,worker,project,key,digest,
+                operation="task.execution.claim",subject="service")) for key,digest in pins]
+
     def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding,_outbox_poll=False,
-              _single_inflight=False):
+              _single_inflight=False,_cohort=None):
         _identifier(task_id,"task_id")
         if type(binding) is not str:
             raise ValueError("native execution binding required")
+        if _cohort is not None and (not _single_inflight or not _outbox_poll):
+            raise ValueError("cohort requires guarded native worker polling")
+        pins=self._validate_cohort(workflow_id,expected_digest,_cohort)
         with self._tx(read_only=False) as conn:
-            graph = self._graph(conn,worker,project,workflow_id,expected_digest,
-                operation="task.execution.claim",subject="service")
+            graphs=self._cohort_graphs(conn,worker,project,pins)
+            graph=next(graph for key,_,graph in graphs if key==workflow_id)
             if _outbox_poll:
                 authorize_project(conn,worker,project,operation="task.outbox.deliver")
-            if _single_inflight and self._worker_barrier(conn,worker,project,graph) is not None:
-                raise Conflict("workflow worker has an unresolved claim; inspect current state")
+            if _single_inflight:
+                for _,_,member in graphs:
+                    if self._worker_barrier(conn,worker,project,member) is not None:
+                        raise Conflict("workflow worker has an unresolved claim in pinned scope; inspect current state")
             if not any(n["task_id"] == task_id and n["status"] == "admitted" for n in graph["tasks"]):
                 raise Conflict("workflow task is not currently admitted and ready to claim")
             row = conn.execute("SELECT reviewer,worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
@@ -171,12 +197,15 @@ class PostgresWorkflowScheduler:
         return dict(workflow_id=workflow_id,content_hash=expected_digest,
             event=None if pending is None else pending[0],dispatch_enabled=False)
 
-    def claim_next(self,worker,project,workflow_id,*,expected_digest,_single_inflight=False):
+    def claim_next(self,worker,project,workflow_id,*,expected_digest,_single_inflight=False,_cohort=None):
         """Poll one admission event and acquire its normal single-use fence.
 
         No retry on conflict/uncertain commit, no provider dispatch, no global
         acknowledgement. Another consumer may race; the native claim is final.
         """
+        if _cohort is not None and not _single_inflight:
+            raise ValueError("cohort requires guarded native worker polling")
+        self._validate_cohort(workflow_id,expected_digest,_cohort)
         pending=self._pending_claim(worker,project,workflow_id,expected_digest)
         if pending is None:
             return dict(workflow_id=workflow_id,content_hash=expected_digest,
@@ -184,7 +213,7 @@ class PostgresWorkflowScheduler:
         event,binding=pending
         result=self.claim(worker,project,workflow_id,event["task_id"],
                           expected_digest=expected_digest,binding=binding,_outbox_poll=True,
-                          _single_inflight=_single_inflight)
+                          _single_inflight=_single_inflight,_cohort=_cohort)
         return dict(workflow_id=workflow_id,content_hash=expected_digest,
                     event=event,claim=result,dispatch_enabled=False)
 
@@ -210,26 +239,30 @@ class PostgresWorkflowScheduler:
                             task_status=node["status"])
         return None
 
-    def worker_step(self,worker,project,workflow_id,*,expected_digest):
-        """One restart-safe worker step, with at most one unresolved claim.
+    def worker_step(self,worker,project,workflow_id,*,expected_digest,_cohort=None):
+        """One restart-safe worker step, checking every explicit cohort pin.
 
-        The restriction is per pinned workflow and assigned worker for this
-        interface, not a global execution limit on the independent task APIs.
+        The cohort is internal trusted host configuration, not an independent
+        authorization or a global execution fence across different pin sets or
+        task APIs. Revalidate the entire cohort in the final claim transaction.
         """
         if self._outbox is None:
             raise ValueError("explicit outbox role required")
+        pins=self._validate_cohort(workflow_id,expected_digest,_cohort)
         result=dict(workflow_id=workflow_id,content_hash=expected_digest,dispatch_enabled=False)
         with self._tx(read_only=True) as conn:
-            graph=self._graph(conn,worker,project,workflow_id,expected_digest,
-                operation="task.execution.claim",subject="service")
+            graphs=self._cohort_graphs(conn,worker,project,pins)
             authorize_project(conn,worker,project,operation="task.outbox.deliver")
-            barrier=self._worker_barrier(conn,worker,project,graph)
-            if barrier is not None:
-                return dict(result,state="inspection_required",claim=barrier)
+            for key,digest,member in graphs:
+                barrier=self._worker_barrier(conn,worker,project,member)
+                if barrier is not None:
+                    return dict(workflow_id=key,content_hash=digest,state="inspection_required",
+                                claim=barrier,dispatch_enabled=False)
+            graph=next(graph for key,_,graph in graphs if key==workflow_id)
             if all(node["status"]=="completed" for node in graph["tasks"]):
                 return dict(result,state="completed",claim=None)
         acquired=self.claim_next(worker,project,workflow_id,expected_digest=expected_digest,
-                                 _single_inflight=True)
+                                 _single_inflight=True,_cohort=_cohort)
         if acquired["claim"] is None:
             return dict(result,state="idle",claim=None)
         claim=acquired["claim"]

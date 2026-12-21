@@ -307,3 +307,6 @@ Native v20 dedicated billing schema candidate: [four scoped accounting/evidence 
 
 
 Native workflow operational evidence (partial): [controlled supervision and local startup receipts](phase3-native-workflow-controlled-service.md) supports optional strict startup preflight and matching inspected digest, with explicit v3 host-local journal upgrade for atomic durable run-start observations. Independent deployment, cross-host fencing, and production operations evidence remain open; local receipts do not authorize execution or replay.
+
+
+Native multi-pin supervision guard (partial): [cohort inspection boundary](phase3-native-workflow-controlled-service.md) revalidates all exact authorized pins, including completed pins, before polling and inside the final serializable claim transaction. Independent APIs, differing cohorts, persistent cross-host fencing and production acceptance remain separate.

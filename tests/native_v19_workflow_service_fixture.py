@@ -22,11 +22,17 @@ def create_v19_workflow_service(test,database,roles,deployment,writer,worker,pro
         {name:roles[name] for name in ("execution","outbox")},schema_version=19,recovery_activation=digest)
     test.assertEqual(scheduler_deployment.verify_owner(database)["schema_version"],19)
     contexts=NativeDeployment(deployment.endpoint,{"context":roles["context"]},schema_version=19,recovery_activation=digest)
-    graph=PostgresWorkflowRegistry(contexts.runtime_database("context"),
-        deployment.runtime_database("attempt")).create(writer,project,{task_id:[]},
-            request_key="native-v19-workflow-service")
+    registry=PostgresWorkflowRegistry(contexts.runtime_database("context"),
+        deployment.runtime_database("attempt"))
+    graph=registry.create(writer,project,{task_id:[]},request_key="native-v19-workflow-service")
     pin=WorkflowWorkerPin(worker,project,graph["workflow_id"],graph["content_hash"])
-    service=NativeWorkflowService(scheduler_deployment,[pin],max_rounds=1)
+    pins=[pin]
+    if digest is None:
+        # Second exact workflow pin shares the existing task. The fresh v19
+        # TLS claim must validate both graphs without adding another reservation.
+        second=registry.create(writer,project,{task_id:[]},request_key="native-v19-workflow-cohort")
+        pins.append(WorkflowWorkerPin(worker,project,second["workflow_id"],second["content_hash"]))
+    service=NativeWorkflowService(scheduler_deployment,pins,max_rounds=1)
     return service,pin
 
 
@@ -53,6 +59,16 @@ async def run_v19_workflow_service(test,service,expected):
     test.assertIsNotNone(report)
     test.assertEqual(report["state"],expected)
     test.assertFalse(report["dispatch_enabled"])
+    pins=service._supervisor.pins
+    if expected=="claim_acquired" and len(pins)==2:
+        cohort=tuple((p.workflow_id,p.expected_digest) for p in pins)
+        second=pins[1]
+        observed=service._supervisor.scheduler.worker_step(second.principal,second.project,
+            second.workflow_id,expected_digest=second.expected_digest,_cohort=cohort)
+        test.assertEqual(observed["state"],"inspection_required")
+        test.assertEqual(observed["workflow_id"],pins[0].workflow_id)
+        test.assertEqual(observed["claim"]["claim_id"],report["attention"]["claim"]["claim_id"])
+        test.assertFalse(observed["dispatch_enabled"])
     print("Native v19 workflow service:",expected,"verified with actual TLS PostgreSQL roles")
     return report
 

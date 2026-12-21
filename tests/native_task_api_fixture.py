@@ -300,11 +300,28 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
         pending_pin=WorkflowWorkerPin(worker,project,identity["workflow_id"],identity["content_hash"])
         supervisor=PostgresWorkflowSupervisor(restarted_scheduler,[pending_pin,worker_pin],max_rounds=1)
+        # The full cohort must be inspected before polling the first pin.
+        # A claim in the second graph now stops the very first step.
+        def claim_inventory():
+            with database.transaction(read_only=True) as conn:
+                return conn.execute("""SELECT task_id,claim_id FROM uai_persistence.execution_claims
+                    WHERE tenant_id=%s AND project_id=%s ORDER BY task_id,claim_id""",
+                    (worker.tenant_id,project)).fetchall()
+        before_claims=claim_inventory()
+        before_calls=local.calls
         supervised=supervisor.run()
         test.assertEqual(supervised["state"],"inspection_required")
-        test.assertEqual(supervised["steps_finished"],2)
-        test.assertEqual(supervised["outcomes"]["idle"],1)
+        test.assertEqual(supervised["steps_started"],1)
+        test.assertEqual(supervised["steps_finished"],1)
+        test.assertEqual(supervised["outcomes"],
+            dict(idle=0,completed=0,claim_acquired=0,inspection_required=1))
+        test.assertEqual(supervised["attention"]["workflow_id"],worker_pin.workflow_id)
+        test.assertEqual(supervised["attention"]["content_hash"],worker_pin.expected_digest)
+        test.assertEqual(supervised["attention"]["claim"]["task_id"],rid)
         test.assertEqual(supervised["attention"]["claim"]["claim_id"],handoff_claim["claim_id"])
+        test.assertEqual(claim_inventory(),before_claims)
+        test.assertEqual(local.calls,before_calls)
+        test.assertFalse(supervised["dispatch_enabled"])
         test.assertNotIn("binding",str(supervised))
         from platform_core.postgres_workflow_execution_api import create_postgres_workflow_execution_app
         with tempfile.TemporaryDirectory() as execution_tmp:

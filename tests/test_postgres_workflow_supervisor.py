@@ -112,3 +112,31 @@ class SupervisorTests(unittest.TestCase):
         for kwargs in (dict(max_rounds=True),dict(max_rounds=61),dict(interval_seconds=float("inf"))):
             with self.assertRaises(ValueError):
                 PostgresWorkflowSupervisor(self.scheduler,self.pins,**kwargs)
+
+    def test_complete_cohort_remains_pinned_after_one_workflow_completes(self):
+        claim=dict(task_id="t1",claim_id="c1",task_status="expired")
+        self.scheduler.worker_step.side_effect=[self.result(self.pins[0],"completed"),
+            self.result(self.pins[0],"inspection_required",claim)]
+        report=self.supervisor.run()
+        self.assertEqual(report["state"],"inspection_required")
+        self.assertEqual(report["attention"]["workflow_id"],"w1")
+        self.assertEqual(report["attention"]["claim"],claim)
+        self.assertEqual(report["steps_started"],2)
+        expected=tuple((p.workflow_id,p.expected_digest) for p in self.pins)
+        self.assertEqual([c.kwargs["_cohort"] for c in self.scheduler.worker_step.call_args_list],
+                         [expected,expected])
+        self.assertNotIn("c1",str(self.supervisor.status()))
+
+    def test_only_inspection_can_reference_another_exact_cohort_pin(self):
+        claim=dict(task_id="t1",claim_id="c1",task_status="claimed",event_id="e1")
+        wrong=WorkflowWorkerPin(self.principal,"p","w2","sha256:"+"b"*64)
+        unpinned=WorkflowWorkerPin(self.principal,"p","outside","sha256:"+"a"*64)
+        for response in (self.result(self.pins[1],"claim_acquired",claim),
+                         self.result(wrong,"inspection_required",{k:v for k,v in claim.items() if k!="event_id"}),
+                         self.result(unpinned,"inspection_required",{k:v for k,v in claim.items() if k!="event_id"})):
+            with self.subTest(response=response):
+                supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins,max_rounds=1)
+                self.scheduler.worker_step.side_effect=[response]
+                with self.assertRaises(ValueError):
+                    supervisor.run()
+                self.assertEqual(supervisor.status()["state"],"failed")
