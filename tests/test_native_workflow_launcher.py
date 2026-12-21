@@ -184,3 +184,23 @@ class WorkflowLauncherTests(unittest.TestCase):
             listener.assert_not_called()
             reconcile.assert_called_once()
             self.assertEqual(json.loads(output.getvalue()),{"dispatch_enabled":False})
+
+    def test_review_acknowledgement_cli_requires_consent_and_never_prepares_listener(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        args=["acknowledge-reviewed","--config",self.config(),"--run-id","a"*32,
+              "--review-digest","b"*64]
+        with self.assertRaises(SystemExit):
+            main(args)
+        with patch.dict("os.environ",{},clear=True), \
+                patch("platform_core.native_workflow_launcher.prepare") as listener, \
+                patch("platform_core.native_workflow_launcher.acknowledge_workflow_review",
+                      return_value={"dispatch_enabled":False}) as acknowledge, \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(args+["--confirm-inspected"])
+            listener.assert_not_called()
+            self.assertEqual(acknowledge.call_args.kwargs,
+                             {"expected_review_digest":"b"*64,"confirmed":True})
+            self.assertEqual(json.loads(output.getvalue()),{"dispatch_enabled":False})
