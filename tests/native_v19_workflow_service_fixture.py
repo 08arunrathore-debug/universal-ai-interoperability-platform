@@ -103,13 +103,14 @@ async def verify_recovered_workflow_denials(test,database,roles,deployment,pin):
 
 async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest):
     """Reopen a completed fresh workflow using the real private TLS launcher."""
+    import io
     import json
     import os
     import ssl
     from unittest.mock import patch
     from psycopg.conninfo import conninfo_to_dict
     from native_mcp_tls_fixture import _listener,_serve
-    from platform_core.native_workflow_launcher import load_config,prepare
+    from platform_core.native_workflow_launcher import load_config,prepare,main
     from platform_core.native_workflow_journal import NativeWorkflowJournal
 
     params=conninfo_to_dict(dsn)
@@ -170,4 +171,18 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(saved["runs"][0]["counters"]["steps_finished"],1)
         for private_value in (pin.workflow_id,pin.expected_digest,pin.principal.user_id,digest):
             test.assertNotIn(private_value,str(saved))
+        before=NativeWorkflowJournal(history).snapshot()
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["reconcile","--config",path,"--run-id",saved["runs"][0]["run_id"]])
+            reconciliation=json.loads(output.getvalue())
+        test.assertEqual(reconciliation["comparison"],"completion_observed")
+        test.assertEqual(reconciliation["assigned_claim_states"],{"completed":1})
+        test.assertEqual(reconciliation["admission_notifications_verified"],1)
+        test.assertEqual(reconciliation["unresolved_assigned_claims"],0)
+        test.assertTrue(reconciliation["operator_review_required"])
+        test.assertFalse(reconciliation["acknowledgement_performed"])
+        test.assertEqual(NativeWorkflowJournal(history).snapshot(),before)
+        for private_value in (pin.workflow_id,pin.expected_digest,pin.principal.user_id,digest):
+            test.assertNotIn(private_value,str(reconciliation))
     print("Recovered v19 private workflow launcher: real TLS status, pinned completion and no replay verified")
