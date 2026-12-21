@@ -107,6 +107,8 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
     import json
     import os
     import ssl
+    import subprocess
+    import sys
     from unittest.mock import patch
     from psycopg.conninfo import conninfo_to_dict
     from native_mcp_tls_fixture import _listener,_serve
@@ -185,4 +187,31 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(NativeWorkflowJournal(history).snapshot(),before)
         for private_value in (pin.workflow_id,pin.expected_digest,pin.principal.user_id,digest):
             test.assertNotIn(private_value,str(reconciliation))
-    print("Recovered v19 private workflow launcher: real TLS status, pinned completion and no replay verified")
+        # Rehearse a process exit immediately after committing the start, before
+        # any worker polling; subsequently inspect the real recovered database.
+        subprocess.run([sys.executable,"-c",
+            "import os,sys; from platform_core.native_workflow_journal import NativeWorkflowJournal; "
+            "NativeWorkflowJournal(sys.argv[1]).start(sys.argv[2]); os._exit(0)",
+            history,saved["runs"][0]["scope_digest"]],check=True,timeout=15)
+        interrupted=NativeWorkflowJournal(history).snapshot()
+        test.assertEqual(interrupted["pending_review"],1)
+        run=interrupted["runs"][0]["run_id"]
+        test.assertEqual(interrupted["runs"][0]["state"],"started")
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["reconcile","--config",path,"--run-id",run])
+            reviewed=json.loads(output.getvalue())
+        test.assertEqual(reviewed["assigned_claim_states"],{"completed":1})
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["acknowledge-reviewed","--config",path,"--run-id",run,
+                  "--review-digest",reviewed["review_digest"],"--confirm-inspected"])
+            receipt=json.loads(output.getvalue())
+        after=NativeWorkflowJournal(history).snapshot()
+        test.assertEqual(after["pending_review"],0)
+        test.assertEqual(after["runs"][0]["state"],"started")
+        test.assertEqual(after["runs"][0]["review_receipt"],receipt["receipt"])
+        test.assertEqual(receipt["receipt"]["review_digest"],reviewed["review_digest"])
+        test.assertFalse(receipt["dispatch_enabled"])
+        test.assertEqual(after["runs"][1],saved["runs"][0])
+    print("Recovered v19 private workflow launcher: real TLS, pinned completion, review receipt and no replay verified")

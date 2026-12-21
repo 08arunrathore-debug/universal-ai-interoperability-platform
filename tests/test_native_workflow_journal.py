@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -110,3 +111,22 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             NativeWorkflowJournal(empty)
         self.assertEqual(empty.stat().st_size,0)
+
+    def test_v1_upgrade_preserves_pending_and_legacy_acknowledgement(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DROP TABLE workflow_review_receipts")
+            conn.execute("PRAGMA user_version=1")
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,status("failed"))
+        self.journal.acknowledge(run,confirmed=True)
+        pending=self.journal.start("b"*64)
+        self.journal.finish(pending,status("claim_acquired"))
+        before=self.journal.snapshot()
+        self.journal.upgrade()
+        after=self.journal.snapshot()
+        self.assertEqual(after["pending_review"],1)
+        for old,new in zip(before["runs"],after["runs"]):
+            self.assertIsNone(new.pop("review_receipt"))
+            self.assertEqual(old,new)
+        with self.assertRaises(RuntimeError):
+            self.journal.upgrade()

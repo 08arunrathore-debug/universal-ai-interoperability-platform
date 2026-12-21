@@ -1,5 +1,9 @@
 """Read-only local journal reconciliation with current native task evidence."""
 from collections import Counter
+import hashlib
+import hmac
+import json
+import re
 
 from .context_store import IntegrityError, NotFound
 from .native_deployment import NativeDeployment
@@ -27,12 +31,16 @@ def _assigned_claim(conn,key,actor,project,task,now):
     deadline=_deadline(claim,item,now)
     attempt=_attempt(conn,key,task,claim,item,deadline)
     outcome=_outcome(conn,key,task,claim,attempt,deadline)
-    return outcome["status"] if outcome else (
+    state=outcome["status"] if outcome else (
         "expired" if now>=deadline else "started" if attempt else "claimed")
+    # Never expose native identifiers; include them only in the review digest.
+    return dict(state=state,claim_id=claim["claim_id"],binding=claim["binding"],
+                attempt_id=attempt["attempt_id"] if attempt else None,
+                action_binding=attempt["action_binding"] if attempt else None,
+                outcome_binding=outcome["outcome_binding"] if outcome else None)
 
 
-def reconcile_workflow_run(deployment,pins,journal,run_id):
-    """Observe present authorized evidence, not historical causality or permission."""
+def _scope(deployment,pins,journal):
     if (type(deployment) is not NativeDeployment or set(deployment.databases)!={"execution","outbox"}
             or type(journal) is not NativeWorkflowJournal
             or type(pins) not in (tuple,list) or not 1<=len(pins)<=32
@@ -43,57 +51,99 @@ def reconcile_workflow_run(deployment,pins,journal,run_id):
     if (any(pin.principal!=actor or pin.project!=project for pin in pins)
             or len({pin.workflow_id for pin in pins})!=len(pins)):
         raise ValueError("one principal/project and unique pins required")
-    # No DB connection until the exact local run scope matches and the
-    # cooperating journal lock is acquired. It is not a global DB lock.
-    with journal.review(run_id,scope_digest(deployment,pins)) as recorded:
-        deployment.verify_runtime()
-        execution=_ServiceDatabase(deployment.runtime_database("execution"),actor)
-        outbox=PostgresExecutionOutbox(_ServiceDatabase(deployment.runtime_database("outbox"),actor))
-        key=(actor.tenant_id,project)
-        graphs=[]
-        task_evidence={}
-        assigned=set()
-        claims=Counter()
-        with PostgresContextStore(execution)._transaction(read_only=True) as conn:
-            authorize_project(conn,actor,project,operation="task.outbox.deliver")
-            now=_clock(conn)
-            as_of=now.isoformat()
-            for index,pin in enumerate(pins,1):
-                graph=PostgresWorkflowScheduler._graph(conn,actor,project,pin.workflow_id,pin.expected_digest,
-                    operation="task.execution.claim",subject="service",allow_closed=True)
-                counts=Counter(node["status"] for node in graph["tasks"])
-                graphs.append(dict(pin_index=index,task_count=len(graph["tasks"]),
-                    task_states=dict(sorted(counts.items())),scheduling_closed=graph["scheduling_closed"],
-                    completed=all(node["status"]=="completed" for node in graph["tasks"])))
-                for node in graph["tasks"]:
-                    task=node["task_id"]
-                    if task in task_evidence:
-                        continue
-                    row=conn.execute("SELECT worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
-                        (*key,task)).fetchone()
-                    owned=row is not None and row[0]==actor.user_id
-                    task_evidence[task]=owned
-                    if owned:
-                        assigned.add(task)
-                        state=_assigned_claim(conn,key,actor,project,task,now)
-                        if state is not None:
-                            claims[state]+=1
-        # Outbox role has separate read permissions. A missing/inaccessible
-        # notification or other error fails the whole report; no partial success.
-        checked=0
-        if assigned:
-            checked=len(outbox.admission_events(actor,project,sorted(assigned)))
-            if checked!=len(assigned):
-                raise IntegrityError("admission notification inventory mismatch")
-        completed=all(graph["completed"] for graph in graphs)
-        local=recorded["state"]
-        comparison=("completion_observed" if completed else "completion_not_observed") if local=="completed" else (
-            ("assigned_claim_observed" if claims else "assigned_claim_not_observed")
-            if local in ("claim_acquired","inspection_required") else "current_evidence_only")
-        return dict(run_id=run_id,journal_state=local,journal_acknowledged=recorded["acknowledged"],
-            comparison=comparison,execution_as_of=as_of,workflows=graphs,unique_tasks=len(task_evidence),
-            assigned_admissions=len(assigned),assigned_claim_states=dict(sorted(claims.items())),
-            admission_notifications_verified=checked,
-            unresolved_assigned_claims=sum(claims[state] for state in ("claimed","started","expired","unknown")),
-            authority="current_native_records_not_run_attribution",operator_review_required=True,
-            dispatch_enabled=False,acknowledgement_performed=False)
+    return pins,scope_digest(deployment,pins)
+
+
+def reconcile_workflow_run(deployment,pins,journal,run_id):
+    """Observe present authorized evidence, not historical causality or permission."""
+    pins,digest=_scope(deployment,pins,journal)
+    with journal.review(run_id,digest) as recorded:
+        return _observe(deployment,pins,run_id,digest,recorded)
+
+
+def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review_digest,confirmed=False):
+    """Re-read evidence then atomically attest the matching local observation."""
+    if (confirmed is not True or type(expected_review_digest) is not str
+            or not re.fullmatch(r"[a-f0-9]{64}",expected_review_digest)):
+        raise ValueError("explicit inspected review digest required")
+    pins,digest=_scope(deployment,pins,journal)
+    with journal.review(run_id,digest) as recorded:
+        if recorded["version"]!=2:
+            raise RuntimeError("upgrade journal before recording review receipts")
+        if recorded["acknowledged"] or recorded["state"] not in (
+                "started","claim_acquired","inspection_required","failed"):
+            raise RuntimeError("matching unreviewed run required")
+        report=_observe(deployment,pins,run_id,digest,recorded)
+        if not hmac.compare_digest(report["review_digest"],expected_review_digest):
+            raise RuntimeError("review evidence changed; inspect again")
+        if any(report["assigned_claim_states"].get(state,0) for state in ("claimed","started","expired")):
+            raise RuntimeError("nonterminal claims require native operator resolution")
+        receipt=journal._commit_review(run_id,digest,recorded["state"],report["review_digest"],
+                                       report["execution_as_of"])
+        return dict(receipt=receipt,authority="host_local_operator_attestation",
+                    historical_outcome_changed=False,dispatch_enabled=False)
+
+
+def _observe(deployment,pins,run_id,digest,recorded):
+    actor,project=pins[0].principal,pins[0].project
+    deployment.verify_runtime()
+    execution=_ServiceDatabase(deployment.runtime_database("execution"),actor)
+    outbox=PostgresExecutionOutbox(_ServiceDatabase(deployment.runtime_database("outbox"),actor))
+    key=(actor.tenant_id,project)
+    graphs=[]
+    task_evidence={}
+    graph_evidence=[]
+    assigned=set()
+    claims=Counter()
+    with PostgresContextStore(execution)._transaction(read_only=True) as conn:
+        authorize_project(conn,actor,project,operation="task.outbox.deliver")
+        now=_clock(conn)
+        as_of=now.isoformat()
+        for index,pin in enumerate(pins,1):
+            graph=PostgresWorkflowScheduler._graph(conn,actor,project,pin.workflow_id,pin.expected_digest,
+                operation="task.execution.claim",subject="service",allow_closed=True)
+            graph_evidence.append([pin.workflow_id,graph["scheduling_closed"],graph["tasks"]])
+            counts=Counter(node["status"] for node in graph["tasks"])
+            graphs.append(dict(pin_index=index,task_count=len(graph["tasks"]),
+                task_states=dict(sorted(counts.items())),scheduling_closed=graph["scheduling_closed"],
+                completed=all(node["status"]=="completed" for node in graph["tasks"])))
+            for node in graph["tasks"]:
+                task=node["task_id"]
+                if task in task_evidence:
+                    continue
+                row=conn.execute("SELECT worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
+                    (*key,task)).fetchone()
+                owned=row is not None and row[0]==actor.user_id
+                task_evidence[task]=dict(admission_worker=row[0] if row else None,claim=None)
+                if owned:
+                    assigned.add(task)
+                    claim=_assigned_claim(conn,key,actor,project,task,now)
+                    task_evidence[task]["claim"]=claim
+                    if claim is not None:
+                        claims[claim["state"]]+=1
+    # Outbox role has separate read permissions. A missing/inaccessible
+    # notification or other error fails the whole report; no partial success.
+    events=[]
+    checked=0
+    if assigned:
+        events=outbox.admission_events(actor,project,sorted(assigned))
+        checked=len(events)
+        if checked!=len(assigned):
+            raise IntegrityError("admission notification inventory mismatch")
+    completed=all(graph["completed"] for graph in graphs)
+    local=recorded["state"]
+    comparison=("completion_observed" if completed else "completion_not_observed") if local=="completed" else (
+        ("assigned_claim_observed" if claims else "assigned_claim_not_observed")
+        if local in ("claim_acquired","inspection_required") else "current_evidence_only")
+    # Scope, record state and exact current native observations; omit volatile clock
+    # values so unchanged evidence can be reviewed by a separate invocation.
+    review_digest=hashlib.sha256(json.dumps(["native-workflow-review-v1",run_id,digest,local,
+        recorded["acknowledged"],graph_evidence,task_evidence,events],
+        sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+    return dict(run_id=run_id,review_digest=review_digest,journal_state=local,journal_acknowledged=recorded["acknowledged"],
+        comparison=comparison,execution_as_of=as_of,workflows=graphs,unique_tasks=len(task_evidence),
+        assigned_admissions=len(assigned),assigned_claim_states=dict(sorted(claims.items())),
+        admission_notifications_verified=checked,
+        unresolved_assigned_claims=sum(claims[state] for state in ("claimed","started","expired","unknown")),
+        authority="current_native_records_not_run_attribution",operator_review_required=True,
+        dispatch_enabled=False,acknowledgement_performed=False)

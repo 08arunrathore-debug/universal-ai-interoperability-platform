@@ -15,6 +15,12 @@ from .postgres_workflow_supervisor import _STEPS
 _TERMINAL=("completed","claim_acquired","inspection_required","stopped","poll_limit","failed")
 _PENDING="acknowledged_at IS NULL AND (state IN ('started','claim_acquired','inspection_required','failed'))"
 _COLUMNS="run_id,scope_digest,started_at,finished_at,state,counters,acknowledged_at"
+_RECEIPT_COLUMNS="run_id,scope_digest,review_digest,execution_as_of,acknowledged_at"
+_RECEIPT_SQL="""CREATE TABLE workflow_review_receipts (
+    run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
+    scope_digest TEXT NOT NULL, review_digest TEXT NOT NULL,
+    execution_as_of TEXT NOT NULL, acknowledged_at TEXT NOT NULL
+)"""
 
 
 def _now():
@@ -68,7 +74,8 @@ class NativeWorkflowJournal:
                         CHECK((state='started' AND finished_at IS NULL AND counters IS NULL)
                         OR (state!='started' AND finished_at IS NOT NULL AND counters IS NOT NULL))
                     )""")
-                    conn.execute("PRAGMA user_version=1")
+                    conn.execute(_RECEIPT_SQL)
+                    conn.execute("PRAGMA user_version=2")
             finally:
                 conn.close()
         finally:
@@ -102,12 +109,32 @@ class NativeWorkflowJournal:
 
     @staticmethod
     def _verify(conn):
-        if (conn.execute("PRAGMA user_version").fetchone()!=(1,)
-                or conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
-                or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())
-                    !={("workflow_runs","table")}
-                or tuple(row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)"))!=tuple(_COLUMNS.split(","))):
+        version=conn.execute("PRAGMA user_version").fetchone()
+        if version not in ((1,),(2,)):
             raise RuntimeError("workflow journal inventory unavailable")
+        expected={("workflow_runs","table")}
+        if version==(2,):
+            expected.add(("workflow_review_receipts","table"))
+        if (conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
+                or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())!=expected
+                or tuple(row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)"))!=tuple(_COLUMNS.split(","))
+                or (version==(2,) and tuple(row[1] for row in conn.execute(
+                    "PRAGMA table_info(workflow_review_receipts)"))!=tuple(_RECEIPT_COLUMNS.split(",")))):
+            raise RuntimeError("workflow journal inventory unavailable")
+        return version[0]
+
+    def upgrade(self):
+        """Explicit locked local v1-to-v2 upgrade; preserve all old observations."""
+        fd=self._lock(self.path)
+        try:
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if self._verify(conn)!=1:
+                    raise RuntimeError("version-one journal required")
+                conn.execute(_RECEIPT_SQL)
+                conn.execute("PRAGMA user_version=2")
+        finally:
+            os.close(fd)
 
     def start(self,digest):
         if self._fd is not None or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",digest):
@@ -161,16 +188,20 @@ class NativeWorkflowJournal:
     def snapshot(self,limit=100):
         if type(limit) is not int or not 1<=limit<=100:
             raise ValueError("bounded journal history required")
+        records=[]
         with self._connection(read_only=True) as conn:
-            self._verify(conn)
             conn.execute("BEGIN")
+            version=self._verify(conn)
             rows=conn.execute("SELECT "+_COLUMNS+" FROM workflow_runs ORDER BY rowid DESC LIMIT ?",(limit,)).fetchall()
             pending=conn.execute("SELECT count(*) FROM workflow_runs WHERE "+_PENDING).fetchone()[0]
-        records=[]
-        for row in rows:
-            record=dict(zip(_COLUMNS.split(","),row))
-            record["counters"]=json.loads(record["counters"]) if record["counters"] is not None else None
-            records.append(record)
+            for row in rows:
+                record=dict(zip(_COLUMNS.split(","),row))
+                record["counters"]=json.loads(record["counters"]) if record["counters"] is not None else None
+                if version==2:
+                    receipt=conn.execute("SELECT "+_RECEIPT_COLUMNS+
+                        " FROM workflow_review_receipts WHERE run_id=?",(record["run_id"],)).fetchone()
+                    record["review_receipt"]=dict(zip(_RECEIPT_COLUMNS.split(","),receipt)) if receipt else None
+                records.append(record)
         return dict(runs=records,pending_review=pending,authority="host_local_observation")
 
     @contextmanager
@@ -182,14 +213,33 @@ class NativeWorkflowJournal:
         fd=self._lock(self.path)
         try:
             with self._connection(read_only=True) as conn:
-                self._verify(conn)
+                version=self._verify(conn)
                 row=conn.execute("""SELECT state,acknowledged_at FROM workflow_runs
                     WHERE run_id=? AND scope_digest=?""",(run_id,digest)).fetchone()
             if row is None:
                 raise RuntimeError("matching journal observation unavailable")
-            yield dict(state=row[0],acknowledged=row[1] is not None)
+            yield dict(state=row[0],acknowledged=row[1] is not None,version=version)
         finally:
             os.close(fd)
+
+    def _commit_review(self,run_id,digest,state,review_digest,execution_as_of):
+        """Called only inside the matching review lock after fresh inspection."""
+        if (type(review_digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",review_digest)
+                or type(execution_as_of) is not str or len(execution_as_of)>64):
+            raise ValueError("valid review evidence required")
+        stamp=_now()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._verify(conn)!=2:
+                raise RuntimeError("upgrade journal before recording review receipts")
+            result=conn.execute("UPDATE workflow_runs SET acknowledged_at=? WHERE run_id=? AND scope_digest=? AND state=? AND "+_PENDING,
+                                (stamp,run_id,digest,state))
+            if result.rowcount!=1:
+                raise RuntimeError("matching unreviewed run not found")
+            conn.execute("INSERT INTO workflow_review_receipts VALUES (?,?,?,?,?)",
+                         (run_id,digest,review_digest,execution_as_of,stamp))
+        return dict(run_id=run_id,scope_digest=digest,review_digest=review_digest,
+                    execution_as_of=execution_as_of,acknowledged_at=stamp)
 
     def acknowledge(self,run_id,*,confirmed=False):
         """Attest external inspection, never change a historical outcome."""

@@ -2,13 +2,14 @@
 from datetime import timedelta
 from pathlib import Path
 import tempfile
+import sqlite3
 import unittest
 from unittest.mock import patch
 
 from platform_core.context_store import AccessDenied, NotFound
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint
 from platform_core.native_workflow_journal import NativeWorkflowJournal, scope_digest
-from platform_core.native_workflow_reconciliation import reconcile_workflow_run
+from platform_core.native_workflow_reconciliation import acknowledge_workflow_review, reconcile_workflow_run
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
@@ -141,3 +142,57 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(report["admission_notifications_verified"],1)
         with self.assertRaises(RuntimeError):
             self.reconcile(run,list(reversed(self.pins)))
+
+    def review_ack(self,run,digest,confirmed=True):
+        return acknowledge_workflow_review(self.deployment,self.pins,self.journal,run,
+            expected_review_digest=digest,confirmed=confirmed)
+
+    def test_review_receipt_requires_current_terminal_evidence(self):
+        run=self.record()
+        initial=self.reconcile(run)["review_digest"]
+        self.clock+=timedelta(seconds=1)
+        self.assertEqual(initial,self.reconcile(run)["review_digest"])
+        with self.assertRaises(ValueError):
+            self.review_ack(run,initial,False)
+        with self.assertRaises(RuntimeError):
+            self.review_ack(run,initial)
+        self.finish(self.start(),result="private answer")
+        with self.assertRaises(RuntimeError):
+            self.review_ack(run,initial)
+        current=self.reconcile(run)["review_digest"]
+        calls=len(self.f.calls)
+        report=self.review_ack(run,current)
+        self.assertFalse(report["dispatch_enabled"])
+        self.assertFalse(report["historical_outcome_changed"])
+        self.assertTrue(all(sql.startswith("SELECT") or sql.startswith("SHOW")
+                            for sql,_ in self.f.calls[calls:]))
+        saved=self.journal.snapshot()
+        self.assertEqual(saved["pending_review"],0)
+        self.assertEqual(saved["runs"][0]["state"],"claim_acquired")
+        self.assertEqual(saved["runs"][0]["review_receipt"],report["receipt"])
+        self.assertEqual(report["receipt"]["review_digest"],current)
+        with self.assertRaises(RuntimeError):
+            self.review_ack(run,current)
+
+    def test_equal_counts_changed_event_invalidates_review(self):
+        run=self.record()
+        self.finish(self.start(),result="private answer")
+        before=self.reconcile(run)
+        self.f.db.execute("UPDATE uai_persistence.execution_outbox SET event_id='changed-event'")
+        after=self.reconcile(run)
+        self.assertEqual(before["admission_notifications_verified"],after["admission_notifications_verified"])
+        self.assertNotEqual(before["review_digest"],after["review_digest"])
+        with self.assertRaises(RuntimeError):
+            self.review_ack(run,before["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def test_receipt_failure_rolls_back_acknowledgement(self):
+        run=self.record()
+        self.finish(self.start(),result="private answer")
+        report=self.reconcile(run)
+        with sqlite3.connect(self.journal.path) as conn:
+            conn.execute("INSERT INTO workflow_review_receipts VALUES (?,?,?,?,?)",
+                (run,"a"*64,"b"*64,report["execution_as_of"],report["execution_as_of"]))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.review_ack(run,report["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
