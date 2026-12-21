@@ -90,20 +90,35 @@ class PostgresExecutionOutbox:
         _identifier(task_id,"task_id")
         with self._tx(read_only=True) as conn:
             key=self._authorize(conn,principal,project)
-            row=conn.execute("""SELECT event_id,created_at FROM uai_persistence.execution_outbox
-                WHERE tenant_id=%s AND project_id=%s AND task_id=%s AND kind='execution.admitted'""",
-                (*key,task_id)).fetchone()
-            if row is None:
-                raise NotFound("admission notification unavailable")
-            event,created=row
-            self._visible(conn,principal,project,task_id,"execution.admitted",created)
-            if _time(created)>_now(conn):
-                raise IntegrityError("event timestamp ahead of database clock")
-            try:
-                _identifier(event,"event_id")
-            except ValueError:
-                raise IntegrityError("invalid admission event ID") from None
-            return dict(event_id=event,task_id=task_id,kind="execution.admitted")
+            return self._admission_event(conn,key,principal,project,task_id)
+
+    def admission_events(self,principal,project,task_ids):
+        """Bounded trusted-host read of explicitly selected admission notifications."""
+        if type(task_ids) not in (list,tuple) or not 1<=len(task_ids)<=1024:
+            raise ValueError("bounded explicit task inventory required")
+        for task in task_ids:
+            _identifier(task,"task_id")
+        if len(set(task_ids))!=len(task_ids):
+            raise ValueError("unique admission task IDs required")
+        with self._tx(read_only=True) as conn:
+            key=self._authorize(conn,principal,project)
+            return [self._admission_event(conn,key,principal,project,task) for task in task_ids]
+
+    def _admission_event(self,conn,key,principal,project,task_id):
+        row=conn.execute("""SELECT event_id,created_at FROM uai_persistence.execution_outbox
+            WHERE tenant_id=%s AND project_id=%s AND task_id=%s AND kind='execution.admitted'""",
+            (*key,task_id)).fetchone()
+        if row is None:
+            raise NotFound("admission notification unavailable")
+        event,created=row
+        self._visible(conn,principal,project,task_id,"execution.admitted",created)
+        if _time(created)>_now(conn):
+            raise IntegrityError("event timestamp ahead of database clock")
+        try:
+            _identifier(event,"event_id")
+        except ValueError:
+            raise IntegrityError("invalid admission event ID") from None
+        return dict(event_id=event,task_id=task_id,kind="execution.admitted")
 
     def claim(self,principal,project):
         with self._tx(read_only=False) as conn:

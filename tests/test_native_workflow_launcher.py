@@ -168,3 +168,19 @@ class WorkflowLauncherTests(unittest.TestCase):
             main(["acknowledge","--journal",path,"--run-id",run,"--confirm-inspected"])
         self.assertEqual(journal.snapshot()["pending_review"],0)
         self.assertEqual(journal.snapshot()["runs"][0]["state"],"failed")
+
+
+    def test_reconcile_cli_does_not_prepare_listener(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        with patch.dict("os.environ",{},clear=True), \
+                patch("platform_core.native_workflow_launcher.prepare") as listener, \
+                patch("platform_core.native_workflow_launcher.reconcile_workflow_run",
+                      return_value={"dispatch_enabled":False}) as reconcile, \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["reconcile","--config",self.config(),"--run-id","a"*32])
+            listener.assert_not_called()
+            reconcile.assert_called_once()
+            self.assertEqual(json.loads(output.getvalue()),{"dispatch_enabled":False})

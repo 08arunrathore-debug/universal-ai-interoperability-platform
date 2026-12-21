@@ -77,3 +77,15 @@ python -m platform_core.native_workflow_launcher acknowledge --journal /private/
 ```
 
 Acknowledgement records the review time but does not change the previous state, certify success, release a claim, grant access or authorize dispatch. It neither retries nor resumes execution. The next run is independently configured and still subject to the normal database authorization fences. Never acknowledge a still-active process; never delete an unresolved journal to bypass review. A local advisory lock is not a global database concurrency fence and does not protect against other journal files, malicious local processes or noncooperating writers. Use a trusted local filesystem, maintain private backups and monitor disk usage; history returns at most the 100 most recent records without pruning. No new PostgreSQL grants, schema migrations or production activation are involved.
+
+## Read-only reconciliation against current PostgreSQL evidence
+
+For an exact recorded run, use its original trusted launcher configuration (including the initialized history file) and local run ID:
+
+```sh
+python -m platform_core.native_workflow_launcher reconcile --config /private/workflow.json --run-id RUN_ID
+```
+
+This command does not prepare or bind the listener, enter its lifespan, poll a worker, acknowledge the journal, dispatch, or write to PostgreSQL. It requires an exact match of the original deployment and ordered workflow-pin scope fingerprint before any PostgreSQL connection, and holds the cooperative journal lock while inspecting. A still-active journal cannot be reviewed. Runtime role and activation checks, service subject eligibility, task/context authorization, exact graph digest verification and recovery gates still apply. A missing, changed or inaccessible record or admission notification fails the command; it does not return a partial success.
+
+The private JSON output reports the recorded journal state, current per-pin task state counts, unique task count across overlapping graphs, currently assigned admissions and claim states (including expired and unknown outcomes even when the graph is cancelled or closed), and verified admission notifications. It uses the existing execution role in a serializable read-only snapshot, then the distinct outbox role in a separate read-only snapshot to verify immutable admission notifications. It neither consumes nor acknowledges delivery events and does not report lease tokens or claim identifiers. A successful comparison means only that current evidence was observed; the two snapshots are not an atomic cross-role snapshot. Other authorized activity can change state, and shared task records cannot attribute a claim or result to a particular past supervisor invocation. A completed local observation may no longer match the current graph; missing claim evidence is not proof of absence of historical work. Every report requires operator review and never authorizes replay, recovery or automatic acknowledgement. Use native human recovery operations for any additional authorized inspection or resolution.
