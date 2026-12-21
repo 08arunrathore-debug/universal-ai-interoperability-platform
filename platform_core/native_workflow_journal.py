@@ -136,11 +136,21 @@ class NativeWorkflowJournal:
         finally:
             os.close(fd)
 
-    def start(self,digest):
+    def start(self,digest,*,before_start=None):
+        """Optionally inspect startup gates under the same cooperative run lock."""
+        if before_start is not None and not callable(before_start):
+            raise ValueError("callable startup inspection required")
         if self._fd is not None or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",digest):
             raise ValueError("valid unused journal and scope fingerprint required")
         fd=self._lock(self.path)
         try:
+            if before_start is not None:
+                # Do not hold a SQLite write transaction during native inspection.
+                with self._connection(read_only=True) as conn:
+                    self._verify(conn)
+                    if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
+                        raise RuntimeError("prior run requires operator inspection")
+                before_start()
             run_id=uuid4().hex
             with self._connection() as conn:
                 self._verify(conn)

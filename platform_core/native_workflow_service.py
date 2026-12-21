@@ -4,8 +4,9 @@ from threading import Event, Lock
 
 from fastapi import FastAPI
 
-from .native_deployment import NativeDeployment, guard_native_listener
+from .native_deployment import DeploymentError, NativeDeployment, guard_native_listener
 from .native_workflow_journal import NativeWorkflowJournal, scope_digest
+from .native_workflow_reconciliation import _native_preflight
 from .postgres_workload_api import _ServiceDatabase
 from .postgres_workflow_scheduler import PostgresWorkflowScheduler
 from .postgres_workflow_supervisor import PostgresWorkflowSupervisor
@@ -15,11 +16,14 @@ from .postgres_workflow_worker import WorkflowWorkerPin
 class NativeWorkflowService:
     """Host-configured workload pins, not an HTTP scheduling or activation API."""
 
-    def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0,journal=None):
+    def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0,journal=None,
+                 require_operational_preflight=False):
         if (type(deployment) is not NativeDeployment
                 or deployment.schema_version not in (18,19)
                 or set(deployment.databases)!={"execution","outbox"}
                 or (journal is not None and type(journal) is not NativeWorkflowJournal)
+                or type(require_operational_preflight) is not bool
+                or (require_operational_preflight and journal is None)
                 or type(pins) not in (list,tuple) or not pins
                 or any(type(pin) is not WorkflowWorkerPin for pin in pins)):
             raise ValueError("dedicated execution/outbox deployment and workflow pins required")
@@ -36,6 +40,8 @@ class NativeWorkflowService:
         self._app_built=False
         self._report=None
         self._journal=journal
+        self._startup_pins=tuple(pins)
+        self._require_operational_preflight=require_operational_preflight
         self._journal_scope=scope_digest(deployment,pins) if journal is not None else None
         self._journal_state="not_started" if journal is not None else "disabled"
         self._run_id=None
@@ -73,8 +79,19 @@ class NativeWorkflowService:
                 raise RuntimeError("workflow service cannot restart; inspect outcome first")
             self._started=True
             if self._journal is not None:
-                self._run_id=self._journal.start(self._journal_scope)
+                if self._require_operational_preflight:
+                    self._run_id=self._journal.start(self._journal_scope,before_start=self._check_operational_start)
+                else:
+                    self._run_id=self._journal.start(self._journal_scope)
                 self._journal_state="pending"
+
+    def _check_operational_start(self):
+        try:
+            _,blockers=_native_preflight(self.deployment,self._startup_pins)
+        except Exception:
+            raise DeploymentError("native workflow startup evidence unavailable") from None
+        if blockers:
+            raise DeploymentError("native workflow operational startup blocked")
 
     def _run(self):
         try:
