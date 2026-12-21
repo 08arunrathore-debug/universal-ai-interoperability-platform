@@ -205,6 +205,19 @@ class NativeWorkflowJournal:
         return dict(runs=records,pending_review=pending,authority="host_local_observation")
 
     @contextmanager
+    def preflight(self):
+        """Read pending review gate while excluding cooperating local writers."""
+        fd=self._lock(self.path)
+        try:
+            with self._connection(read_only=True) as conn:
+                conn.execute("BEGIN")
+                version=self._verify(conn)
+                pending=conn.execute("SELECT count(*) FROM workflow_runs WHERE "+_PENDING).fetchone()[0]
+            yield dict(version=version,pending_review=pending)
+        finally:
+            os.close(fd)
+
+    @contextmanager
     def review(self,run_id,digest):
         """Read one exact matching run under the cooperative local lock."""
         if (type(run_id) is not str or not re.fullmatch(r"[a-f0-9]{32}",run_id)
