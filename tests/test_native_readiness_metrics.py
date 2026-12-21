@@ -1,9 +1,12 @@
 """Opt-in durable native readiness counters and bounded private probe behavior."""
 import asyncio
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
+import sqlite3
+import time
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +36,62 @@ class MetricsTests(unittest.TestCase):
                 reopened.snapshot()
             with self.assertRaises(ValueError):
                 NativeReadinessMetrics(path)
+
+    def test_concurrent_reads_and_writes_use_one_connection_at_a_time(self):
+        with TemporaryDirectory() as tmp:
+            store=NativeReadinessMetrics(Path(tmp)/"metrics.sqlite")
+            original=store._connection
+            gate=Lock()
+            active=peak=0
+            @contextmanager
+            def instrumented():
+                nonlocal active,peak
+                with gate:
+                    active+=1
+                    peak=max(peak,active)
+                try:
+                    # Force overlap if the store does not serialize access.
+                    time.sleep(0.01)
+                    with original() as conn:
+                        yield conn
+                finally:
+                    with gate:
+                        active-=1
+            def operation(index):
+                if index%2:
+                    store.record("passed")
+                else:
+                    store.snapshot()
+            with patch.object(store,"_connection",side_effect=instrumented):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(operation,range(24)))
+            self.assertEqual(peak,1)
+            self.assertEqual(store.snapshot()["probe_outcomes"]["passed"],12)
+
+    def test_contention_failure_does_not_retry_or_increment(self):
+        with TemporaryDirectory() as tmp:
+            store=NativeReadinessMetrics(Path(tmp)/"metrics.sqlite")
+            # An independent writer can still hold SQLite's lock. Keep the
+            # production busy-timeout behavior, and ensure it fails closed.
+            with sqlite3.connect(store.path) as external:
+                external.execute("BEGIN IMMEDIATE")
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.record("passed")
+                external.rollback()
+            self.assertEqual(store.snapshot()["probes_total"],0)
+            # Lock is released even after database failure.
+            store.record("passed")
+            self.assertEqual(store.snapshot()["probes_total"],1)
+
+    def test_local_access_timeout_does_not_open_database(self):
+        with TemporaryDirectory() as tmp:
+            store=NativeReadinessMetrics(Path(tmp)/"metrics.sqlite")
+            with store._access:
+                with patch.object(store,"_connection") as connection:
+                    with self.assertRaises(TimeoutError):
+                        store.record("passed")
+                    connection.assert_not_called()
+            self.assertEqual(store.snapshot()["probes_total"],0)
 
     def test_symlink_and_deleted_file_rejected(self):
         with TemporaryDirectory() as tmp:
