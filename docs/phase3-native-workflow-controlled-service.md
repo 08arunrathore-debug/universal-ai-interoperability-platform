@@ -70,7 +70,7 @@ python -m platform_core.native_workflow_launcher history --journal /private/work
 
 The check command only reads an initialized journal. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
 
-An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Only then explicitly attest review of the matching local run ID:
+An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Prefer the evidence-bound review command below. If the original trusted native evidence is inaccessible and independently authorized inspection has been completed, the legacy manual attestation remains available for the matching local run ID:
 
 ```sh
 python -m platform_core.native_workflow_launcher acknowledge --journal /private/workflow-history.sqlite --run-id RUN_ID --confirm-inspected
@@ -89,3 +89,22 @@ python -m platform_core.native_workflow_launcher reconcile --config /private/wor
 This command does not prepare or bind the listener, enter its lifespan, poll a worker, acknowledge the journal, dispatch, or write to PostgreSQL. It requires an exact match of the original deployment and ordered workflow-pin scope fingerprint before any PostgreSQL connection, and holds the cooperative journal lock while inspecting. A still-active journal cannot be reviewed. Runtime role and activation checks, service subject eligibility, task/context authorization, exact graph digest verification and recovery gates still apply. A missing, changed or inaccessible record or admission notification fails the command; it does not return a partial success.
 
 The private JSON output reports the recorded journal state, current per-pin task state counts, unique task count across overlapping graphs, currently assigned admissions and claim states (including expired and unknown outcomes even when the graph is cancelled or closed), and verified admission notifications. It uses the existing execution role in a serializable read-only snapshot, then the distinct outbox role in a separate read-only snapshot to verify immutable admission notifications. It neither consumes nor acknowledges delivery events and does not report lease tokens or claim identifiers. A successful comparison means only that current evidence was observed; the two snapshots are not an atomic cross-role snapshot. Other authorized activity can change state, and shared task records cannot attribute a claim or result to a particular past supervisor invocation. A completed local observation may no longer match the current graph; missing claim evidence is not proof of absence of historical work. Every report requires operator review and never authorizes replay, recovery or automatic acknowledgement. Use native human recovery operations for any additional authorized inspection or resolution.
+
+
+### Evidence-bound operator review receipts
+
+New journals use local schema version 2. Existing version 1 journals remain readable and usable with their original manual attestation. Stop the supervisor, back up the private journal, and explicitly upgrade a version 1 file before requesting a review receipt:
+
+```sh
+python -m platform_core.native_workflow_launcher upgrade-history --journal /private/workflow-history.sqlite
+```
+
+The upgrade holds the journal lock and preserves existing records and pending reviews. Reconciliation returns a `review_digest` binding the run, scope, local state and observed native task, claim, attempt, outcome and notification identities. Read and independently assess the report; resolve nonterminal claims via the authorized native operations. To attest the matching current evidence:
+
+```sh
+python -m platform_core.native_workflow_launcher acknowledge-reviewed --config /private/workflow.json --run-id RUN_ID --review-digest REVIEW_DIGEST --confirm-inspected
+```
+
+The command revalidates runtime authorization and scope, and re-observes evidence under the local journal lock. If the evidence changed, access fails, or an assigned claim is still claimed, started or expired, it refuses to acknowledge. An unknown terminal outcome still requires independent human assessment and is not permission to retry. A receipt and the acknowledgement timestamp commit together in SQLite; failure does not clear the pending review. The prior outcome is unchanged. History shows the receipt for evidence-bound review and null for legacy manual acknowledgements in version 2. No provider or execution dispatch is called.
+
+The digest is a correlation fingerprint, not a signature, authenticated operator identity, historical attribution or global database fence. The execution and outbox snapshots remain separate; other authorized activity may change the database after inspection. A review receipt attests matching observed evidence and explicit operator consent, not proof of success or permission to replay. No new PostgreSQL grants, migrations, or production activation are required.
