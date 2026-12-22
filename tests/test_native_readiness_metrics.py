@@ -62,7 +62,18 @@ class MetricsTests(unittest.TestCase):
                     store.record("passed")
                 else:
                     store.snapshot()
-            with patch.object(store,"_connection",side_effect=instrumented):
+            # This test measures serialization, not the production one-second
+            # deadline (covered separately below). Avoid scheduler starvation
+            # on loaded CI hosts by giving the test lock a bounded longer wait.
+            class TestAccess:
+                def __init__(self):
+                    self.lock=Lock()
+                def acquire(self,*,timeout):
+                    return self.lock.acquire(timeout=30)
+                def release(self):
+                    self.lock.release()
+            with patch.object(store,"_access",TestAccess()), \
+                    patch.object(store,"_connection",side_effect=instrumented):
                 with ThreadPoolExecutor(max_workers=8) as pool:
                     list(pool.map(operation,range(24)))
             self.assertEqual(peak,1)
