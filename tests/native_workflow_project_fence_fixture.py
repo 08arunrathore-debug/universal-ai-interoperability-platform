@@ -18,10 +18,14 @@ from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
 
 
-def verify_project_claim_race(test,database,roles,*,schema_version=18):
+def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_activation=None):
     """Race two independently admitted disjoint graphs in disposable CI databases."""
     test.assertIn(schema_version,(18,19))
-    expected_db="uai_ci_test" if schema_version==18 else "uai_ci_v19_reference"
+    expected_db="uai_ci_test" if schema_version==18 else (
+        "uai_ci_v19_fenced" if recovery_activation is not None else "uai_ci_v19_reference")
+    if recovery_activation is not None:
+        test.assertEqual(schema_version,19)
+        test.assertRegex(recovery_activation,r"^[a-f0-9]{64}$")
     test.assertEqual((database.target.database,database.target.role),(expected_db,"uai_ci_owner"))
     project="native-workflow-fence-race"
     tenant="workflow-fence-ci"
@@ -34,10 +38,16 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18):
                          (*key,actor.user_id))
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,%s)",
                          (tenant,actor.user_id,"service" if actor==worker else "human"))
-    admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None)
+    if recovery_activation is not None:
+        with database.transaction(read_only=True) as conn:
+            test.assertEqual(conn.execute("""SELECT count(*) FROM uai_recovery_fence.historical_projects
+                WHERE tenant_id=%s AND project_id=%s""",key).fetchone(),(0,))
+    admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None,
+        recovery_activation=recovery_activation)
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision(*key,32)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
+        recovery_activation=recovery_activation).provision(*key,32)
     intents=PostgresTaskIntentStore(roles["intent"])
     registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
 
