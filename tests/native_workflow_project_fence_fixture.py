@@ -47,7 +47,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
-        recovery_activation=recovery_activation).provision(*key,32)
+        recovery_activation=recovery_activation).provision(*key,48)
     intents=PostgresTaskIntentStore(roles["intent"])
     registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
 
@@ -213,6 +213,44 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         test.assertFalse(PostgresWorkflowScheduler._project_claim_pending(conn,other,project))
     test.assertEqual(snapshot(),after)
 
+    # Independently review and admit a third graph to the other service
+    # principal while the original worker's claim remains unresolved.
+    third=intents.submit(writer,project,"agent","Independent worker task","race-third",
+        ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+    third_id=third["task_id"]
+    intents.decide(reviewer,project,third_id,True,expected_revision=1,binding=third["binding"])
+    third_pin=registry.create(writer,project,{third_id:[]},request_key="race-graph-third")
+    preview=scheduler().preview(reviewer,project,third_pin["workflow_id"],other.user_id,
+        expected_digest=third_pin["content_hash"])
+    test.assertEqual(preview["task_id"],third_id)
+    admitted=scheduler().approve(reviewer,project,third_pin["workflow_id"],other.user_id,
+        expected_digest=third_pin["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+    test.assertFalse(admitted["dispatch_enabled"])
+    prior=snapshot()
+    test.assertEqual(len(prior["admissions"]),3)
+    test.assertEqual(sum(row[3] for row in prior["admissions"]),48)
+    test.assertEqual(prior["claims"],after["claims"])
+    independent=scheduler().worker_step(other,project,third_pin["workflow_id"],
+        expected_digest=third_pin["content_hash"])
+    test.assertEqual(independent["state"],"claim_acquired")
+    test.assertEqual(independent["claim"]["task_id"],third_id)
+    test.assertFalse(independent["dispatch_enabled"])
+    concurrent=snapshot()
+    test.assertCountEqual(concurrent["claims"],after["claims"]+[
+        (third_id,other.user_id,independent["claim"]["claim_id"])])
+    test.assertCountEqual(concurrent["events"],prior["events"]+[(third_id,"execution.claimed")])
+    test.assertCountEqual(concurrent["audit"],prior["audit"]+[
+        ("execution.claim",third_id,other.user_id),
+        ("workflow.claim",third_pin["workflow_id"],other.user_id)])
+    test.assertEqual(concurrent["outcomes"],[])
+    before=prior
+    assert_no_dispatch(concurrent)
+    with test.assertRaises(Conflict) as still_blocked:
+        scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
+    test.assertEqual(str(still_blocked.exception),"project worker has an unresolved claim; inspect current state")
+    test.assertEqual(snapshot(),concurrent)
+    quarantine(third_id,independent["claim"]["claim_id"])
+
     quarantine(winner,claim["claim_id"])
     inspected=scheduler().worker_step(worker,project,pins[winner]["workflow_id"],
         expected_digest=pins[winner]["content_hash"])
@@ -225,8 +263,9 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     quarantine(loser,second["claim"]["claim_id"])
     final=snapshot()
     test.assertCountEqual(final["claims"],[
-        (winner,worker.user_id,claim["claim_id"]),(loser,worker.user_id,second["claim"]["claim_id"])])
-    test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown")])
+        (winner,worker.user_id,claim["claim_id"]),(loser,worker.user_id,second["claim"]["claim_id"]),
+        (third_id,other.user_id,independent["claim"]["claim_id"])])
+    test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown"),(third_id,"unknown")])
     assert_no_dispatch(final)
     print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
           "restart barrier and explicit quarantine verified")
