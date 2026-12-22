@@ -197,3 +197,31 @@ a disjoint-cohort claim racing the separate outbox observation, and the
 required disposable native task scenario checks a blocked disjoint graph and
 subsequent clearance against actual PostgreSQL roles. The recovered v19 TLS
 launcher rehearsal enables the strict gate and verifies the bound observation.
+
+### Required simultaneous PostgreSQL claim-race acceptance
+
+The disposable v18 native runtime-role gate also provisions a separate fixture
+project with two distinct immutable one-node graphs, independently reviewed
+admissions, a cumulative reservation of 32 fixture output tokens and no
+provider or dispatch integration. Two guarded schedulers use separate actual
+PostgreSQL connections and admission notification reads. A bounded test-only
+barrier pauses both serializable write transactions after the genuine empty
+project/worker predicate read, before either can insert a claim. The test
+requires different PostgreSQL backend PIDs, the restricted execution role,
+exactly one committed claim and one transaction conflict, with no retry.
+
+An owner read-only inventory verifies that the losing transaction leaves no
+claim, audit event or outbox event; both existing reservations are unchanged
+and there are no attempts, dispatch consents, delivery leases or receipts.
+A fresh guarded scheduler must then reject the disjoint losing graph, even
+after real claim expiry. Only explicit human quarantine through the existing
+native attempt role clears the nonterminal barrier. The original graph still
+requires inspection of its terminal unknown outcome, while an independently
+admitted disjoint graph may acquire its own claim. Both disposable claims
+are quarantined; no execution or provider result is fabricated.
+
+This exercises the cooperating protocol under actual simultaneous transactions,
+not a database-wide exclusion guarantee or multi-host production load trial.
+The existing v19 TLS compatibility and preflight gates remain separate; the
+race-specific fixture runs in the v18 disposable database. Successful hosted
+CI is required before treating the acceptance as observed evidence.

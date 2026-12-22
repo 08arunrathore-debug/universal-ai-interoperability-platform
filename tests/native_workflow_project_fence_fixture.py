@@ -1,0 +1,204 @@
+"""Required live PostgreSQL acceptance for the opt-in project claim fence.
+
+Only called from the existing disposable native runtime-role integration gate.
+The synchronization point observes the real predicate read; it does not replace
+the scheduler's database query, validation, claim, or transaction handling.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import time
+
+from platform_core.context_store import Conflict, Principal
+from platform_core.model_gateway import LocalModelTarget
+from platform_core.postgres_deployment_registry import DeploymentAdmin
+from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
+from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
+from platform_core.postgres_task_intents import PostgresTaskIntentStore
+from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
+from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+
+
+def verify_project_claim_race(test,database,roles):
+    """Race two independently admitted disjoint graphs in the v18 CI database."""
+    test.assertEqual((database.target.database,database.target.role),("uai_ci_test","uai_ci_owner"))
+    project="native-workflow-fence-race"
+    tenant="workflow-fence-ci"
+    writer,reviewer,worker=(Principal(tenant,actor) for actor in ("requester","reviewer","worker"))
+    key=(tenant,project)
+    with database.transaction() as conn:
+        conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",key)
+        for actor in (writer,reviewer,worker):
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
+                         (*key,actor.user_id))
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,%s)",
+                         (tenant,actor.user_id,"service" if actor==worker else "human"))
+    admin=DeploymentAdmin(database)
+    admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
+    admin.provision_agent(*key,"agent","model",["text.generate"])
+    ExecutionBudgetAdmin(database).provision(*key,32)
+    intents=PostgresTaskIntentStore(roles["intent"])
+    registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
+
+    def scheduler():
+        return PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"],
+            require_project_claim_fence=True)
+
+    pins={}
+    for name in ("first","second"):
+        task=intents.submit(writer,project,"agent","Synthetic race task","race-"+name,
+            ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+        ident=task["task_id"]
+        intents.decide(reviewer,project,ident,True,expected_revision=1,binding=task["binding"])
+        pin=registry.create(writer,project,{ident:[]},request_key="race-graph-"+name)
+        pins[ident]=pin
+        preview=scheduler().preview(reviewer,project,pin["workflow_id"],worker.user_id,
+            expected_digest=pin["content_hash"])
+        test.assertEqual(preview["task_id"],ident)
+        admitted=scheduler().approve(reviewer,project,pin["workflow_id"],worker.user_id,
+            expected_digest=pin["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+        test.assertFalse(admitted["dispatch_enabled"])
+    test.assertEqual(len({pin["workflow_id"] for pin in pins.values()}),2)
+
+    def snapshot():
+        # The owner only reads fixture evidence. All claims, approvals and
+        # recovery writes use their normal restricted runtime roles.
+        with database.transaction(read_only=True) as conn:
+            def rows(table,columns,order):
+                return conn.execute("SELECT "+columns+" FROM uai_persistence."+table+
+                    " WHERE tenant_id=%s AND project_id=%s ORDER BY "+order,key).fetchall()
+            return {
+                "admissions":rows("execution_admissions","task_id,worker,binding,tokens","task_id"),
+                "claims":rows("execution_claims","task_id,worker,claim_id","task_id"),
+                "events":rows("execution_outbox","task_id,kind","task_id,kind"),
+                "audit":rows("audit_events","operation,resource_id,actor_id","operation,resource_id,actor_id"),
+                "attempts":rows("execution_attempts","task_id","task_id"),
+                "outcomes":rows("execution_outcomes","task_id,status","task_id"),
+                "consents":rows("local_dispatch_consents","task_id","task_id"),
+                "leases":rows("outbox_leases","event_id","event_id"),
+                "receipts":rows("outbox_receipts","event_id","event_id"),
+            }
+
+    before=snapshot()
+    test.assertEqual(len(before["admissions"]),2)
+    test.assertEqual(sum(row[3] for row in before["admissions"]),32)
+    for name in ("claims","attempts","outcomes","consents","leases","receipts"):
+        test.assertEqual(before[name],[])
+    gate=Barrier(2,timeout=20)
+
+    class RacingScheduler(PostgresWorkflowScheduler):
+        def __init__(self):
+            super().__init__(roles["execution"],outbox_database=roles["outbox"],
+                             require_project_claim_fence=True)
+            self.observations=[]
+
+        def _project_claim_pending(self,conn,actor,scope):
+            pending=super()._project_claim_pending(conn,actor,scope)
+            # These values come from the actual write transaction, not a fake
+            # connection. Distinct PIDs and a barrier prove both snapshots read
+            # the empty predicate before either can insert or commit.
+            identity=conn.execute("""SELECT pg_catalog.pg_backend_pid(),current_user,
+                pg_catalog.current_setting('transaction_isolation'),
+                pg_catalog.current_setting('transaction_read_only')""").fetchone()
+            self.observations.append((pending,identity))
+            test.assertIs(pending,False)
+            gate.wait()
+            return pending
+
+    racers=[RacingScheduler(),RacingScheduler()]
+
+    def run_once(racer,pin):
+        try:
+            # claim_next reads the genuine immutable admission notification
+            # and performs exactly one serializable final claim transaction.
+            result=racer.claim_next(worker,project,pin["workflow_id"],
+                expected_digest=pin["content_hash"],_single_inflight=True)
+        except Conflict as exc:
+            return "conflict",str(exc)
+        return "committed",result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures=[pool.submit(run_once,racer,pin)
+                 for racer,pin in zip(racers,pins.values(),strict=True)]
+        results=[future.result(timeout=60) for future in futures]
+    test.assertCountEqual([status for status,_ in results],["committed","conflict"])
+    observed=[]
+    for racer in racers:
+        test.assertEqual(len(racer.observations),1)
+        pending,identity=racer.observations[0]
+        test.assertFalse(pending)
+        test.assertEqual(identity[1:],(roles["execution"].target.role,"serializable","off"))
+        observed.append(identity[0])
+    test.assertEqual(len(set(observed)),2)
+    conflict=next(value for status,value in results if status=="conflict")
+    test.assertEqual(conflict,"context transaction conflicted; re-read before retrying")
+    result=next(value for status,value in results if status=="committed")
+    claim=result["claim"]
+    winner=claim["task_id"]
+    test.assertIn(winner,pins)
+    loser=next(task for task in pins if task!=winner)
+    test.assertEqual(result["workflow_id"],pins[winner]["workflow_id"])
+    test.assertEqual(result["event"]["task_id"],winner)
+    test.assertFalse(result["dispatch_enabled"])
+    test.assertFalse(claim["dispatch_enabled"])
+
+    def assert_no_dispatch(state):
+        for name in ("attempts","consents","leases","receipts"):
+            test.assertEqual(state[name],[])
+        test.assertEqual(state["admissions"],before["admissions"])
+
+    after=snapshot()
+    test.assertEqual(after["claims"],[(winner,worker.user_id,claim["claim_id"])])
+    test.assertCountEqual(after["events"],before["events"]+[(winner,"execution.claimed")])
+    test.assertCountEqual(after["audit"],before["audit"]+[
+        ("execution.claim",winner,worker.user_id),
+        ("workflow.claim",pins[winner]["workflow_id"],worker.user_id)])
+    test.assertEqual(after["outcomes"],[])
+    assert_no_dispatch(after)
+    pin=pins[loser]
+    with test.assertRaises(Conflict) as blocked:
+        scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
+    test.assertEqual(str(blocked.exception),"project worker has an unresolved claim; inspect current state")
+    test.assertEqual(snapshot(),after)
+
+    attempts=PostgresExecutionAttempts(roles["attempt"])
+
+    def quarantine(task,claim_id):
+        # Wait for the real one-second deadline, bounded by a monotonic
+        # fixture timeout. Expiry itself never permits another claim.
+        deadline=time.monotonic()+15
+        while True:
+            state=attempts.get(reviewer,project,task)["status"]
+            if state=="expired":
+                break
+            test.assertEqual(state,"claimed")
+            test.assertLess(time.monotonic(),deadline,"fixture claim did not expire")
+            time.sleep(0.05)
+        if task==winner:
+            with test.assertRaises(Conflict) as expired_block:
+                scheduler().worker_step(worker,project,pins[loser]["workflow_id"],
+                    expected_digest=pins[loser]["content_hash"])
+            test.assertEqual(str(expired_block.exception),
+                "project worker has an unresolved claim; inspect current state")
+        with test.assertRaises(ValueError):
+            attempts.recover_expired(reviewer,project,task,claim_id=claim_id,consent=False)
+        outcome=attempts.recover_expired(reviewer,project,task,claim_id=claim_id,consent=True)
+        test.assertEqual(outcome["status"],"unknown")
+        test.assertFalse(outcome["dispatch_enabled"])
+
+    quarantine(winner,claim["claim_id"])
+    inspected=scheduler().worker_step(worker,project,pins[winner]["workflow_id"],
+        expected_digest=pins[winner]["content_hash"])
+    test.assertEqual(inspected["state"],"inspection_required")
+    test.assertEqual(inspected["claim"]["claim_id"],claim["claim_id"])
+    second=scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
+    test.assertEqual(second["state"],"claim_acquired")
+    test.assertEqual(second["claim"]["task_id"],loser)
+    test.assertFalse(second["dispatch_enabled"])
+    quarantine(loser,second["claim"]["claim_id"])
+    final=snapshot()
+    test.assertCountEqual(final["claims"],[
+        (winner,worker.user_id,claim["claim_id"]),(loser,worker.user_id,second["claim"]["claim_id"])])
+    test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown")])
+    assert_no_dispatch(final)
+    print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
+          "restart barrier and explicit quarantine verified")
