@@ -71,13 +71,13 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         test.assertFalse(admitted["dispatch_enabled"])
     test.assertEqual(len({pin["workflow_id"] for pin in pins.values()}),2)
 
-    def snapshot():
+    def snapshot(scope=key):
         # The owner only reads fixture evidence. All claims, approvals and
         # recovery writes use their normal restricted runtime roles.
         with database.transaction(read_only=True) as conn:
             def rows(table,columns,order):
                 return conn.execute("SELECT "+columns+" FROM uai_persistence."+table+
-                    " WHERE tenant_id=%s AND project_id=%s ORDER BY "+order,key).fetchall()
+                    " WHERE tenant_id=%s AND project_id=%s ORDER BY "+order,scope).fetchall()
             return {
                 "admissions":rows("execution_admissions","task_id,worker,binding,tokens","task_id"),
                 "claims":rows("execution_claims","task_id,worker,claim_id","task_id"),
@@ -177,12 +177,12 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
 
     attempts=PostgresExecutionAttempts(roles["attempt"])
 
-    def quarantine(task,claim_id):
+    def quarantine(task,claim_id,*,scope=project):
         # Wait for the real one-second deadline, bounded by a monotonic
         # fixture timeout. Expiry itself never permits another claim.
         deadline=time.monotonic()+15
         while True:
-            state=attempts.get(reviewer,project,task)["status"]
+            state=attempts.get(reviewer,scope,task)["status"]
             if state=="expired":
                 break
             test.assertEqual(state,"claimed")
@@ -195,8 +195,8 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             test.assertEqual(str(expired_block.exception),
                 "project worker has an unresolved claim; inspect current state")
         with test.assertRaises(ValueError):
-            attempts.recover_expired(reviewer,project,task,claim_id=claim_id,consent=False)
-        outcome=attempts.recover_expired(reviewer,project,task,claim_id=claim_id,consent=True)
+            attempts.recover_expired(reviewer,scope,task,claim_id=claim_id,consent=False)
+        outcome=attempts.recover_expired(reviewer,scope,task,claim_id=claim_id,consent=True)
         test.assertEqual(outcome["status"],"unknown")
         test.assertFalse(outcome["dispatch_enabled"])
 
@@ -249,6 +249,71 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
     test.assertEqual(str(still_blocked.exception),"project worker has an unresolved claim; inspect current state")
     test.assertEqual(snapshot(),concurrent)
+
+    # The predicate is project-scoped as well as worker-scoped. Give the
+    # original principal a separately authorized admission in another project
+    # while its first project's unresolved claim still exists.
+    separate="native-workflow-fence-other-project"
+    separate_key=(tenant,separate)
+    with database.transaction() as conn:
+        conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",separate_key)
+        for actor in (writer,reviewer,worker):
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
+                         (*separate_key,actor.user_id))
+    admin.provision_model(*separate_key,"model",LocalModelTarget("fixture:tag","a"*64,64))
+    admin.provision_agent(*separate_key,"agent","model",["text.generate"])
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
+        recovery_activation=recovery_activation).provision(*separate_key,16)
+    cross=intents.submit(writer,separate,"agent","Independent project task","race-cross-project",
+        ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+    cross_id=cross["task_id"]
+    intents.decide(reviewer,separate,cross_id,True,expected_revision=1,binding=cross["binding"])
+    cross_pin=registry.create(writer,separate,{cross_id:[]},request_key="race-graph-cross-project")
+    preview=scheduler().preview(reviewer,separate,cross_pin["workflow_id"],worker.user_id,
+        expected_digest=cross_pin["content_hash"])
+    test.assertEqual(preview["task_id"],cross_id)
+    admitted=scheduler().approve(reviewer,separate,cross_pin["workflow_id"],worker.user_id,
+        expected_digest=cross_pin["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+    test.assertFalse(admitted["dispatch_enabled"])
+    cross_before=snapshot(separate_key)
+    test.assertEqual(len(cross_before["admissions"]),1)
+    test.assertEqual(cross_before["admissions"][0][3],16)
+    for name in ("claims","attempts","outcomes","consents","leases","receipts"):
+        test.assertEqual(cross_before[name],[])
+    with scheduler()._tx(read_only=True) as conn:
+        test.assertTrue(PostgresWorkflowScheduler._project_claim_pending(conn,worker,project))
+        test.assertFalse(PostgresWorkflowScheduler._project_claim_pending(conn,worker,separate))
+    test.assertEqual(snapshot(),concurrent)
+    cross_result=scheduler().worker_step(worker,separate,cross_pin["workflow_id"],
+        expected_digest=cross_pin["content_hash"])
+    test.assertEqual(cross_result["state"],"claim_acquired")
+    test.assertEqual(cross_result["claim"]["task_id"],cross_id)
+    test.assertFalse(cross_result["dispatch_enabled"])
+    cross_claim=cross_result["claim"]["claim_id"]
+    cross_after=snapshot(separate_key)
+    test.assertEqual(cross_after["claims"],[(cross_id,worker.user_id,cross_claim)])
+    test.assertCountEqual(cross_after["events"],cross_before["events"]+[(cross_id,"execution.claimed")])
+    test.assertCountEqual(cross_after["audit"],cross_before["audit"]+[
+        ("execution.claim",cross_id,worker.user_id),
+        ("workflow.claim",cross_pin["workflow_id"],worker.user_id)])
+    test.assertEqual(cross_after["admissions"],cross_before["admissions"])
+    for name in ("attempts","outcomes","consents","leases","receipts"):
+        test.assertEqual(cross_after[name],[])
+    test.assertEqual(snapshot(),concurrent)
+    with test.assertRaises(Conflict) as cross_blocked:
+        scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
+    test.assertEqual(str(cross_blocked.exception),"project worker has an unresolved claim; inspect current state")
+    test.assertEqual(snapshot(),concurrent)
+    test.assertEqual(snapshot(separate_key),cross_after)
+    quarantine(cross_id,cross_claim,scope=separate)
+    cross_final=snapshot(separate_key)
+    test.assertEqual(cross_final["claims"],cross_after["claims"])
+    test.assertEqual(cross_final["outcomes"],[(cross_id,"unknown")])
+    test.assertEqual(cross_final["admissions"],cross_before["admissions"])
+    for name in ("attempts","consents","leases","receipts"):
+        test.assertEqual(cross_final[name],[])
+    test.assertEqual(snapshot(),concurrent)
+
     quarantine(third_id,independent["claim"]["claim_id"])
 
     quarantine(winner,claim["claim_id"])
@@ -268,4 +333,4 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown"),(third_id,"unknown")])
     assert_no_dispatch(final)
     print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
-          "restart barrier and explicit quarantine verified")
+          "restart barrier, independent worker/project isolation and explicit quarantine verified")
