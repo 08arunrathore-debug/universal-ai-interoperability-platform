@@ -19,12 +19,14 @@ class NativeWorkflowService:
     """Host-configured workload pins, not an HTTP scheduling or activation API."""
 
     def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0,journal=None,
-                 require_operational_preflight=False,expected_preflight_digest=None):
+                 require_operational_preflight=False,expected_preflight_digest=None,
+                 require_project_claim_fence=False):
         if (type(deployment) is not NativeDeployment
                 or deployment.schema_version not in (18,19)
                 or set(deployment.databases)!={"execution","outbox"}
                 or (journal is not None and type(journal) is not NativeWorkflowJournal)
                 or type(require_operational_preflight) is not bool
+                or type(require_project_claim_fence) is not bool
                 or (require_operational_preflight and journal is None)
                 or (expected_preflight_digest is not None and (not require_operational_preflight
                     or type(expected_preflight_digest) is not str
@@ -35,7 +37,8 @@ class NativeWorkflowService:
         principal=pins[0].principal
         scheduler=PostgresWorkflowScheduler(
             _ServiceDatabase(deployment.runtime_database("execution"),principal),
-            outbox_database=_ServiceDatabase(deployment.runtime_database("outbox"),principal))
+            outbox_database=_ServiceDatabase(deployment.runtime_database("outbox"),principal),
+            require_project_claim_fence=require_project_claim_fence)
         self.deployment=deployment
         self._supervisor=PostgresWorkflowSupervisor(scheduler,pins,max_rounds=max_rounds,
                                                     interval_seconds=interval_seconds)
@@ -48,6 +51,7 @@ class NativeWorkflowService:
         self._startup_pins=tuple(pins)
         self._require_operational_preflight=require_operational_preflight
         self._expected_preflight_digest=expected_preflight_digest
+        self._require_project_claim_fence=require_project_claim_fence
         self._journal_scope=scope_digest(deployment,pins) if journal is not None else None
         self._journal_state="not_started" if journal is not None else "disabled"
         self._run_id=None
@@ -93,7 +97,8 @@ class NativeWorkflowService:
 
     def _check_operational_start(self):
         try:
-            evidence,blockers=_native_preflight(self.deployment,self._startup_pins)
+            options={"require_project_claim_fence":True} if self._require_project_claim_fence else {}
+            evidence,blockers=_native_preflight(self.deployment,self._startup_pins,**options)
         except Exception:
             raise DeploymentError("native workflow startup evidence unavailable") from None
         if blockers:
@@ -134,3 +139,4 @@ class NativeWorkflowService:
 
     def _request_stop(self):
         self._stop.set()
+

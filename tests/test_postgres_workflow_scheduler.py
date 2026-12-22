@@ -133,10 +133,11 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
         self.service.claim(self.w,"p",self.child,binding=admitted["binding"])
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],2)
-    def outbox_scheduler(self):
+    def outbox_scheduler(self,*,project_fence=False):
         outbox=PostgresDatabase(PostgresTarget("db","outbox"),lambda:None)
         outbox.transaction=self.f.transaction
-        return PostgresWorkflowScheduler(self.database,outbox_database=outbox)
+        return PostgresWorkflowScheduler(self.database,outbox_database=outbox,
+            require_project_claim_fence=project_fence)
 
     def prepare_poll(self):
         self.f.db.execute("""CREATE TABLE uai_persistence.execution_outbox
@@ -344,3 +345,81 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(next_result["claim"]["claim_id"],result["claim"]["claim_id"])
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
             (other_task,)).fetchone()[0],0)
+
+    def test_project_fence_blocks_disjoint_pin_on_restart_and_does_not_leak_identity(self):
+        self.prepare_poll()
+        self.notify_admission()
+        task,_,other,_=self.independent_cohort_member()
+        first=self.outbox_scheduler(project_fence=True).worker_step(self.w,"p",other["workflow_id"],
+            expected_digest=other["content_hash"])
+        self.assertEqual(first["state"],"claim_acquired")
+        scheduler=self.outbox_scheduler(project_fence=True)
+        from datetime import timedelta
+        for _ in range(2):
+            with patch.object(scheduler._outbox,"admission_event") as event:
+                with self.assertRaises(Conflict) as blocked:
+                    scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest)
+                event.assert_not_called()
+            for private in (task,first["claim"]["claim_id"],other["workflow_id"]):
+                self.assertNotIn(private,str(blocked.exception))
+            self.clock+=timedelta(seconds=100)
+        # Expiry does not clear the project fence; explicitly authorized native
+        # recovery records a terminal unknown outcome without replaying it.
+        self.attempts.recover_expired(self.r,"p",task,claim_id=first["claim"]["claim_id"],consent=True)
+        claimed=scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.assertEqual(claimed["claim"]["task_id"],self.child)
+        self.assertFalse(claimed["dispatch_enabled"])
+        # The original graph still requires inspection of its unknown outcome.
+        self.assertEqual(scheduler.worker_step(self.w,"p",other["workflow_id"],
+            expected_digest=other["content_hash"])["state"],"inspection_required")
+
+    def test_project_fence_rechecks_inside_claim_after_outbox_race(self):
+        self.prepare_poll()
+        self.notify_admission()
+        task,_,other,_=self.independent_cohort_member()
+        scheduler=self.outbox_scheduler(project_fence=True)
+        original=scheduler._outbox.admission_event
+        def race(*args):
+            event=original(*args)
+            other_result=self.outbox_scheduler(project_fence=True).worker_step(self.w,"p",
+                other["workflow_id"],expected_digest=other["content_hash"])
+            self.assertEqual(other_result["claim"]["task_id"],task)
+            return event
+        with patch.object(scheduler._outbox,"admission_event",side_effect=race):
+            with self.assertRaises(Conflict):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
+            (self.child,)).fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.outbox_receipts").fetchone()[0],0)
+
+    def test_project_fence_is_scoped_to_tenant_project_and_worker(self):
+        self.prepare_poll()
+        self.notify_admission()
+        # SQL-shaped scope fixture: unrelated claims may exist, but none may
+        # influence this worker's result (including claims from another tenant).
+        for tenant,project,worker in (("other","p",self.w.user_id),("t","other",self.w.user_id),
+                                      ("t","p",self.w2.user_id)):
+            self.f.db.execute("""INSERT INTO uai_persistence.execution_claims
+                (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
+                VALUES (?,?,?,?,?,?,?)""",(tenant,project,"unrelated",worker,"binding",
+                tenant+project+worker,self.clock.isoformat()))
+        self.assertEqual(self.outbox_scheduler(project_fence=True).worker_step(self.w,"p",self.workflow,
+            expected_digest=self.digest)["state"],"claim_acquired")
+
+    def test_project_fence_never_observes_unauthorized_graph_or_polls_on_read_failure(self):
+        self.prepare_poll()
+        self.notify_admission()
+        scheduler=self.outbox_scheduler(project_fence=True)
+        with patch.object(scheduler,"_project_claim_pending") as scope, \
+                patch.object(scheduler._outbox,"admission_event") as poll:
+            with self.assertRaises(IntegrityError):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest="sha256:"+"0"*64)
+            scope.assert_not_called()
+            poll.assert_not_called()
+        self.f.fail=("SELECT 1 FROM uai_persistence.execution_claims c","XX000")
+        with patch.object(scheduler._outbox,"admission_event") as poll:
+            with self.assertRaises(PersistenceError):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest)
+            poll.assert_not_called()
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+

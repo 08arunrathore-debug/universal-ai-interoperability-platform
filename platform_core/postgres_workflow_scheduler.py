@@ -29,7 +29,9 @@ def _schedule_binding(actor, project, workflow_id, digest, task, worker, native_
 class PostgresWorkflowScheduler:
     """Select and reserve one ready task, then claim via the native task fence."""
 
-    def __init__(self, database, *, outbox_database=None):
+    def __init__(self, database, *, outbox_database=None, require_project_claim_fence=False):
+        if type(require_project_claim_fence) is not bool:
+            raise ValueError("explicit project claim fence flag required")
         if outbox_database is not None and (
                 not isinstance(database,PostgresDatabase)
                 or not isinstance(outbox_database,PostgresDatabase)
@@ -37,6 +39,7 @@ class PostgresWorkflowScheduler:
                 or database.target.role == outbox_database.target.role):
             raise ValueError("separate native execution and outbox roles required")
         self._outbox = None if outbox_database is None else PostgresExecutionOutbox(outbox_database)
+        self._require_project_claim_fence = require_project_claim_fence
         self._admission = PostgresExecutionAdmission(database)
         self._tx = PostgresContextStore(database)._transaction
 
@@ -131,6 +134,26 @@ class PostgresWorkflowScheduler:
         return [(key,digest,self._graph(conn,worker,project,key,digest,
                 operation="task.execution.claim",subject="service")) for key,digest in pins]
 
+    @staticmethod
+    def _project_claim_pending(conn,worker,project):
+        """Only after current graph/service authorization; never expose other task IDs.
+
+        A durable claim without a matching terminal outcome blocks this worker
+        in this project, regardless of pin set. Expiry alone is not terminal.
+        """
+        row=conn.execute("""SELECT 1 FROM uai_persistence.execution_claims c
+            WHERE c.tenant_id=%s AND c.project_id=%s AND c.worker=%s
+            AND NOT EXISTS (SELECT 1 FROM uai_persistence.execution_outcomes o
+                WHERE o.tenant_id=c.tenant_id AND o.project_id=c.project_id
+                AND o.task_id=c.task_id AND o.claim_id=c.claim_id
+                AND o.status IN ('completed','unknown')) LIMIT 1""",
+            (worker.tenant_id,project,worker.user_id)).fetchone()
+        return row is not None
+
+    def _check_project_claim_fence(self,conn,worker,project):
+        if self._require_project_claim_fence and self._project_claim_pending(conn,worker,project):
+            raise Conflict("project worker has an unresolved claim; inspect current state")
+
     def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding,_outbox_poll=False,
               _single_inflight=False,_cohort=None):
         _identifier(task_id,"task_id")
@@ -148,6 +171,10 @@ class PostgresWorkflowScheduler:
                 for _,_,member in graphs:
                     if self._worker_barrier(conn,worker,project,member) is not None:
                         raise Conflict("workflow worker has an unresolved claim in pinned scope; inspect current state")
+            # This predicate read and the new claim share the serializable
+            # transaction. Cooperating claims on disjoint pins cannot both
+            # observe an empty scope and commit; no serialization retry.
+            self._check_project_claim_fence(conn,worker,project)
             if not any(n["task_id"] == task_id and n["status"] == "admitted" for n in graph["tasks"]):
                 raise Conflict("workflow task is not currently admitted and ready to claim")
             row = conn.execute("SELECT reviewer,worker FROM uai_persistence.execution_admissions WHERE "+_TASK,
@@ -258,6 +285,7 @@ class PostgresWorkflowScheduler:
                 if barrier is not None:
                     return dict(workflow_id=key,content_hash=digest,state="inspection_required",
                                 claim=barrier,dispatch_enabled=False)
+            self._check_project_claim_fence(conn,worker,project)
             graph=next(graph for key,_,graph in graphs if key==workflow_id)
             if all(node["status"]=="completed" for node in graph["tasks"]):
                 return dict(result,state="completed",claim=None)
@@ -268,3 +296,4 @@ class PostgresWorkflowScheduler:
         claim=acquired["claim"]
         return dict(result,state="claim_acquired",claim=dict(task_id=claim["task_id"],
             claim_id=claim["claim_id"],task_status="claimed",event_id=acquired["event"]["event_id"]))
+

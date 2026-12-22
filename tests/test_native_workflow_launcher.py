@@ -85,6 +85,19 @@ class WorkflowLauncherTests(unittest.TestCase):
             with self.assertRaises(DeploymentError):
                 load_config(self.config())
 
+    def test_project_claim_fence_is_explicit_and_passed_to_scheduler(self):
+        self.assertFalse(load_config(self.config()).require_project_claim_fence)
+        for invalid in (1,"true",None):
+            self.obj["require_project_claim_fence"]=invalid
+            with self.assertRaises(DeploymentError):
+                load_config(self.config())
+        self.obj["require_project_claim_fence"]=True
+        self.certificate()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}):
+            _,service=prepare(load_config(self.config()))
+        self.assertTrue(service._supervisor.scheduler._require_project_claim_fence)
+
     def test_no_ambient_or_extra_configuration(self):
         for name,value in (("bind","0.0.0.0"),("owner","owner"),("provider","remote"),("workers",2),
                            ("auto_restart",True)):
