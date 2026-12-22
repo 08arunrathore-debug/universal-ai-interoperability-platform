@@ -200,6 +200,19 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         test.assertEqual(outcome["status"],"unknown")
         test.assertFalse(outcome["dispatch_enabled"])
 
+    # Verify that the same project's unresolved claim does not fence a
+    # different worker. Use the real restricted execution-role transaction.
+    other=Principal(tenant,"other-worker")
+    with database.transaction() as conn:
+        conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
+                     (*key,other.user_id))
+        conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,'service')",
+                     (tenant,other.user_id))
+    with scheduler()._tx(read_only=True) as conn:
+        test.assertTrue(PostgresWorkflowScheduler._project_claim_pending(conn,worker,project))
+        test.assertFalse(PostgresWorkflowScheduler._project_claim_pending(conn,other,project))
+    test.assertEqual(snapshot(),after)
+
     quarantine(winner,claim["claim_id"])
     inspected=scheduler().worker_step(worker,project,pins[winner]["workflow_id"],
         expected_digest=pins[winner]["content_hash"])
