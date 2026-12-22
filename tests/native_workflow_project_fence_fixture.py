@@ -37,7 +37,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18):
     admin=DeploymentAdmin(database,schema_version=schema_version)
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
-    ExecutionBudgetAdmin(database).provision(*key,32)
+    ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision(*key,32)
     intents=PostgresTaskIntentStore(roles["intent"])
     registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
 
