@@ -34,7 +34,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18):
                          (*key,actor.user_id))
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,%s)",
                          (tenant,actor.user_id,"service" if actor==worker else "human"))
-    admin=DeploymentAdmin(database,schema_version=schema_version)
+    admin=DeploymentAdmin(database,schema_version=19 if schema_version==19 else None)
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None).provision(*key,32)
