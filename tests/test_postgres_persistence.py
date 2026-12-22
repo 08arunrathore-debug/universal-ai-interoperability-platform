@@ -799,6 +799,11 @@ class RealPostgresTests(unittest.TestCase):
                 from native_management_dashboard_fixture import verify_management_dashboard
                 asyncio.run(verify_management_dashboard(self,database,dsn,roles,role_dsns))
 
+            # Last native runtime-role scenario: separate disposable project,
+            # genuinely overlapping serializable claims on disjoint graph pins.
+            from native_workflow_project_fence_fixture import verify_project_claim_race
+            verify_project_claim_race(self,database,roles)
+
     async def _native_remote_mcp_checks(self,database,roles,writer,reviewer):
         import json
         import tempfile
