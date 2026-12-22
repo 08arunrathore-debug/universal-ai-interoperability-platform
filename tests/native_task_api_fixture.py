@@ -323,6 +323,17 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(local.calls,before_calls)
         test.assertFalse(supervised["dispatch_enabled"])
         test.assertNotIn("binding",str(supervised))
+        # A different pin set on another cooperating scheduler still observes
+        # the existing project/worker claim, without revealing the other graph.
+        fenced=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"],
+            require_project_claim_fence=True)
+        with test.assertRaises(Conflict) as blocked:
+            fenced.worker_step(worker,project,pending_pin.workflow_id,
+                expected_digest=pending_pin.expected_digest)
+        for private in (rid,handoff_claim["claim_id"],worker_pin.workflow_id):
+            test.assertNotIn(private,str(blocked.exception))
+        test.assertEqual(claim_inventory(),before_claims)
+        test.assertEqual(local.calls,before_calls)
         from platform_core.postgres_workflow_execution_api import create_postgres_workflow_execution_app
         with tempfile.TemporaryDirectory() as execution_tmp:
             execution_audit=ContextStore(Path(execution_tmp)/"execution-audit.sqlite")
@@ -403,6 +414,8 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(supervised["state"],"poll_limit")
         test.assertEqual(supervised["outcomes"]["completed"],1)
         test.assertEqual(supervised["outcomes"]["idle"],1)
+        test.assertEqual(fenced.worker_step(worker,project,pending_pin.workflow_id,
+            expected_digest=pending_pin.expected_digest)["state"],"idle")
         test.assertEqual(local.calls,2)
         from platform_core.postgres_workflow_scheduler_api import create_postgres_workflow_scheduler_app
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,4 +479,3 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(evaluate()["ready"],[])
         test.assertEqual(local.calls,2)
     print("Native task HTTP: independent approval, workload claim, consent-bound local dispatch and durable result verified")
-

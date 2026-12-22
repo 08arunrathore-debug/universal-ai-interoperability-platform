@@ -42,6 +42,7 @@ class WorkflowLaunchConfig:
     history_file:Path | None=None
     require_operational_preflight:bool=False
     expected_preflight_digest:str | None=None
+    require_project_claim_fence:bool=False
 
 
 def _bounded(value, minimum, maximum, *, fractional=False):
@@ -55,7 +56,7 @@ def load_config(path):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
-        if (type(obj) is not dict or not _FIELDS<=set(obj)<=_FIELDS|{"recovery_activation","history_file","require_operational_preflight","expected_preflight_digest"}
+        if (type(obj) is not dict or not _FIELDS<=set(obj)<=_FIELDS|{"recovery_activation","history_file","require_operational_preflight","expected_preflight_digest","require_project_claim_fence"}
                 or type(obj["version"]) is not int or obj["version"]!=1):
             raise ValueError("unsupported workflow configuration")
         schema=_bounded(obj["schema_version"],18,19)
@@ -77,6 +78,9 @@ def load_config(path):
         ca,cert,key=(_private(obj[field]) for field in ("db_ca","certificate","key"))
         history=_private(obj["history_file"]) if "history_file" in obj else None
         strict=obj.get("require_operational_preflight",False)
+        project_fence=obj.get("require_project_claim_fence",False)
+        if type(project_fence) is not bool:
+            raise ValueError("explicit project claim fence flag required")
         if type(strict) is not bool or (strict and history is None):
             raise ValueError("operational startup preflight requires a journal")
         expected=obj.get("expected_preflight_digest")
@@ -101,7 +105,7 @@ def load_config(path):
             cert,key,tuple(pins),_bounded(obj["max_rounds"],1,60),
             _bounded(obj["interval_seconds"],0.1,60,fractional=True),
             _bounded(obj["monitor_interval"],5,300),_bounded(obj["probe_deadline"],5,60),
-            schema,activation,history,strict,expected)
+            schema,activation,history,strict,expected,project_fence)
     except Exception:
         raise DeploymentError("invalid or unavailable private workflow configuration") from None
 
@@ -134,7 +138,8 @@ def prepare(config):
     service=NativeWorkflowService(deployment,config.pins,max_rounds=config.max_rounds,
                                   interval_seconds=config.interval_seconds,journal=journal,
                                   require_operational_preflight=config.require_operational_preflight,
-                                  expected_preflight_digest=config.expected_preflight_digest)
+                                  expected_preflight_digest=config.expected_preflight_digest,
+                                  require_project_claim_fence=config.require_project_claim_fence)
     app=service.create_app(monitor_interval=config.monitor_interval,probe_deadline=config.probe_deadline)
     server=uvicorn.Config(app,host="127.0.0.1",port=config.port,http="h11",lifespan="on",
         proxy_headers=False,access_log=False,log_level="warning",workers=1,reload=False,
@@ -188,8 +193,9 @@ def main(argv=None):
             if config.history_file is None:
                 raise DeploymentError("explicit initialized history file required")
             _check_server_certificate(config)
+            options={"require_project_claim_fence":True} if config.require_project_claim_fence else {}
             report=preflight_workflow_scope(_deployment(config),config.pins,
-                                            NativeWorkflowJournal(config.history_file))
+                                            NativeWorkflowJournal(config.history_file),**options)
             print(json.dumps(report),flush=True)
             if not report["preflight_passed"]:
                 parser.exit(2,"Native workflow operational preflight blocked; inspect before restart\n")

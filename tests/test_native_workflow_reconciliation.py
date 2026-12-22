@@ -268,6 +268,34 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.assertNotEqual(changed["preflight_digest"],before["preflight_digest"])
         self.assertNotIn("replacement-event",str(changed))
 
+    def test_project_claim_preflight_blocks_unpinned_nonterminal_without_identifiers(self):
+        # Pinned graph has no assigned claim; the existing claimed task is
+        # outside that graph and must not be disclosed in the report.
+        other=self.task("independent")
+        graph=self.registry.create(self.a,"p",{other:[]})
+        pin=WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])
+        def observe():
+            return preflight_workflow_scope(self.deployment,[pin],self.journal,
+                require_project_claim_fence=True)
+        legacy=self.preflight([pin])
+        self.assertTrue(legacy["preflight_passed"])
+        before=self.journal.path.read_bytes()
+        strict=observe()
+        self.assertFalse(strict["preflight_passed"])
+        self.assertTrue(strict["project_claim_pending"])
+        self.assertEqual(strict["blockers"],["project_worker_claim_pending"])
+        self.assertEqual(strict["assigned_claim_states"],{})
+        self.assertNotIn(self.ident,str(strict))
+        self.assertNotIn(self.claim["claim_id"],str(strict))
+        self.finish(self.start())
+        cleared=observe()
+        self.assertTrue(cleared["preflight_passed"])
+        self.assertFalse(cleared["project_claim_pending"])
+        self.assertNotEqual(cleared["preflight_digest"],strict["preflight_digest"])
+        self.assertNotEqual(cleared["preflight_digest"],legacy["preflight_digest"])
+        self.assertEqual(cleared["preflight_digest"],observe()["preflight_digest"])
+        self.assertEqual(before,self.journal.path.read_bytes())
+
     def test_v3_review_binds_startup_receipt_and_preserves_old_digest(self):
         self.finish(self.start(),result="private answer")
         legacy=self.record("completed")

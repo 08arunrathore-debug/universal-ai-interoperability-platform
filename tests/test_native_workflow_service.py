@@ -229,6 +229,23 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             worker.assert_called_once()
         self.assertEqual(journal.snapshot()["runs"][0]["state"],"completed")
 
+    async def test_project_fence_startup_blocker_prevents_journal_and_poll(self):
+        journal,_=self.journal_service(strict=True)
+        service=NativeWorkflowService(self.deployment,[self.pin],journal=journal,
+            require_operational_preflight=True,require_project_claim_fence=True)
+        app=service.create_app()
+        before=journal.path.read_bytes()
+        with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                patch("platform_core.native_workflow_service._native_preflight",
+                    return_value=({"project_claim_pending":True},["project_worker_claim_pending"])) as gate, \
+                patch.object(service._supervisor.scheduler,"worker_step") as worker:
+            with self.assertRaises(DeploymentError):
+                async with app.router.lifespan_context(app):
+                    self.fail("blocked project scope must not start")
+            gate.assert_called_once_with(self.deployment,(self.pin,),require_project_claim_fence=True)
+            worker.assert_not_called()
+        self.assertEqual(journal.path.read_bytes(),before)
+
     async def test_journal_records_terminal_and_hides_private_metadata(self):
         journal,service=self.journal_service()
         app=service.create_app()
@@ -354,3 +371,4 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.fail("failed receipt must not start")
             worker.assert_not_called()
         self.assertEqual(journal.snapshot()["runs"],[])
+

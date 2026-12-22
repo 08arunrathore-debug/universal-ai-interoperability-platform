@@ -153,3 +153,47 @@ The private `history` and `reconcile` outputs show `startup_receipt` (null for r
 The supervisor passes its complete ordered pin cohort to every worker step, including pins observed completed earlier in the same run. Before polling an admission notification, the execution role revalidates each exact graph, its owner and worker authorization, closure and any assigned claim requiring inspection. Inspection in another pin ends the run and identifies the actual affected pin only in the trusted in-process report. Status counters remain redacted.
 
 After outbox observation and before committing a new claim, the final serializable execution transaction reopens every pinned graph and rechecks its inspection barrier. A changed/closed/inaccessible graph or competing claim in any member fails closed; no automatic retry, new reservation or dispatch occurs. This narrows the race window and protects cooperating calls with the same authorized cohort; it does not create a persistent cross-host fence or prevent independent task APIs and workers using different cohorts from acting. Single-pin behavior is unchanged. The fresh v19 TLS rehearsal checks two exact graphs sharing the existing approved task and observes its claim through the second pin without a duplicate claim or provider call. Separate-task and post-outbox race tests exercise the guard with the SQL-shaped fixture.
+
+### Optional project/worker single-in-flight claim fence
+
+Set `"require_project_claim_fence": true` in the trusted private launcher
+configuration (or the corresponding explicit host service/scheduler constructor
+option). It defaults to false for existing deployments; every existing pin,
+authorization, inspection, consent and recovery check remains mandatory.
+
+In addition to the pinned cohort inspection, a guarded scheduler checks for
+any durable claim assigned to the same tenant, project and worker that has no
+matching completed or unknown terminal outcome. The check happens after current
+graph and service authorization, before outbox polling, and again inside the
+same serializable transaction as acquisition of a new claim. It returns only
+an identifier-free conflict for an unpinned claim; the worker/supervisor stops
+without retry, and the operator must inspect the existing native records.
+Between cooperating guarded claim transactions, PostgreSQL's serializable
+predicate reads prevent both disjoint pins from observing an empty scope and
+committing a new claim. No process-local mutex, new table, owner credentials,
+or grants are required. A committed claim remains a barrier across restarts
+and expired claims remain blocked until independently authorized native
+resolution records a terminal outcome. A terminal unknown outside the cohort
+is not a nonterminal claim; it never authorizes replay of that task, and
+unknown claims in a pinned graph still require inspection.
+
+The standalone and enforced startup preflight honor the same option and
+report only the boolean `project_claim_pending` and the fixed blocker
+`project_worker_claim_pending`. The strict preflight digest binds this
+additional gate and differs from a legacy pin-only digest even if both pass.
+The local journal and existing reconciliation scope remain pin-bound; use the
+authorized native task interfaces for separate review of unpinned records.
+Neither a passing preflight nor a terminal outcome is execution authorization.
+
+The fence applies only to cooperating schedulers that explicitly enable it
+using the same PostgreSQL database. It is not a database-wide uniqueness
+constraint, a global worker pool or an exclusion mechanism for direct task
+APIs, different projects/workers, or older unguarded schedulers. A noncooperating
+caller can still acquire a claim outside this protocol; run all cooperating
+workflow services with consistent reviewed configuration. No automatic
+acknowledgement, retry, dispatch, additional provider usage, migration or
+production activation is introduced. SQL-shaped regression tests simulate
+a disjoint-cohort claim racing the separate outbox observation, and the
+required disposable native task scenario checks a blocked disjoint graph and
+subsequent clearance against actual PostgreSQL roles. The recovered v19 TLS
+launcher rehearsal enables the strict gate and verifies the bound observation.

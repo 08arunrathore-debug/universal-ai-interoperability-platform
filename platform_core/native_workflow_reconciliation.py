@@ -84,8 +84,10 @@ def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review
                     historical_outcome_changed=False,dispatch_enabled=False)
 
 
-def preflight_workflow_scope(deployment,pins,journal):
+def preflight_workflow_scope(deployment,pins,journal,*,require_project_claim_fence=False):
     """Inspect current operational gates without reserving a run or claiming work."""
+    if type(require_project_claim_fence) is not bool:
+        raise ValueError("explicit project claim fence flag required")
     pins,_=_scope(deployment,pins,journal)
     with journal.preflight() as history:
         report=dict(journal_version=history["version"],pending_review=history["pending_review"],
@@ -94,22 +96,29 @@ def preflight_workflow_scope(deployment,pins,journal):
         if history["pending_review"]:
             return dict(report,preflight_passed=False,blockers=["pending_journal_review"],
                         native_evidence_checked=False)
-        evidence,blockers=_native_preflight(deployment,pins)
+        evidence,blockers=_native_preflight(deployment,pins,require_project_claim_fence=require_project_claim_fence)
         return dict(report,**evidence,preflight_passed=not blockers,blockers=blockers,
                     native_evidence_checked=True)
 
 
-def _native_preflight(deployment,pins):
+def _native_preflight(deployment,pins,*,require_project_claim_fence=False):
     """Shared native observation; caller is responsible for the local journal lock."""
-    evidence,graphs,tasks,events=_collect(deployment,pins,inspect_barriers=True)
+    evidence,graphs,tasks,events=_collect(deployment,pins,inspect_barriers=True,
+        require_project_claim_fence=require_project_claim_fence)
     blockers=[]
     if any(item["scheduling_closed"] for item in evidence["workflows"]):
         blockers.append("workflow_scheduling_closed")
     if evidence["inspection_required_workflows"]:
         blockers.append("native_claim_inspection_required")
+    if evidence.get("project_claim_pending"):
+        blockers.append("project_worker_claim_pending")
     # Bind exact observations, not volatile observation timestamps or raw identifiers.
-    evidence["preflight_digest"]=hashlib.sha256(json.dumps([
-        "native-workflow-preflight-v1",scope_digest(deployment,pins),graphs,tasks,events,blockers],
+    binding=["native-workflow-preflight-v1",scope_digest(deployment,pins),graphs,tasks,events,blockers]
+    # Preserve the legacy digest contract; a strict scope observation cannot
+    # be silently substituted for an older pin-only observation.
+    if require_project_claim_fence:
+        binding.extend(["project-worker-claim-fence-v1",evidence["project_claim_pending"]])
+    evidence["preflight_digest"]=hashlib.sha256(json.dumps(binding,
         sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
     return evidence,blockers
 
@@ -136,7 +145,7 @@ def _observe(deployment,pins,run_id,digest,recorded):
         **({"startup_receipt":recorded["startup_receipt"]} if "startup_receipt" in recorded else {}))
 
 
-def _collect(deployment,pins,*,inspect_barriers=False):
+def _collect(deployment,pins,*,inspect_barriers=False,require_project_claim_fence=False):
     actor,project=pins[0].principal,pins[0].project
     deployment.verify_runtime()
     execution=_ServiceDatabase(deployment.runtime_database("execution"),actor)
@@ -176,6 +185,9 @@ def _collect(deployment,pins,*,inspect_barriers=False):
                     task_evidence[task]["claim"]=claim
                     if claim is not None:
                         claims[claim["state"]]+=1
+        # All graph/service checks precede this broader, identifier-free read.
+        if require_project_claim_fence:
+            project_pending=PostgresWorkflowScheduler._project_claim_pending(conn,actor,project)
     # Outbox role has separate read permissions. A missing/inaccessible
     # notification or other error fails the whole report; no partial success.
     events=[]
@@ -191,4 +203,6 @@ def _collect(deployment,pins,*,inspect_barriers=False):
         unresolved_assigned_claims=sum(claims[state] for state in ("claimed","started","expired","unknown")))
     if inspect_barriers:
         evidence["inspection_required_workflows"]=barriers
+    if require_project_claim_fence:
+        evidence["project_claim_pending"]=project_pending
     return evidence,graph_evidence,task_evidence,events

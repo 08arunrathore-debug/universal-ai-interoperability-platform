@@ -32,7 +32,8 @@ def create_v19_workflow_service(test,database,roles,deployment,writer,worker,pro
         # TLS claim must validate both graphs without adding another reservation.
         second=registry.create(writer,project,{task_id:[]},request_key="native-v19-workflow-cohort")
         pins.append(WorkflowWorkerPin(worker,project,second["workflow_id"],second["content_hash"]))
-    service=NativeWorkflowService(scheduler_deployment,pins,max_rounds=1)
+    service=NativeWorkflowService(scheduler_deployment,pins,max_rounds=1,
+        require_project_claim_fence=True)
     return service,pin
 
 
@@ -155,7 +156,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             "workflows":[{"workflow_id":pin.workflow_id,"digest":pin.expected_digest}],
             "max_rounds":1,"interval_seconds":0.1,"monitor_interval":10,"probe_deadline":30,
             "schema_version":19,"recovery_activation":digest,"history_file":history,
-            "require_operational_preflight":True}
+            "require_operational_preflight":True,"require_project_claim_fence":True}
         path=private("workflow-launcher.json",json.dumps(obj))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
             server,service=prepare(load_config(path))
@@ -167,6 +168,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             preflight=json.loads(output.getvalue())
         test.assertTrue(preflight["preflight_passed"])
         test.assertTrue(preflight["native_evidence_checked"])
+        test.assertFalse(preflight["project_claim_pending"])
         test.assertEqual(preflight["journal_version"],3)
         test.assertEqual(preflight["assigned_claim_states"],{"completed":1})
         test.assertFalse(preflight["run_started"])
