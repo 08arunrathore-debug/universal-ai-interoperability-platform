@@ -90,6 +90,8 @@ def verify_v19_activation(test,database,owner_dsn,role_dsns):
             await verify_remaining_services(test,database,
                 make_conninfo(owner_dsn,dbname=database.target.database),
                 roles,role_dsns,writer,reviewer,worker)
+            from native_workflow_project_fence_fixture import verify_project_claim_race
+            verify_project_claim_race(test,database,roles,schema_version=19)
             app=FastAPI()
             @app.get("/resource")
             async def resource():
