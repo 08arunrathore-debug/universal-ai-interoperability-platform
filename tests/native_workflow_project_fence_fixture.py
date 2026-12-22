@@ -18,9 +18,11 @@ from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
 
 
-def verify_project_claim_race(test,database,roles):
-    """Race two independently admitted disjoint graphs in the v18 CI database."""
-    test.assertEqual((database.target.database,database.target.role),("uai_ci_test","uai_ci_owner"))
+def verify_project_claim_race(test,database,roles,*,schema_version=18):
+    """Race two independently admitted disjoint graphs in disposable CI databases."""
+    test.assertIn(schema_version,(18,19))
+    expected_db="uai_ci_test" if schema_version==18 else "uai_ci_v19_reference"
+    test.assertEqual((database.target.database,database.target.role),(expected_db,"uai_ci_owner"))
     project="native-workflow-fence-race"
     tenant="workflow-fence-ci"
     writer,reviewer,worker=(Principal(tenant,actor) for actor in ("requester","reviewer","worker"))
@@ -32,7 +34,7 @@ def verify_project_claim_race(test,database,roles):
                          (*key,actor.user_id))
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,%s)",
                          (tenant,actor.user_id,"service" if actor==worker else "human"))
-    admin=DeploymentAdmin(database)
+    admin=DeploymentAdmin(database,schema_version=schema_version)
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database).provision(*key,32)
@@ -98,7 +100,8 @@ def verify_project_claim_race(test,database,roles):
             # the empty predicate before either can insert or commit.
             identity=conn.execute("""SELECT pg_catalog.pg_backend_pid(),current_user,
                 pg_catalog.current_setting('transaction_isolation'),
-                pg_catalog.current_setting('transaction_read_only')""").fetchone()
+                pg_catalog.current_setting('transaction_read_only'),
+                (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid())""").fetchone()
             self.observations.append((pending,identity))
             test.assertIs(pending,False)
             gate.wait()
@@ -126,7 +129,9 @@ def verify_project_claim_race(test,database,roles):
         test.assertEqual(len(racer.observations),1)
         pending,identity=racer.observations[0]
         test.assertFalse(pending)
-        test.assertEqual(identity[1:],(roles["execution"].target.role,"serializable","off"))
+        test.assertEqual(identity[1:4],(roles["execution"].target.role,"serializable","off"))
+        if schema_version==19:
+            test.assertIs(identity[4],True)
         observed.append(identity[0])
     test.assertEqual(len(set(observed)),2)
     conflict=next(value for status,value in results if status=="conflict")
