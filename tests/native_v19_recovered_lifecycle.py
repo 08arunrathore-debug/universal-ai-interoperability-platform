@@ -110,4 +110,6 @@ async def verify_fresh_lifecycle(test,database,dsn,roles,role_dsns,deployment,di
     verify_recovered_retention(test,database,writer,reviewer,worker,digest)
     from native_v19_recovered_governance import verify_recovered_governance
     await verify_recovered_governance(test,database,dsn,guarded,role_dsns,deployment,digest)
+    from native_workflow_project_fence_fixture import verify_project_claim_race
+    verify_project_claim_race(test,database,guarded,schema_version=19,recovery_activation=digest)
     print("Recovered v19 fresh lifecycle: administration, knowledge and retention, supervised execution and FinOps verified")
