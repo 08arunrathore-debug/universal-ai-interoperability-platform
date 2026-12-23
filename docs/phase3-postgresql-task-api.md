@@ -36,3 +36,16 @@ dispatch remains covered by the existing dedicated Ollama integration; the
 combined HTTP/real model and external IdP deployment are not claimed.
 No paid API keys are needed. External actions and distributed delivery remain
 separate work.
+
+## Optional cooperating project/worker claim fence
+
+Trusted operators may set `require_project_claim_fence=True` when constructing
+`create_postgres_task_app` and `create_postgres_workflow_scheduler_app`.
+The option is a strict boolean, defaults to false, and is not request data.
+The workload claim routes honor the same tenant/project/worker nonterminal
+claim predicate in the final serializable transaction as the controlled
+workflow service. Conflicts retain the existing identifier-free HTTP 409
+response; expiry alone does not clear the barrier. All cooperating callers
+must explicitly enable the policy; unguarded clients and direct database
+writers remain outside this protocol. No schema, grants, dispatch or
+production deployment changes. See [controlled workflow supervision](phase3-native-workflow-controlled-service.md#optional-projectworker-single-in-flight-claim-fence).
