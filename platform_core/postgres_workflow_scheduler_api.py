@@ -34,8 +34,11 @@ class Claim(ScopePin):
 
 
 def create_postgres_workflow_scheduler_app(execution_database, bindings, verifier, *,
-                                          audit_store, workloads=None, outbox_database=None):
+                                          audit_store, workloads=None, outbox_database=None,
+                                          require_project_claim_fence=False):
     """Opt-in, operator-verified v18/v19 execution role; no provider routes."""
+    if type(require_project_claim_fence) is not bool:
+        raise ValueError("explicit project claim fence flag required")
     service = workloads is not None
     if (not isinstance(execution_database, PostgresDatabase)
             or not isinstance(verifier, TokenVerifier) or not isinstance(audit_store, ContextStore)
@@ -53,12 +56,15 @@ def create_postgres_workflow_scheduler_app(execution_database, bindings, verifie
         database_type=guard, workloads=workloads)
     root = "/v1/projects/{project_id}/workflows/{workflow_id}/schedule"
 
+    def scheduler_store(database):
+        return PostgresWorkflowScheduler(database,require_project_claim_fence=require_project_claim_fence)
+
     async def call(authorization, operation, method, project, workflow, *args, **kwargs):
         actor = await principal_for(authorization,(operation,"task.read","context.read"))
         if not service and await asyncio.to_thread(workload_required,audit_store,actor):
             raise HTTPException(403,"Workload listener required")
         try:
-            return await invoke(PostgresWorkflowScheduler,execution_database,method,
+            return await invoke(scheduler_store,execution_database,method,
                                 actor,project,workflow,*args,**kwargs)
         except (NotFound,AccessDenied,ContentRejected):
             raise HTTPException(404,"Not found") from None
@@ -93,7 +99,8 @@ def create_postgres_workflow_scheduler_app(execution_database, bindings, verifie
                 try:
                     def operation():
                         scheduler=PostgresWorkflowScheduler(_ServiceDatabase(execution_database,actor),
-                            outbox_database=_ServiceDatabase(outbox_database,actor))
+                            outbox_database=_ServiceDatabase(outbox_database,actor),
+                            require_project_claim_fence=require_project_claim_fence)
                         return getattr(scheduler,method)(actor,project,workflow,expected_digest=digest)
                     return await asyncio.to_thread(operation)
                 except (NotFound,AccessDenied,ContentRejected):
