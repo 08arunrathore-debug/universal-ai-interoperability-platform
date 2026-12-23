@@ -200,10 +200,10 @@ launcher rehearsal enables the strict gate and verifies the bound observation.
 
 ### Required simultaneous PostgreSQL claim-race acceptance
 
-The disposable v18 native runtime-role gate also provisions a separate fixture
-project with two distinct immutable one-node graphs, independently reviewed
-admissions, a cumulative reservation of 32 fixture output tokens and no
-provider or dispatch integration. Two guarded schedulers use separate actual
+The disposable v18, fresh v19 TLS and activated recovered v19 TLS native
+runtime-role gates provision a separate fixture project with two distinct
+immutable one-node graphs, independently reviewed admissions, an initial
+reservation of 32 fixture output tokens and no provider or dispatch integration. Two guarded schedulers use separate actual
 PostgreSQL connections and admission notification reads. A bounded test-only
 barrier pauses both serializable write transactions after the genuine empty
 project/worker predicate read, before either can insert a claim. The test
@@ -217,11 +217,17 @@ A fresh guarded scheduler must then reject the disjoint losing graph, even
 after real claim expiry. Only explicit human quarantine through the existing
 native attempt role clears the nonterminal barrier. The original graph still
 requires inspection of its terminal unknown outcome, while an independently
-admitted disjoint graph may acquire its own claim. Both disposable claims
-are quarantined; no execution or provider result is fabricated.
+admitted disjoint graph may acquire its own claim. Both original disposable claims are quarantined. The fixture also verifies an
+independently admitted task assigned to another worker in the same project,
+the same worker in another project, and an independently authorized principal
+with identical worker and project IDs in another tenant. Each unrelated scope
+can acquire its own claim without clearing or mutating the original scope;
+explicit quarantine clears only its own nonterminal predicate. No execution or
+provider result is fabricated.
 
 This exercises the cooperating protocol under actual simultaneous transactions,
 not a database-wide exclusion guarantee or multi-host production load trial.
-The existing v19 TLS compatibility and preflight gates remain separate; the
-race-specific fixture runs in the v18 disposable database. Successful hosted
-CI is required before treating the acceptance as observed evidence.
+The v19 race fixtures additionally verify TLS on the competing connections;
+the recovered fixture retains the signed activation requirement and uses fresh,
+nonhistorical project scopes. Successful hosted CI is required before treating
+the acceptance as observed evidence.
