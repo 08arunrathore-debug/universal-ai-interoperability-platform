@@ -191,8 +191,12 @@ using the same PostgreSQL database. Trusted host code may also construct
 direct native task claims, using the same restricted execution role. The
 shared predicate is checked after normal task authorization and admission
 binding validation, inside the serializable claim transaction. It defaults
-to false; existing HTTP API factories are unchanged and do not automatically
-opt in. An unresolved direct claim blocks a cooperating workflow scheduler,
+to false. The trusted task and workflow scheduler HTTP app factories also
+accept `require_project_claim_fence=True`; enable it consistently on all
+cooperating workload listeners. This is host configuration, never a request
+field. The guarded task claim and workflow claim, claim-next and worker-step
+routes preserve existing authentication and sanitized conflict behavior.
+Pending-claim is a read-only observation, not an admission or claim guarantee. An unresolved direct claim blocks a cooperating workflow scheduler,
 and an unresolved workflow claim blocks a cooperating direct admission
 service. It is not a database-wide uniqueness constraint, a global worker
 pool or a fence for different projects/workers or older unguarded callers. A noncooperating
@@ -233,7 +237,11 @@ explicit quarantine clears only its own nonterminal predicate. The same
 fixture additionally exercises reciprocal blocking between a direct native
 claim and a workflow claim, followed by explicit quarantine and clearance,
 with exactly one claim audit and outbox event per direct acquisition. No
-execution or provider result is fabricated.
+execution or provider result is fabricated. The disposable v18 task HTTP
+fixture also checks actual authenticated task and workflow routes reject a
+disjoint admitted task while a workflow claim is unresolved, then verifies
+direct claim clearance after independent completion and quarantine without
+extra dispatch.
 
 This exercises the cooperating protocol under actual simultaneous transactions,
 not a database-wide exclusion guarantee or multi-host production load trial.
