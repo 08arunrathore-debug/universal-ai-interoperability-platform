@@ -77,13 +77,16 @@ class Recovery(ClaimRef):
 
 
 def create_postgres_task_app(intent_database,admission_database,attempt_database,dispatch_database,
-                             bindings,verifier,*,audit_store,workloads=None,local_client=None,browser_port=None,accounting_version=18):
+                             bindings,verifier,*,audit_store,workloads=None,local_client=None,browser_port=None,accounting_version=18,
+                             require_project_claim_fence=False):
     """Trusted operator supplies distinct verified roles and an optional local client.
 
     Human routes never run inference. Workload routes require actual verified
     peer metadata through the trusted TLS adapter. No automatic dispatch.
     The optional local_client is a trusted operator/test seam, not request data.
     """
+    if type(require_project_claim_fence) is not bool:
+        raise ValueError("explicit project claim fence flag required")
     if type(accounting_version) is not int or accounting_version not in (18,19):
         raise ValueError("reviewed accounting version required")
     targets=(intent_database,admission_database,attempt_database,dispatch_database)
@@ -104,6 +107,9 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
     root="/v1/projects/{project_id}/tasks"
     task=root+"/{task_id}"
     slot=asyncio.Semaphore(1)
+
+    def admission_store(database):
+        return PostgresExecutionAdmission(database,require_project_claim_fence=require_project_claim_fence)
 
     def dispatch_store(database):
         return PostgresLocalDispatch(database,accounting_version=accounting_version)
@@ -182,12 +188,12 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
 
         @app.post(task+"/admission/preview")
         async def admission_preview(project_id:str,task_id:str,body:Worker,authorization:list[str]|None=Header(default=None)):
-            return await call(authorization,("task.execution.approve","task.read"),PostgresExecutionAdmission,
+            return await call(authorization,("task.execution.approve","task.read"),admission_store,
                               admission_database,"preview",project_id,task_id,body.worker)
 
         @app.post(task+"/admission/approve")
         async def admission_approve(project_id:str,task_id:str,body:Admission,authorization:list[str]|None=Header(default=None)):
-            return await call(authorization,("task.execution.approve","task.read"),PostgresExecutionAdmission,
+            return await call(authorization,("task.execution.approve","task.read"),admission_store,
                 admission_database,"approve",project_id,task_id,body.worker,binding=body.binding,consent=body.consent)
 
         @app.post(task+"/dispatch/preview")
@@ -208,7 +214,7 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
     else:
         @app.post(task+"/admission/claim")
         async def claim(project_id:str,task_id:str,body:Claim,authorization:list[str]|None=Header(default=None)):
-            return await call(authorization,("task.execution.claim","task.read"),PostgresExecutionAdmission,
+            return await call(authorization,("task.execution.claim","task.read"),admission_store,
                               admission_database,"claim",project_id,task_id,binding=body.binding)
 
         @app.post(task+"/dispatch/run")

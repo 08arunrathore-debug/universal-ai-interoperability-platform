@@ -74,7 +74,8 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         human=create_postgres_task_app(*targets,NativeHumanBindings(mappings),verifier,audit_store=audit,
                                        accounting_version=schema_version)
         service=create_postgres_task_app(*targets,NativeServiceBindings(mappings),verifier,
-                                         audit_store=audit,workloads=registry,local_client=local,accounting_version=schema_version)
+                                         audit_store=audit,workloads=registry,local_client=local,accounting_version=schema_version,
+                                         require_project_claim_fence=True)
         async def adapter(scope,receive,send):
             await service({**scope,"uaip.verified_peer":peer},receive,send)
         headers={"Authorization":"Bearer fixture"}
@@ -334,6 +335,23 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             test.assertNotIn(private,str(blocked.exception))
         test.assertEqual(claim_inventory(),before_claims)
         test.assertEqual(local.calls,before_calls)
+        # Independently admit a disposable disjoint task. Both guarded HTTP
+        # claim factories must refuse it while the handoff claim is unresolved.
+        from native_claim_http_fence_fixture import verify_http_claim_fence
+        fence_task=intents.submit(writer,project,"agent","Independent HTTP claim fence",
+            "native-http-fence",["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+        fence_id=fence_task["task_id"]
+        intents.decide(reviewer,project,fence_id,True,expected_revision=1,binding=fence_task["binding"])
+        fence_pin=PostgresWorkflowRegistry(roles["context"],roles["attempt"]).create(writer,project,
+            {fence_id:[]},request_key="native-http-fence-graph")
+        fence_preview=fenced.preview(reviewer,project,fence_pin["workflow_id"],worker.user_id,
+            expected_digest=fence_pin["content_hash"])
+        fence_admission=fenced.approve(reviewer,project,fence_pin["workflow_id"],worker.user_id,
+            expected_digest=fence_pin["content_hash"],schedule_binding=fence_preview["schedule_binding"],consent=True)
+        await verify_http_claim_fence(test,database,roles,project,worker,reviewer,mappings,verifier,
+            claims,scopes,peer,uri,fence_id,fence_pin,fence_admission["binding"],blocked=True)
+        test.assertEqual(claim_inventory(),before_claims)
+        test.assertEqual(local.calls,before_calls)
         from platform_core.postgres_workflow_execution_api import create_postgres_workflow_execution_app
         with tempfile.TemporaryDirectory() as execution_tmp:
             execution_audit=ContextStore(Path(execution_tmp)/"execution-audit.sqlite")
@@ -417,6 +435,12 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
         test.assertEqual(fenced.worker_step(worker,project,pending_pin.workflow_id,
             expected_digest=pending_pin.expected_digest)["state"],"idle")
         test.assertEqual(local.calls,2)
+        # The handoff completed through the separately consented dispatch.
+        # The independently admitted task can now claim and is quarantined
+        # without invoking a model or changing any existing graph.
+        await verify_http_claim_fence(test,database,roles,project,worker,reviewer,mappings,verifier,
+            claims,scopes,peer,uri,fence_id,fence_pin,fence_admission["binding"],blocked=False)
+        test.assertEqual(local.calls,2)
         from platform_core.postgres_workflow_scheduler_api import create_postgres_workflow_scheduler_app
         with tempfile.TemporaryDirectory() as tmp:
             scheduler_audit=ContextStore(Path(tmp)/"scheduler-audit.sqlite")
@@ -426,7 +450,7 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 NativeHumanBindings(mappings),verifier,audit_store=scheduler_audit)
             workload_scheduler=create_postgres_workflow_scheduler_app(roles["execution"],
                 NativeServiceBindings(mappings),verifier,audit_store=scheduler_audit,workloads=scheduler_registry,
-                outbox_database=roles["outbox"])
+                outbox_database=roles["outbox"],require_project_claim_fence=True)
             async def schedule_adapter(scope,receive,send):
                 await workload_scheduler({**scope,"uaip.verified_peer":peer},receive,send)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=human_scheduler),base_url="https://human.example") as sh, \
