@@ -185,10 +185,17 @@ The local journal and existing reconciliation scope remain pin-bound; use the
 authorized native task interfaces for separate review of unpinned records.
 Neither a passing preflight nor a terminal outcome is execution authorization.
 
-The fence applies only to cooperating schedulers that explicitly enable it
-using the same PostgreSQL database. It is not a database-wide uniqueness
-constraint, a global worker pool or an exclusion mechanism for direct task
-APIs, different projects/workers, or older unguarded schedulers. A noncooperating
+The fence applies only to cooperating claim callers that explicitly enable it
+using the same PostgreSQL database. Trusted host code may also construct
+`PostgresExecutionAdmission(database, require_project_claim_fence=True)` for
+direct native task claims, using the same restricted execution role. The
+shared predicate is checked after normal task authorization and admission
+binding validation, inside the serializable claim transaction. It defaults
+to false; existing HTTP API factories are unchanged and do not automatically
+opt in. An unresolved direct claim blocks a cooperating workflow scheduler,
+and an unresolved workflow claim blocks a cooperating direct admission
+service. It is not a database-wide uniqueness constraint, a global worker
+pool or a fence for different projects/workers or older unguarded callers. A noncooperating
 caller can still acquire a claim outside this protocol; run all cooperating
 workflow services with consistent reviewed configuration. No automatic
 acknowledgement, retry, dispatch, additional provider usage, migration or
@@ -222,8 +229,11 @@ independently admitted task assigned to another worker in the same project,
 the same worker in another project, and an independently authorized principal
 with identical worker and project IDs in another tenant. Each unrelated scope
 can acquire its own claim without clearing or mutating the original scope;
-explicit quarantine clears only its own nonterminal predicate. No execution or
-provider result is fabricated.
+explicit quarantine clears only its own nonterminal predicate. The same
+fixture additionally exercises reciprocal blocking between a direct native
+claim and a workflow claim, followed by explicit quarantine and clearance,
+with exactly one claim audit and outbox event per direct acquisition. No
+execution or provider result is fabricated.
 
 This exercises the cooperating protocol under actual simultaneous transactions,
 not a database-wide exclusion guarantee or multi-host production load trial.
