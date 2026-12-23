@@ -11,7 +11,7 @@ import time
 from platform_core.context_store import Conflict, Principal
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.postgres_deployment_registry import DeploymentAdmin
-from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
+from platform_core.postgres_execution_admission import ExecutionBudgetAdmin, PostgresExecutionAdmission
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
@@ -47,7 +47,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
-        recovery_activation=recovery_activation).provision(*key,48)
+        recovery_activation=recovery_activation).provision(*key,64)
     intents=PostgresTaskIntentStore(roles["intent"])
     registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
 
@@ -337,6 +337,26 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     verify_independent_scope(tenant_key)
     test.assertEqual(snapshot(separate_key),separate_final)
 
+    # A direct native admission does not require a workflow graph. It must
+    # nevertheless cooperate with the same project predicate when opted in.
+    direct=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True)
+    direct_task=intents.submit(writer,project,"agent","Direct claim task","race-direct",
+        ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+    direct_id=direct_task["task_id"]
+    intents.decide(reviewer,project,direct_id,True,expected_revision=1,binding=direct_task["binding"])
+    direct_preview=direct.preview(reviewer,project,direct_id,worker.user_id)
+    direct_admission=direct.approve(reviewer,project,direct_id,worker.user_id,
+        binding=direct_preview["binding"],consent=True)
+    direct_before=snapshot()
+    test.assertEqual(len(direct_before["admissions"]),4)
+    test.assertEqual(sum(row[3] for row in direct_before["admissions"]),64)
+    test.assertEqual(direct_before["claims"],concurrent["claims"])
+    with test.assertRaises(Conflict) as direct_block:
+        direct.claim(worker,project,direct_id,binding=direct_admission["binding"])
+    test.assertEqual(str(direct_block.exception),"project worker has an unresolved claim; inspect current state")
+    test.assertEqual(snapshot(),direct_before)
+    before=direct_before
+
     quarantine(third_id,independent["claim"]["claim_id"])
 
     quarantine(winner,claim["claim_id"])
@@ -344,6 +364,25 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         expected_digest=pins[winner]["content_hash"])
     test.assertEqual(inspected["state"],"inspection_required")
     test.assertEqual(inspected["claim"]["claim_id"],claim["claim_id"])
+    # The reciprocal check must block a workflow on a direct claim, even
+    # when that task is not present in any of the worker's configured graphs.
+    direct_prior=snapshot()
+    direct_claim=direct.claim(worker,project,direct_id,binding=direct_admission["binding"])
+    test.assertFalse(direct_claim["dispatch_enabled"])
+    direct_after=snapshot()
+    test.assertCountEqual(direct_after["claims"],direct_prior["claims"]+[
+        (direct_id,worker.user_id,direct_claim["claim_id"])])
+    test.assertCountEqual(direct_after["events"],direct_prior["events"]+[(direct_id,"execution.claimed")])
+    test.assertCountEqual(direct_after["audit"],direct_prior["audit"]+[
+        ("execution.claim",direct_id,worker.user_id)])
+    test.assertEqual(direct_after["outcomes"],direct_prior["outcomes"])
+    assert_no_dispatch(direct_after)
+    with test.assertRaises(Conflict) as workflow_block:
+        scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
+    test.assertEqual(str(workflow_block.exception),"project worker has an unresolved claim; inspect current state")
+    test.assertEqual(snapshot(),direct_after)
+    quarantine(direct_id,direct_claim["claim_id"])
+
     second=scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
     test.assertEqual(second["state"],"claim_acquired")
     test.assertEqual(second["claim"]["task_id"],loser)
@@ -352,8 +391,10 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     final=snapshot()
     test.assertCountEqual(final["claims"],[
         (winner,worker.user_id,claim["claim_id"]),(loser,worker.user_id,second["claim"]["claim_id"]),
-        (third_id,other.user_id,independent["claim"]["claim_id"])])
-    test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown"),(third_id,"unknown")])
+        (third_id,other.user_id,independent["claim"]["claim_id"]),
+        (direct_id,worker.user_id,direct_claim["claim_id"])])
+    test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown"),(third_id,"unknown"),
+        (direct_id,"unknown")])
     assert_no_dispatch(final)
     print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
-          "restart barrier, independent worker/project/tenant isolation and explicit quarantine verified")
+          "restart barrier, independent scope isolation, direct claim cooperation and explicit quarantine verified")
