@@ -6,6 +6,7 @@ from platform_core.context_store import AccessDenied, Conflict, NotFound, Integr
 from platform_core.content_policy import ContentRejected
 from platform_core.postgres_persistence import PersistenceError
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
+from platform_core.postgres_execution_admission import PostgresExecutionAdmission
 from test_postgres_execution_admission import AdmissionFixture
 
 
@@ -39,6 +40,37 @@ class AttemptFixture(AdmissionFixture):
         return self.attempts.recover_expired(self.r,"p",self.ident,claim_id=self.claim["claim_id"],consent=True)
 
 class AttemptTests(AttemptFixture,unittest.TestCase):
+    def test_opt_in_direct_claim_fence(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        other=self.task("direct-other")
+        admitted=self.admit(other)
+        with self.assertRaisesRegex(Conflict,"execution admission changed"):
+            guarded.claim(self.w,"p",other,binding="stale")
+        with self.assertRaises(NotFound):
+            guarded.claim(self.w2,"p",other,binding=admitted["binding"])
+        with self.assertRaisesRegex(Conflict,"project worker has an unresolved claim"):
+            guarded.claim(self.w,"p",other,binding=admitted["binding"])
+        self.clock+=timedelta(seconds=90)
+        with self.assertRaisesRegex(Conflict,"project worker has an unresolved claim"):
+            guarded.claim(self.w,"p",other,binding=admitted["binding"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        self.assertEqual(self.recover()["status"],"unknown")
+        result=guarded.claim(self.w,"p",other,binding=admitted["binding"])
+        self.assertEqual(result["task_id"],other)
+        self.assertFalse(result["dispatch_enabled"])
+        with self.assertRaisesRegex(Conflict,"task already claimed"):
+            guarded.claim(self.w,"p",other,binding=admitted["binding"])
+        with self.assertRaises(ValueError):
+            PostgresExecutionAdmission(self.database,require_project_claim_fence=1)
+
+    def test_direct_fence_accepts_completed_claim(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        other=self.task("after-completion")
+        # Obtain the terminal result before previewing the next admission.
+        self.assertEqual(self.finish(self.start())["status"],"completed")
+        admitted=self.admit(other)
+        self.assertFalse(guarded.claim(self.w,"p",other,binding=admitted["binding"])["dispatch_enabled"])
+
     def test_bound_action_and_single_terminal_result(self):
         with self.assertRaises(NotFound):
             self.start(self.w2)
