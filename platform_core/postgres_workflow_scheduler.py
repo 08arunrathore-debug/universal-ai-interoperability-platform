@@ -11,7 +11,7 @@ from .context_store import AccessDenied, Conflict, NotFound, Principal, _identif
 from .postgres_authorization import authorize_context, authorize_project
 from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _digest
-from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit
+from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit, project_claim_pending
 from .postgres_execution_attempts import _claim
 from .postgres_knowledge_authorization import _subject
 from .postgres_execution_outbox import PostgresExecutionOutbox
@@ -141,14 +141,7 @@ class PostgresWorkflowScheduler:
         A durable claim without a matching terminal outcome blocks this worker
         in this project, regardless of pin set. Expiry alone is not terminal.
         """
-        row=conn.execute("""SELECT 1 FROM uai_persistence.execution_claims c
-            WHERE c.tenant_id=%s AND c.project_id=%s AND c.worker=%s
-            AND NOT EXISTS (SELECT 1 FROM uai_persistence.execution_outcomes o
-                WHERE o.tenant_id=c.tenant_id AND o.project_id=c.project_id
-                AND o.task_id=c.task_id AND o.claim_id=c.claim_id
-                AND o.status IN ('completed','unknown')) LIMIT 1""",
-            (worker.tenant_id,project,worker.user_id)).fetchone()
-        return row is not None
+        return project_claim_pending(conn,worker,project)
 
     def _check_project_claim_fence(self,conn,worker,project):
         if self._require_project_claim_fence and self._project_claim_pending(conn,worker,project):

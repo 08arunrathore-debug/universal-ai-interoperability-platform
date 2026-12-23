@@ -77,9 +77,24 @@ class ExecutionBudgetAdmin:
         return token_limit
 
 
+def project_claim_pending(conn,principal,project):
+    """Authorized claim callers only: return no task or claim identifiers."""
+    row=conn.execute("""SELECT 1 FROM uai_persistence.execution_claims c
+        WHERE c.tenant_id=%s AND c.project_id=%s AND c.worker=%s
+        AND NOT EXISTS (SELECT 1 FROM uai_persistence.execution_outcomes o
+            WHERE o.tenant_id=c.tenant_id AND o.project_id=c.project_id
+            AND o.task_id=c.task_id AND o.claim_id=c.claim_id
+            AND o.status IN ('completed','unknown')) LIMIT 1""",
+        (principal.tenant_id,project,principal.user_id)).fetchone()
+    return row is not None
+
+
 class PostgresExecutionAdmission:
     """Trusted admission service; a claim is a durable fence, not dispatch."""
-    def __init__(self,database):
+    def __init__(self,database,*,require_project_claim_fence=False):
+        if type(require_project_claim_fence) is not bool:
+            raise ValueError("explicit project claim fence flag required")
+        self._require_project_claim_fence=require_project_claim_fence
         self._intents=PostgresTaskIntentStore(database)
         self._tx=PostgresContextStore(database)._transaction
 
@@ -184,6 +199,10 @@ class PostgresExecutionAdmission:
             raise Conflict("execution admission changed")
         if conn.execute("SELECT 1 FROM uai_persistence.execution_claims WHERE "+_TASK,(*key,task_id)).fetchone():
             raise Conflict("task already claimed; no automatic replay")
+        # Check only after all normal authorization and binding checks. The
+        # predicate read shares this serializable transaction with the insert.
+        if self._require_project_claim_fence and project_claim_pending(conn,principal,project):
+            raise Conflict("project worker has an unresolved claim; inspect current state")
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
