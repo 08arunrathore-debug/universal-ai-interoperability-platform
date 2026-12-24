@@ -423,3 +423,56 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
             poll.assert_not_called()
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
 
+
+    def test_guarded_claim_next_blocks_before_outbox_even_when_idle(self):
+        self.prepare_poll()
+        self.notify_admission()
+        task,_,other,_=self.independent_cohort_member()
+        guarded=self.outbox_scheduler(project_fence=True)
+        first=guarded.worker_step(self.w,"p",other["workflow_id"],expected_digest=other["content_hash"])
+        idle=self.intents.submit(self.a,"p","agent","Not yet admitted","guarded-idle",
+            ["text.generate"],[],max_tokens=32)
+        idle_graph=self.registry.create(self.a,"p",{idle["task_id"]:[]})
+        # Observation remains non-mutating and does not claim or acknowledge.
+        self.assertEqual(guarded.pending_claim(self.w,"p",self.workflow,
+            expected_digest=self.digest)["event"]["task_id"],self.child)
+        self.assertIsNone(self.outbox_scheduler().claim_next(self.w,"p",idle_graph["workflow_id"],
+            expected_digest=idle_graph["content_hash"])["claim"])
+        from datetime import timedelta
+        for _ in range(2):
+            with patch.object(guarded._outbox,"admission_event") as event:
+                for workflow,digest in ((self.workflow,self.digest),
+                    (idle_graph["workflow_id"],idle_graph["content_hash"])):
+                    with self.assertRaisesRegex(Conflict,"project worker has an unresolved claim") as blocked:
+                        guarded.claim_next(self.w,"p",workflow,expected_digest=digest)
+                    for private in (task,first["claim"]["claim_id"],other["workflow_id"]):
+                        self.assertNotIn(private,str(blocked.exception))
+                event.assert_not_called()
+            self.clock+=timedelta(seconds=100)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
+            (self.child,)).fetchone()[0],0)
+        self.attempts.recover_expired(self.r,"p",task,claim_id=first["claim"]["claim_id"],consent=True)
+        self.assertIsNone(guarded.claim_next(self.w,"p",idle_graph["workflow_id"],
+            expected_digest=idle_graph["content_hash"])["claim"])
+        result=guarded.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)
+        self.assertEqual(result["claim"]["task_id"],self.child)
+        self.assertFalse(result["dispatch_enabled"])
+
+    def test_guarded_claim_next_authorizes_before_scope_and_fails_closed_on_read_error(self):
+        self.prepare_poll()
+        self.notify_admission()
+        guarded=self.outbox_scheduler(project_fence=True)
+        with patch.object(guarded,"_project_claim_pending") as scope, \
+                patch.object(guarded._outbox,"admission_event") as event:
+            with self.assertRaises(IntegrityError):
+                guarded.claim_next(self.w,"p",self.workflow,expected_digest="sha256:"+"0"*64)
+            with self.assertRaises(AccessDenied):
+                guarded.claim_next(self.r,"p",self.workflow,expected_digest=self.digest)
+            scope.assert_not_called()
+            event.assert_not_called()
+        self.f.fail=("SELECT 1 FROM uai_persistence.execution_claims c","XX000")
+        with patch.object(guarded._outbox,"admission_event") as event:
+            with self.assertRaises(PersistenceError):
+                guarded.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)
+            event.assert_not_called()
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
