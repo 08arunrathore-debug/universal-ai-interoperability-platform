@@ -183,7 +183,7 @@ class PostgresWorkflowScheduler:
             result = dict(result,workflow_id=workflow_id,content_hash=expected_digest)
         return result
 
-    def _pending_claim(self,worker,project,workflow_id,expected_digest):
+    def _pending_claim(self,worker,project,workflow_id,expected_digest,*,claim_poll=False):
         """Select one already-admitted task; no new consent or reservation."""
         if self._outbox is None:
             raise ValueError("explicit outbox role required")
@@ -191,6 +191,10 @@ class PostgresWorkflowScheduler:
             graph=self._graph(conn,worker,project,workflow_id,expected_digest,
                 operation="task.execution.claim",subject="service")
             authorize_project(conn,worker,project,operation="task.outbox.deliver")
+            # A mutating poll must fail closed even when no task is ready.
+            # Keep pending_claim an observation; the final write still rechecks.
+            if claim_poll:
+                self._check_project_claim_fence(conn,worker,project)
             key=(worker.tenant_id,project)
             candidate=None
             for node in graph["tasks"]:
@@ -221,12 +225,14 @@ class PostgresWorkflowScheduler:
         """Poll one admission event and acquire its normal single-use fence.
 
         No retry on conflict/uncertain commit, no provider dispatch, no global
-        acknowledgement. Another consumer may race; the native claim is final.
+        acknowledgement. Opt-in project fencing checks the authorized scope
+        before polling, even when idle. A second check in the final write
+        transaction remains authoritative if another consumer races.
         """
         if _cohort is not None and not _single_inflight:
             raise ValueError("cohort requires guarded native worker polling")
         self._validate_cohort(workflow_id,expected_digest,_cohort)
-        pending=self._pending_claim(worker,project,workflow_id,expected_digest)
+        pending=self._pending_claim(worker,project,workflow_id,expected_digest,claim_poll=True)
         if pending is None:
             return dict(workflow_id=workflow_id,content_hash=expected_digest,
                         event=None,claim=None,dispatch_enabled=False)
