@@ -197,6 +197,21 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             event.assert_not_called()
         test.assertEqual(snapshot(),after)
 
+    # A guarded poll must also inspect every exact cohort member, even if
+    # the wider project fence is disabled. The winning pin's unresolved
+    # claim prevents the disjoint losing pin from reading its notification.
+    cohort=tuple((pins[ident]["workflow_id"],pins[ident]["content_hash"]) for ident in (loser,winner))
+    cohort_scheduler=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"])
+    with patch.object(cohort_scheduler._outbox,"admission_event",
+                      wraps=cohort_scheduler._outbox.admission_event) as event:
+        with test.assertRaises(Conflict) as cohort_blocked:
+            cohort_scheduler.claim_next(worker,project,cohort[0][0],expected_digest=cohort[0][1],
+                _single_inflight=True,_cohort=cohort)
+        test.assertEqual(str(cohort_blocked.exception),
+            "workflow worker has an unresolved claim in pinned scope; inspect current state")
+        event.assert_not_called()
+    test.assertEqual(snapshot(),after)
+
     attempts=PostgresExecutionAttempts(roles["attempt"])
 
     def quarantine(task,claim_id,*,scope=project,review_actor=reviewer,before_recovery=None):
