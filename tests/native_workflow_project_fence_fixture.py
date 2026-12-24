@@ -131,6 +131,10 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
 
         def _project_claim_pending(self,conn,actor,scope):
             pending=super()._project_claim_pending(conn,actor,scope)
+            # The guarded poll now also checks before outbox observation.
+            # Synchronize only the final real serializable write transaction.
+            if conn.execute("SELECT pg_catalog.current_setting('transaction_read_only')").fetchone() == ("on",):
+                return pending
             return observe_empty_predicate(conn,pending,self.observations)
 
     racers=[RacingScheduler(),RacingScheduler()]
@@ -181,6 +185,17 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
     test.assertEqual(str(blocked.exception),"project worker has an unresolved claim; inspect current state")
     test.assertEqual(snapshot(),after)
+    # Guarded claim-next also rejects before any outbox poll, even for an
+    # empty candidate set in the already-claimed winning graph.
+    for graph in (pins[loser],pins[winner]):
+        guarded=scheduler()
+        with patch.object(guarded._outbox,"admission_event",wraps=guarded._outbox.admission_event) as event:
+            with test.assertRaises(Conflict) as early_block:
+                guarded.claim_next(worker,project,graph["workflow_id"],expected_digest=graph["content_hash"])
+            test.assertEqual(str(early_block.exception),
+                "project worker has an unresolved claim; inspect current state")
+            event.assert_not_called()
+        test.assertEqual(snapshot(),after)
 
     attempts=PostgresExecutionAttempts(roles["attempt"])
 

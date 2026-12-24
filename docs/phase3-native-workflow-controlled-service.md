@@ -196,6 +196,10 @@ accept `require_project_claim_fence=True`; enable it consistently on all
 cooperating workload listeners. This is host configuration, never a request
 field. The guarded task claim and workflow claim, claim-next and worker-step
 routes preserve existing authentication and sanitized conflict behavior.
+Guarded `claim-next` checks the project predicate after current graph and
+workload authorization but before candidate selection or outbox access; even
+an idle graph fails closed while an unrelated claim is unresolved. The final
+serializable claim transaction independently rechecks the predicate.
 Pending-claim is a read-only observation, not an admission or claim guarantee. An unresolved direct claim blocks a cooperating workflow scheduler,
 and an unresolved workflow claim blocks a cooperating direct admission
 service. It is not a database-wide uniqueness constraint, a global worker
