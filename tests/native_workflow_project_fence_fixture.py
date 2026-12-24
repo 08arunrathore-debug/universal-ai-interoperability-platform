@@ -5,7 +5,7 @@ The synchronization point observes the real predicate read; it does not replace
 the scheduler's database query, validation, claim, or transaction handling.
 """
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, local
 import time
 from unittest.mock import patch
 
@@ -21,7 +21,7 @@ from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
 
 
 def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_activation=None):
-    """Race two independently admitted disjoint graphs in disposable CI databases."""
+    """Race workflow and direct acquisitions in disposable CI databases."""
     test.assertIn(schema_version,(18,19))
     expected_db="uai_ci_test" if schema_version==18 else (
         "uai_ci_v19_fenced" if recovery_activation is not None else "uai_ci_v19_reference")
@@ -49,7 +49,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
-        recovery_activation=recovery_activation).provision(*key,96)
+        recovery_activation=recovery_activation).provision(*key,128)
     intents=PostgresTaskIntentStore(roles["intent"])
     registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
 
@@ -498,7 +498,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertFalse(mixed_result["dispatch_enabled"])
     test.assertFalse(mixed_claim["dispatch_enabled"])
 
-    def assert_mixed_claim_delta(prior,current,acquired):
+    def assert_claim_delta(prior,current,acquired):
         ident=acquired["task_id"]
         test.assertCountEqual(current["claims"],prior["claims"]+[
             (ident,worker.user_id,acquired["claim_id"])])
@@ -511,7 +511,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         assert_no_dispatch(current)
 
     mixed_after=snapshot()
-    assert_mixed_claim_delta(before,mixed_after,mixed_claim)
+    assert_claim_delta(before,mixed_after,mixed_claim)
 
     def claim_remaining():
         if mixed_winner==workflow_mixed:
@@ -535,7 +535,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     remaining=claim_remaining()
     test.assertEqual(remaining["task_id"],workflow_mixed if mixed_winner==direct_mixed else direct_mixed)
     test.assertFalse(remaining["dispatch_enabled"])
-    assert_mixed_claim_delta(prior_remaining,snapshot(),remaining)
+    assert_claim_delta(prior_remaining,snapshot(),remaining)
     quarantine(remaining["task_id"],remaining["claim_id"])
     mixed_final=snapshot()
     test.assertCountEqual(mixed_final["outcomes"],final["outcomes"]+[
@@ -545,5 +545,92 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     with scheduler()._tx(read_only=True) as conn:
         test.assertFalse(PostgresWorkflowScheduler._project_claim_pending(conn,worker,project))
 
+    # The direct/direct case must provide the same exclusion without any
+    # workflow scheduler, graph or outbox notification in either claim path.
+    direct_race={}
+    for name in ("first","second"):
+        task=intents.submit(writer,project,"agent","Direct claim race task","race-direct-"+name,
+            ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+        ident=task["task_id"]
+        intents.decide(reviewer,project,ident,True,expected_revision=1,binding=task["binding"])
+        preview=direct.preview(reviewer,project,ident,worker.user_id)
+        admitted=direct.approve(reviewer,project,ident,worker.user_id,
+            binding=preview["binding"],consent=True)
+        test.assertFalse(admitted["dispatch_enabled"])
+        direct_race[ident]=admitted["binding"]
+    before=snapshot()
+    test.assertEqual(len(before["admissions"]),8)
+    test.assertEqual(sum(row[3] for row in before["admissions"]),128)
+    test.assertEqual(before["claims"],mixed_final["claims"])
+    test.assertEqual(before["outcomes"],mixed_final["outcomes"])
+    assert_no_dispatch(before)
+
+    # Each thread has a fresh restricted service and its own observation
+    # list. The wrapper calls the real shared predicate and synchronizes
+    # only after it returns; no production DB operation is mocked away.
+    observations=local()
+    direct_records={ident:[] for ident in direct_race}
+
+    def observe_direct_pair(conn,actor,scope):
+        test.assertEqual((actor,scope),(worker,project))
+        return observe_empty_predicate(conn,project_claim_pending(conn,actor,scope),
+            observations.records)
+
+    def claim_direct(ident):
+        service=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True)
+        return service.claim(worker,project,ident,binding=direct_race[ident])
+
+    def run_direct_pair(ident):
+        observations.records=direct_records[ident]
+        try:
+            return "committed",claim_direct(ident)
+        except Conflict as exc:
+            return "conflict",str(exc)
+
+    with patch("platform_core.postgres_execution_admission.project_claim_pending",
+               side_effect=observe_direct_pair):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures=[pool.submit(run_direct_pair,ident) for ident in direct_race]
+            direct_results=[future.result(timeout=60) for future in futures]
+    assert_distinct_serializable_observations(*direct_records.values())
+    test.assertCountEqual([status for status,_ in direct_results],["committed","conflict"])
+    test.assertEqual(next(value for status,value in direct_results if status=="conflict"),
+        "context transaction conflicted; re-read before retrying")
+    pair_claim=next(value for status,value in direct_results if status=="committed")
+    pair_winner=pair_claim["task_id"]
+    test.assertIn(pair_winner,direct_race)
+    test.assertFalse(pair_claim["dispatch_enabled"])
+    pair_loser=next(ident for ident in direct_race if ident!=pair_winner)
+    pair_after=snapshot()
+    assert_claim_delta(before,pair_after,pair_claim)
+
+    def assert_direct_pair_blocked():
+        with test.assertRaises(Conflict) as blocked:
+            claim_direct(pair_loser)
+        test.assertEqual(str(blocked.exception),
+            "project worker has an unresolved claim; inspect current state")
+        test.assertEqual(snapshot(),pair_after)
+
+    assert_direct_pair_blocked()
+    quarantine(pair_winner,pair_claim["claim_id"],before_recovery=assert_direct_pair_blocked)
+    before_remaining=snapshot()
+    pair_remaining=claim_direct(pair_loser)
+    test.assertEqual(pair_remaining["task_id"],pair_loser)
+    test.assertFalse(pair_remaining["dispatch_enabled"])
+    assert_claim_delta(before_remaining,snapshot(),pair_remaining)
+    quarantine(pair_loser,pair_remaining["claim_id"])
+    pair_final=snapshot()
+    test.assertCountEqual(pair_final["outcomes"],mixed_final["outcomes"]+[
+        (pair_winner,"unknown"),(pair_loser,"unknown")])
+    test.assertEqual(len(pair_final["claims"]),8)
+    assert_no_dispatch(pair_final)
+    for ident in direct_race:
+        with test.assertRaises(Conflict) as replay:
+            claim_direct(ident)
+        test.assertEqual(str(replay.exception),"task already claimed; no automatic replay")
+        test.assertEqual(snapshot(),pair_final)
+    with scheduler()._tx(read_only=True) as conn:
+        test.assertFalse(project_claim_pending(conn,worker,project))
+
     print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
-          "restart barrier, independent scope isolation, mixed direct/workflow race and explicit quarantine verified")
+          "restart barrier, independent scope isolation, mixed direct/workflow and direct/direct races, explicit quarantine verified")
