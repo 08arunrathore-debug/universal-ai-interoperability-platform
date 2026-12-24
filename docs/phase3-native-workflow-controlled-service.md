@@ -152,7 +152,13 @@ The private `history` and `reconcile` outputs show `startup_receipt` (null for r
 
 The supervisor passes its complete ordered pin cohort to every worker step, including pins observed completed earlier in the same run. Before polling an admission notification, the execution role revalidates each exact graph, its owner and worker authorization, closure and any assigned claim requiring inspection. Inspection in another pin ends the run and identifies the actual affected pin only in the trusted in-process report. Status counters remain redacted.
 
-After outbox observation and before committing a new claim, the final serializable execution transaction reopens every pinned graph and rechecks its inspection barrier. A changed/closed/inaccessible graph or competing claim in any member fails closed; no automatic retry, new reservation or dispatch occurs. This narrows the race window and protects cooperating calls with the same authorized cohort; it does not create a persistent cross-host fence or prevent independent task APIs and workers using different cohorts from acting. Single-pin behavior is unchanged. The fresh v19 TLS rehearsal checks two exact graphs sharing the existing approved task and observes its claim through the second pin without a duplicate claim or provider call. Separate-task and post-outbox race tests exercise the guard with the SQL-shaped fixture.
+Guarded claim-next repeats the complete exact cohort authorization, closure
+and inspection checks in its fresh read-only polling snapshot, before candidate
+selection or outbox access, even if the selected graph is idle. A changed
+cohort fails closed rather than returning an idle result. Pending-claim
+remains a read-only observation without this internal cohort option.
+
+After outbox observation and before committing a new claim, the final serializable execution transaction reopens every pinned graph and rechecks its inspection barrier. A changed/closed/inaccessible graph or competing claim in any member fails closed; no automatic retry, new reservation or dispatch occurs. This narrows the race window and protects cooperating calls with the same authorized cohort; it does not create a persistent cross-host fence or prevent independent task APIs and workers using different cohorts from acting. The normal unguarded claim-next API behavior is unchanged. The fresh v19 TLS rehearsal checks two exact graphs sharing the existing approved task and observes its claim through the second pin without a duplicate claim or provider call. Separate-task, pre-poll and post-outbox race tests exercise the guard with the SQL-shaped fixture. The live claim-race fixture also verifies cohort rejection before outbox access with the project fence disabled.
 
 ### Optional project/worker single-in-flight claim fence
 

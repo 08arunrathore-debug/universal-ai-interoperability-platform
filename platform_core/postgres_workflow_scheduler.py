@@ -183,14 +183,24 @@ class PostgresWorkflowScheduler:
             result = dict(result,workflow_id=workflow_id,content_hash=expected_digest)
         return result
 
-    def _pending_claim(self,worker,project,workflow_id,expected_digest,*,claim_poll=False):
+    def _pending_claim(self,worker,project,workflow_id,expected_digest,*,claim_poll=False,pins=None):
         """Select one already-admitted task; no new consent or reservation."""
         if self._outbox is None:
             raise ValueError("explicit outbox role required")
         with self._tx(read_only=True) as conn:
-            graph=self._graph(conn,worker,project,workflow_id,expected_digest,
-                operation="task.execution.claim",subject="service")
+            if pins is None:
+                graph=self._graph(conn,worker,project,workflow_id,expected_digest,
+                    operation="task.execution.claim",subject="service")
+            else:
+                # A fresh snapshot for the complete trusted cohort: the
+                # earlier worker-step observation may already be stale.
+                graphs=self._cohort_graphs(conn,worker,project,pins)
+                graph=next(member for key,_,member in graphs if key==workflow_id)
             authorize_project(conn,worker,project,operation="task.outbox.deliver")
+            if pins is not None:
+                for _,_,member in graphs:
+                    if self._worker_barrier(conn,worker,project,member) is not None:
+                        raise Conflict("workflow worker has an unresolved claim in pinned scope; inspect current state")
             # A mutating poll must fail closed even when no task is ready.
             # Keep pending_claim an observation; the final write still rechecks.
             if claim_poll:
@@ -226,13 +236,16 @@ class PostgresWorkflowScheduler:
 
         No retry on conflict/uncertain commit, no provider dispatch, no global
         acknowledgement. Opt-in project fencing checks the authorized scope
-        before polling, even when idle. A second check in the final write
+        before polling, even when idle. Guarded worker polling also revalidates
+        the full exact cohort and its inspection barriers in that snapshot.
+        A second check in the final write
         transaction remains authoritative if another consumer races.
         """
         if _cohort is not None and not _single_inflight:
             raise ValueError("cohort requires guarded native worker polling")
-        self._validate_cohort(workflow_id,expected_digest,_cohort)
-        pending=self._pending_claim(worker,project,workflow_id,expected_digest,claim_poll=True)
+        pins=self._validate_cohort(workflow_id,expected_digest,_cohort)
+        pending=self._pending_claim(worker,project,workflow_id,expected_digest,claim_poll=True,
+                                    pins=pins if _single_inflight else None)
         if pending is None:
             return dict(workflow_id=workflow_id,content_hash=expected_digest,
                         event=None,claim=None,dispatch_enabled=False)

@@ -476,3 +476,55 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
                 guarded.claim_next(self.w,"p",self.workflow,expected_digest=self.digest)
             event.assert_not_called()
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_guarded_claim_next_revalidates_cohort_before_outbox(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        task,admitted,other,cohort=self.independent_cohort_member()
+        with patch.object(scheduler._outbox,"admission_event") as event:
+            with self.assertRaises(IntegrityError):
+                scheduler.claim_next(self.w,"p",self.workflow,expected_digest=self.digest,
+                    _single_inflight=True,_cohort=(cohort[0],(other["workflow_id"],"sha256:"+"0"*64)))
+            self.service.claim(self.w,"p",task,binding=admitted["binding"])
+            with self.assertRaisesRegex(Conflict,"unresolved claim in pinned scope"):
+                scheduler.claim_next(self.w,"p",self.workflow,expected_digest=self.digest,
+                    _single_inflight=True,_cohort=cohort)
+            event.assert_not_called()
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
+            (self.child,)).fetchone()[0],0)
+
+    def test_worker_step_revalidates_other_pin_changed_between_inspection_and_idle_poll(self):
+        scheduler=self.prepare_poll()
+        _,_,other,_=self.independent_cohort_member()
+        idle=self.intents.submit(self.a,"p","agent","Idle task","cohort-idle",
+            ["text.generate"],[],max_tokens=32)
+        idle_graph=self.registry.create(self.a,"p",{idle["task_id"]:[]})
+        pin=(idle_graph["workflow_id"],idle_graph["content_hash"])
+        cohort=(pin,(other["workflow_id"],other["content_hash"]))
+        original=scheduler.claim_next
+        def close_before_poll(*args,**kwargs):
+            self.registry.close(self.a,"p",other["workflow_id"],
+                expected_digest=other["content_hash"],consent=True)
+            return original(*args,**kwargs)
+        with patch.object(scheduler,"claim_next",side_effect=close_before_poll), \
+                patch.object(scheduler._outbox,"admission_event") as event:
+            with self.assertRaisesRegex(Conflict,"workflow scheduling is closed"):
+                scheduler.worker_step(self.w,"p",pin[0],expected_digest=pin[1],_cohort=cohort)
+            event.assert_not_called()
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
+    def test_worker_step_revalidates_appearing_claim_between_inspection_and_poll(self):
+        scheduler=self.prepare_poll()
+        self.notify_admission()
+        task,admitted,other,cohort=self.independent_cohort_member()
+        original=scheduler.claim_next
+        def claim_before_poll(*args,**kwargs):
+            self.service.claim(self.w,"p",task,binding=admitted["binding"])
+            return original(*args,**kwargs)
+        with patch.object(scheduler,"claim_next",side_effect=claim_before_poll), \
+                patch.object(scheduler._outbox,"admission_event") as event:
+            with self.assertRaisesRegex(Conflict,"unresolved claim in pinned scope"):
+                scheduler.worker_step(self.w,"p",self.workflow,expected_digest=self.digest,_cohort=cohort)
+            event.assert_not_called()
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
+            (self.child,)).fetchone()[0],0)
