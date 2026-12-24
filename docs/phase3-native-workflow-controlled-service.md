@@ -243,6 +243,19 @@ disjoint admitted task while a workflow claim is unresolved, then verifies
 direct claim clearance after independent completion and quarantine without
 extra dispatch.
 
+A second, mixed race uses two further independently reviewed admissions in
+the same disposable project after prior claims are quarantined. One caller
+uses the guarded direct admission service and the other uses the guarded
+workflow scheduler, including its separate immutable outbox notification
+read. Both real write transactions must observe the empty shared predicate
+on different serializable connections before proceeding. Exactly one commits;
+the other receives a serialization conflict without a claim, audit or outbox
+write. The losing path remains fenced after expiry; explicit human quarantine
+permits its independently admitted claim, which is also quarantined. The
+fixture verifies exact claim, audit and event deltas and no dispatch or
+reservation changes during acquisition. This is exercised in v18 and both
+v19 TLS lifecycle gates.
+
 This exercises the cooperating protocol under actual simultaneous transactions,
 not a database-wide exclusion guarantee or multi-host production load trial.
 The v19 race fixtures additionally verify TLS on the competing connections;

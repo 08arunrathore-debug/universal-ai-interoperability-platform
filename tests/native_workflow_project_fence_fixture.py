@@ -7,11 +7,13 @@ the scheduler's database query, validation, claim, or transaction handling.
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 import time
+from unittest.mock import patch
 
 from platform_core.context_store import Conflict, Principal
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.postgres_deployment_registry import DeploymentAdmin
-from platform_core.postgres_execution_admission import ExecutionBudgetAdmin, PostgresExecutionAdmission
+from platform_core.postgres_execution_admission import (
+    ExecutionBudgetAdmin, PostgresExecutionAdmission, project_claim_pending)
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
@@ -47,7 +49,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     admin.provision_model(*key,"model",LocalModelTarget("fixture:tag","a"*64,64))
     admin.provision_agent(*key,"agent","model",["text.generate"])
     ExecutionBudgetAdmin(database,schema_version=19 if schema_version==19 else None,
-        recovery_activation=recovery_activation).provision(*key,64)
+        recovery_activation=recovery_activation).provision(*key,96)
     intents=PostgresTaskIntentStore(roles["intent"])
     registry=PostgresWorkflowRegistry(roles["context"],roles["attempt"])
 
@@ -97,6 +99,30 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         test.assertEqual(before[name],[])
     gate=Barrier(2,timeout=20)
 
+    def observe_empty_predicate(conn,pending,observations):
+        # Observe the real write transaction after the actual predicate read.
+        # Both transactions must reach the barrier before either can insert.
+        identity=conn.execute("""SELECT pg_catalog.pg_backend_pid(),current_user,
+            pg_catalog.current_setting('transaction_isolation'),
+            pg_catalog.current_setting('transaction_read_only'),
+            (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid())""").fetchone()
+        observations.append((pending,identity))
+        test.assertIs(pending,False)
+        gate.wait()
+        return pending
+
+    def assert_distinct_serializable_observations(*observations):
+        pids=[]
+        for records in observations:
+            test.assertEqual(len(records),1)
+            pending,identity=records[0]
+            test.assertIs(pending,False)
+            test.assertEqual(identity[1:4],(roles["execution"].target.role,"serializable","off"))
+            if schema_version==19:
+                test.assertIs(identity[4],True)
+            pids.append(identity[0])
+        test.assertEqual(len(set(pids)),len(observations))
+
     class RacingScheduler(PostgresWorkflowScheduler):
         def __init__(self):
             super().__init__(roles["execution"],outbox_database=roles["outbox"],
@@ -105,17 +131,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
 
         def _project_claim_pending(self,conn,actor,scope):
             pending=super()._project_claim_pending(conn,actor,scope)
-            # These values come from the actual write transaction, not a fake
-            # connection. Distinct PIDs and a barrier prove both snapshots read
-            # the empty predicate before either can insert or commit.
-            identity=conn.execute("""SELECT pg_catalog.pg_backend_pid(),current_user,
-                pg_catalog.current_setting('transaction_isolation'),
-                pg_catalog.current_setting('transaction_read_only'),
-                (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid())""").fetchone()
-            self.observations.append((pending,identity))
-            test.assertIs(pending,False)
-            gate.wait()
-            return pending
+            return observe_empty_predicate(conn,pending,self.observations)
 
     racers=[RacingScheduler(),RacingScheduler()]
 
@@ -134,16 +150,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                  for racer,pin in zip(racers,pins.values(),strict=True)]
         results=[future.result(timeout=60) for future in futures]
     test.assertCountEqual([status for status,_ in results],["committed","conflict"])
-    observed=[]
-    for racer in racers:
-        test.assertEqual(len(racer.observations),1)
-        pending,identity=racer.observations[0]
-        test.assertFalse(pending)
-        test.assertEqual(identity[1:4],(roles["execution"].target.role,"serializable","off"))
-        if schema_version==19:
-            test.assertIs(identity[4],True)
-        observed.append(identity[0])
-    test.assertEqual(len(set(observed)),2)
+    assert_distinct_serializable_observations(*(racer.observations for racer in racers))
     conflict=next(value for status,value in results if status=="conflict")
     test.assertEqual(conflict,"context transaction conflicted; re-read before retrying")
     result=next(value for status,value in results if status=="committed")
@@ -177,7 +184,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
 
     attempts=PostgresExecutionAttempts(roles["attempt"])
 
-    def quarantine(task,claim_id,*,scope=project,review_actor=reviewer):
+    def quarantine(task,claim_id,*,scope=project,review_actor=reviewer,before_recovery=None):
         # Wait for the real one-second deadline, bounded by a monotonic
         # fixture timeout. Expiry itself never permits another claim.
         deadline=time.monotonic()+15
@@ -194,6 +201,8 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                     expected_digest=pins[loser]["content_hash"])
             test.assertEqual(str(expired_block.exception),
                 "project worker has an unresolved claim; inspect current state")
+        if before_recovery is not None:
+            before_recovery()
         with test.assertRaises(ValueError):
             attempts.recover_expired(review_actor,scope,task,claim_id=claim_id,consent=False)
         outcome=attempts.recover_expired(review_actor,scope,task,claim_id=claim_id,consent=True)
@@ -396,5 +405,115 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertCountEqual(final["outcomes"],[(winner,"unknown"),(loser,"unknown"),(third_id,"unknown"),
         (direct_id,"unknown")])
     assert_no_dispatch(final)
+    # A separate mixed race begins only after every preceding claim reaches
+    # a terminal unknown outcome. No previous task can be replayed.
+    mixed={}
+    for mode in ("direct","workflow"):
+        task=intents.submit(writer,project,"agent","Mixed claim race task","race-mixed-"+mode,
+            ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+        ident=task["task_id"]
+        intents.decide(reviewer,project,ident,True,expected_revision=1,binding=task["binding"])
+        if mode=="direct":
+            preview=direct.preview(reviewer,project,ident,worker.user_id)
+            admission=direct.approve(reviewer,project,ident,worker.user_id,
+                binding=preview["binding"],consent=True)
+            mixed[mode]=(ident,admission["binding"])
+        else:
+            graph=registry.create(writer,project,{ident:[]},request_key="race-mixed-workflow")
+            preview=scheduler().preview(reviewer,project,graph["workflow_id"],worker.user_id,
+                expected_digest=graph["content_hash"])
+            test.assertEqual(preview["task_id"],ident)
+            admission=scheduler().approve(reviewer,project,graph["workflow_id"],worker.user_id,
+                expected_digest=graph["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+            mixed[mode]=(ident,graph)
+        test.assertFalse(admission["dispatch_enabled"])
+    direct_mixed,binding_mixed=mixed["direct"]
+    workflow_mixed,graph_mixed=mixed["workflow"]
+    before=snapshot()
+    test.assertEqual(len(before["admissions"]),6)
+    test.assertEqual(sum(row[3] for row in before["admissions"]),96)
+    test.assertEqual(before["claims"],final["claims"])
+    test.assertEqual(before["outcomes"],final["outcomes"])
+    assert_no_dispatch(before)
+
+    direct_observations=[]
+    mixed_scheduler=RacingScheduler()
+
+    def observe_direct(conn,actor,scope):
+        # Call the production predicate; never substitute a fake result. The
+        # scheduler imported its own reference, so only direct admission uses
+        # this wrapper. Both wrappers synchronize at the same reusable barrier.
+        pending=project_claim_pending(conn,actor,scope)
+        return observe_empty_predicate(conn,pending,direct_observations)
+
+    def run_direct():
+        try:
+            acquired=direct.claim(worker,project,direct_mixed,binding=binding_mixed)
+        except Conflict as exc:
+            return "conflict",str(exc)
+        return "committed",{"claim":acquired,"dispatch_enabled":acquired["dispatch_enabled"]}
+
+    with patch("platform_core.postgres_execution_admission.project_claim_pending",side_effect=observe_direct):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures=(pool.submit(run_direct),pool.submit(run_once,mixed_scheduler,graph_mixed))
+            mixed_results=[future.result(timeout=60) for future in futures]
+    assert_distinct_serializable_observations(direct_observations,mixed_scheduler.observations)
+    test.assertCountEqual([status for status,_ in mixed_results],["committed","conflict"])
+    test.assertEqual(next(value for status,value in mixed_results if status=="conflict"),
+        "context transaction conflicted; re-read before retrying")
+    mixed_result=next(value for status,value in mixed_results if status=="committed")
+    mixed_claim=mixed_result["claim"]
+    mixed_winner=mixed_claim["task_id"]
+    test.assertIn(mixed_winner,(direct_mixed,workflow_mixed))
+    test.assertFalse(mixed_result["dispatch_enabled"])
+    test.assertFalse(mixed_claim["dispatch_enabled"])
+
+    def assert_mixed_claim_delta(prior,current,acquired):
+        ident=acquired["task_id"]
+        test.assertCountEqual(current["claims"],prior["claims"]+[
+            (ident,worker.user_id,acquired["claim_id"])])
+        test.assertCountEqual(current["events"],prior["events"]+[(ident,"execution.claimed")])
+        audit=[("execution.claim",ident,worker.user_id)]
+        if ident==workflow_mixed:
+            audit.append(("workflow.claim",graph_mixed["workflow_id"],worker.user_id))
+        test.assertCountEqual(current["audit"],prior["audit"]+audit)
+        test.assertEqual(current["outcomes"],prior["outcomes"])
+        assert_no_dispatch(current)
+
+    mixed_after=snapshot()
+    assert_mixed_claim_delta(before,mixed_after,mixed_claim)
+
+    def claim_remaining():
+        if mixed_winner==workflow_mixed:
+            # Fresh direct admission service, not the patched racing instance.
+            return PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True).claim(
+                worker,project,direct_mixed,binding=binding_mixed)
+        return scheduler().claim_next(worker,project,graph_mixed["workflow_id"],
+            expected_digest=graph_mixed["content_hash"],_single_inflight=True)["claim"]
+
+    def assert_mixed_blocked():
+        with test.assertRaises(Conflict) as blocked:
+            claim_remaining()
+        test.assertEqual(str(blocked.exception),
+            "project worker has an unresolved claim; inspect current state")
+        test.assertEqual(snapshot(),mixed_after)
+
+    assert_mixed_blocked()
+    # Verify the real expiry boundary is still blocked before human recovery.
+    quarantine(mixed_winner,mixed_claim["claim_id"],before_recovery=assert_mixed_blocked)
+    prior_remaining=snapshot()
+    remaining=claim_remaining()
+    test.assertEqual(remaining["task_id"],workflow_mixed if mixed_winner==direct_mixed else direct_mixed)
+    test.assertFalse(remaining["dispatch_enabled"])
+    assert_mixed_claim_delta(prior_remaining,snapshot(),remaining)
+    quarantine(remaining["task_id"],remaining["claim_id"])
+    mixed_final=snapshot()
+    test.assertCountEqual(mixed_final["outcomes"],final["outcomes"]+[
+        (direct_mixed,"unknown"),(workflow_mixed,"unknown")])
+    test.assertEqual(len(mixed_final["claims"]),6)
+    assert_no_dispatch(mixed_final)
+    with scheduler()._tx(read_only=True) as conn:
+        test.assertFalse(PostgresWorkflowScheduler._project_claim_pending(conn,worker,project))
+
     print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
-          "restart barrier, independent scope isolation, direct claim cooperation and explicit quarantine verified")
+          "restart barrier, independent scope isolation, mixed direct/workflow race and explicit quarantine verified")
