@@ -312,11 +312,25 @@ class NativeWorkflowJournal:
             with self._connection(read_only=True) as conn:
                 conn.execute("BEGIN")
                 version=self._verify(conn)
-                row=conn.execute("""SELECT state,acknowledged_at FROM workflow_runs
+                row=conn.execute("""SELECT state,acknowledged_at,counters FROM workflow_runs
                     WHERE run_id=? AND scope_digest=?""",(run_id,digest)).fetchone()
                 if row is None:
                     raise RuntimeError("matching journal observation unavailable")
                 recorded=dict(state=row[0],acknowledged=row[1] is not None,version=version)
+                if row[2] is not None:
+                    counters=json.loads(row[2])
+                    if type(counters) is not dict:
+                        raise RuntimeError("invalid journal counters")
+                    if "failure_blocker" in counters:
+                        blocker=counters["failure_blocker"]
+                        if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
+                                or row[0]!="failed" or type(counters.get("errors")) is not int
+                                or counters["errors"]!=1
+                                or type(counters.get("steps_started")) is not int
+                                or type(counters.get("steps_finished")) is not int
+                                or counters["steps_started"]!=counters["steps_finished"]+1):
+                            raise RuntimeError("invalid journal failure blocker")
+                        recorded["failure_blocker"]=blocker
                 if version==3:
                     recorded["startup_receipt"]=self._read_startup_receipt(conn,run_id,digest)
             yield recorded
