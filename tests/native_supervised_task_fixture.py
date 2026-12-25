@@ -1,4 +1,5 @@
 """Required real TLS task-service deployment and approved local dispatch."""
+import asyncio
 from dataclasses import replace
 import hashlib
 import json
@@ -39,7 +40,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
         recovery_activation=recovery_activation).provision("t",project,128)
     params=conninfo_to_dict(dsn)
     issuer="https://issuer.example"
-    scopes="platform.access task.usage.read task.read task.submit task.approve task.execution.approve task.execution.claim task.local_dispatch.approve task.local_dispatch.run"
+    scopes="platform.access task.usage.read task.read task.submit task.approve task.execution.approve task.execution.claim task.execution.recover task.local_dispatch.approve task.local_dispatch.run"
     with tempfile.TemporaryDirectory() as directory,_listener() as human_socket,_listener() as worker_socket:
         root=Path(directory)
         _certificates(root)
@@ -74,7 +75,9 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 obj["recovery_activation"]=recovery_activation
             if service:
                 obj["client_ca"]=str(root/"ca.pem")
+                obj["require_project_claim_fence"]=True
             cfg=load_config(private(audience+".json",json.dumps(obj)),worker=service)
+            test.assertIs(cfg.require_project_claim_fence,service)
             def introspect(request):
                 token=parse_qs(request.content.decode()).get("token",[""])[0]
                 return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,
@@ -206,6 +209,104 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 state=await call(h,"GET",item+"/execution","reviewer",200)
                 test.assertEqual(state["outcome"]["result"],"Supervised result")
                 await call(h,"GET",item,"worker",403)
+                # Exercise the actual launcher option on two distinct admissions
+                # without changing the primary FinOps/usage or v19 recovery fixture.
+                if schema_version==18:
+                    fence_project="native-supervised-task-fence"
+                    with database.transaction() as conn:
+                        conn.execute("INSERT INTO uai_persistence.projects VALUES ('t',%s)",(fence_project,))
+                        for actor in (writer,reviewer,worker):
+                            conn.execute("INSERT INTO uai_persistence.memberships VALUES ('t',%s,%s,'writer')",
+                                         (fence_project,actor.user_id))
+                    admin.provision_model("t",fence_project,"model",LocalModelTarget("fixture:tag","a"*64,64))
+                    admin.provision_agent("t",fence_project,"agent","model",["text.generate"])
+                    ExecutionBudgetAdmin(database).provision("t",fence_project,32)
+                    fence_path="/v1/projects/"+fence_project+"/tasks"
+                    admitted_pair=[]
+                    for name in ("first","second"):
+                        candidate=await call(h,"POST",fence_path,"writer",201,
+                            {"target_agent":"agent","objective":"Disposable claim fence",
+                             "request_key":"supervised-fence-"+name,"capabilities":["text.generate"],
+                             "context_refs":[],"max_tokens":16,"max_runtime_seconds":1})
+                        candidate_path=fence_path+"/"+candidate["task_id"]
+                        await call(h,"POST",candidate_path+"/decision","reviewer",200,
+                            {"approved":True,"expected_revision":1,"binding":candidate["binding"]})
+                        bound=await call(h,"POST",candidate_path+"/admission/preview","reviewer",200,
+                            {"worker":worker.user_id})
+                        await call(h,"POST",candidate_path+"/admission/approve","reviewer",200,
+                            {"worker":worker.user_id,"binding":bound["binding"],"consent":True})
+                        admitted_pair.append((candidate_path,bound["binding"],candidate["task_id"]))
+
+                    def inventory():
+                        with database.transaction(read_only=True) as conn:
+                            def rows(table,columns):
+                                return conn.execute("SELECT "+columns+" FROM uai_persistence."+table+
+                                    " WHERE tenant_id='t' AND project_id=%s ORDER BY 1,2",(fence_project,)).fetchall()
+                            return dict(claims=rows("execution_claims","task_id,claim_id"),
+                                events=rows("execution_outbox","task_id,kind"),
+                                audit=rows("audit_events","operation,resource_id"),
+                                admissions=rows("execution_admissions","task_id,tokens"),
+                                outcomes=rows("execution_outcomes","task_id,status"),
+                                attempts=rows("execution_attempts","task_id,attempt_id"),
+                                consents=rows("local_dispatch_consents","task_id,claim_id"))
+
+                    first,second=admitted_pair
+                    before=inventory()
+                    async def acquire(candidate):
+                        acquired=await call(w,"POST",candidate[0]+"/admission/claim","worker",200,
+                            {"binding":candidate[1]})
+                        test.assertEqual(acquired["task_id"],candidate[2])
+                        test.assertFalse(acquired["dispatch_enabled"])
+                        return acquired
+
+                    def check_acquired(prior,current,candidate,acquired):
+                        test.assertCountEqual(current["claims"],prior["claims"]+[
+                            (candidate[2],acquired["claim_id"])])
+                        test.assertCountEqual(current["events"],prior["events"]+[(candidate[2],"execution.claimed")])
+                        test.assertCountEqual(current["audit"],prior["audit"]+[("execution.claim",candidate[2])])
+                        for key in ("admissions","outcomes","attempts","consents"):
+                            test.assertEqual(current[key],prior[key])
+
+                    async def blocked(candidate):
+                        result=await call(w,"POST",candidate[0]+"/admission/claim","worker",409,
+                            {"binding":candidate[1]})
+                        test.assertEqual(result,{"detail":"Task state changed; inspect current state"})
+
+                    async def expired(candidate):
+                        deadline=time.monotonic()+15
+                        while True:
+                            observed=await call(h,"GET",candidate[0]+"/execution","reviewer",200)
+                            if observed["status"]=="expired":
+                                return
+                            test.assertEqual(observed["status"],"claimed")
+                            test.assertLess(time.monotonic(),deadline)
+                            await asyncio.sleep(0.05)
+
+                    async def quarantine(candidate,acquired):
+                        result=await call(h,"POST",candidate[0]+"/execution/recover","reviewer",200,
+                            {"claim_id":acquired["claim_id"],"consent":True})
+                        test.assertEqual(result["status"],"unknown")
+                        test.assertFalse(result["dispatch_enabled"])
+
+                    first_claim=await acquire(first)
+                    after=inventory()
+                    check_acquired(before,after,first,first_claim)
+                    await blocked(second)
+                    await expired(first)
+                    await blocked(second)
+                    test.assertEqual(inventory(),after)
+                    await quarantine(first,first_claim)
+                    cleared=inventory()
+                    second_claim=await acquire(second)
+                    check_acquired(cleared,inventory(),second,second_claim)
+                    await expired(second)
+                    await quarantine(second,second_claim)
+                    final=inventory()
+                    test.assertCountEqual(final["outcomes"],[(first[2],"unknown"),(second[2],"unknown")])
+                    test.assertEqual(final["admissions"],before["admissions"])
+                    test.assertEqual(final["attempts"],[])
+                    test.assertEqual(final["consents"],[])
+                    test.assertEqual(local.calls,1)
                 registry.set_enabled(fingerprint,False)
                 test.assertEqual((await w.get("/readyz")).status_code,401)
                 await call(w,"GET",item,"worker",401)

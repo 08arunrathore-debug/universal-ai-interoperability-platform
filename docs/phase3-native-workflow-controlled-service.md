@@ -209,7 +209,9 @@ shared predicate is checked after normal task authorization and admission
 binding validation, inside the serializable claim transaction. It defaults
 to false. The trusted task and workflow scheduler HTTP app factories also
 accept `require_project_claim_fence=True`; enable it consistently on all
-cooperating workload listeners. This is host configuration, never a request
+cooperating workload listeners. The supervised mTLS task-worker launcher also
+accepts this optional boolean in its trusted private JSON configuration;
+the human task launcher rejects it. This is host configuration, never a request
 field. The guarded task claim and workflow claim, claim-next and worker-step
 routes preserve existing authentication and sanitized conflict behavior.
 Guarded `claim-next` checks the project predicate after current graph and

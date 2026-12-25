@@ -74,6 +74,7 @@ class ServiceConfig:
     embedding:tuple | None=None
     schema_version:int=18
     recovery_activation:str | None=None
+    require_project_claim_fence:bool=False
 
 
 def load_config(path):
@@ -90,8 +91,14 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
             fields=fields|{"schema_version"}
         if type(obj) is dict and "recovery_activation" in obj:
             fields=fields|{"recovery_activation"}
+        # Only the private mTLS task-worker profile may opt into the fence.
+        if task and workload and type(obj) is dict and "require_project_claim_fence" in obj:
+            fields=fields|{"require_project_claim_fence"}
         if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
             raise ValueError("unsupported configuration")
+        require_project_claim_fence=obj.get("require_project_claim_fence",False)
+        if type(require_project_claim_fence) is not bool:
+            raise ValueError("explicit project claim fence flag required")
         schema_version=obj.get("schema_version",18)
         if type(schema_version) is not int or schema_version not in (18,19):
             raise ValueError("reviewed native schema version required")
@@ -180,7 +187,7 @@ def _load_config(path,*,workload,task=False,action=False,outbox=False,mcp=False,
             binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
             binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
-            paths[5] if workload else None,embedding,schema_version,recovery_activation)
+            paths[5] if workload else None,embedding,schema_version,recovery_activation,require_project_claim_fence)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 
