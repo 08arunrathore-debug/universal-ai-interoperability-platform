@@ -30,6 +30,18 @@ existing fixed loopback Ollama worker, no provider keys or remote fallback.
 Provision its locked model dependencies and an independently reviewed
 local model deployment; the launcher does not install or start Ollama.
 
+The private **worker** configuration accepts the optional JSON boolean
+`"require_project_claim_fence": true` (default false). The launcher passes it
+to the native task claim service; the human listener and other service
+profiles reject the field. A guarded direct claim checks for any unresolved
+claim assigned to the same tenant, project and worker inside the authorized
+serializable claim transaction. It cooperates with guarded workflow
+schedulers using the same database; expiry alone does not release the
+barrier. Only independent native completion or consented quarantine clears
+it. This is not a request parameter, dispatch permission or database-wide
+uniqueness constraint; all cooperating claim entry points must opt in.
+See [controlled workflow claim fencing](phase3-native-workflow-controlled-service.md#optional-projectworker-single-in-flight-claim-fence).
+
 The readiness guard checks runtime roles periodically and latches closed
 on failure. Worker readiness additionally requires a live registered
 certificate; no OAuth token is required for this narrow health route.
@@ -45,6 +57,11 @@ submission and separate approvals, claim, fresh consent, deterministic
 local-client dispatch, durable result, replay denial and certificate
 revocation. Mocked OAuth and the test-only patched local client do not
 prove external IdP or actual model execution through these launchers.
-The existing separate local model integration remains mandatory.
+The v18 TLS fixture also enables the strict private worker option and verifies
+two independently admitted tasks in a separate disposable project: one claim
+blocks the other before and after expiry, and explicit human quarantine permits
+the second claim. It verifies durable claim, audit, event and reservation
+evidence without new inference or dispatch. The v19 fixtures enable the same
+option on their original claim path. The existing separate local model integration remains mandatory.
 Production service startup, network controls, live model, audit/SIEM,
 credential rotation and operational drills remain unverified.
