@@ -205,11 +205,12 @@ def main(argv=None):
             if config.history_file is None:
                 raise DeploymentError("explicit initialized history file required")
             journal=NativeWorkflowJournal(config.history_file)
+            options={"require_project_claim_fence":True} if config.require_project_claim_fence else {}
             if args.command=="reconcile":
-                report=reconcile_workflow_run(_deployment(config),config.pins,journal,args.run_id)
+                report=reconcile_workflow_run(_deployment(config),config.pins,journal,args.run_id,**options)
             else:
                 report=acknowledge_workflow_review(_deployment(config),config.pins,journal,args.run_id,
-                    expected_review_digest=args.review_digest,confirmed=args.confirm_inspected)
+                    expected_review_digest=args.review_digest,confirmed=args.confirm_inspected,**options)
             print(json.dumps(report),flush=True)
             return
         config,service=prepare(load_config(args.config))
