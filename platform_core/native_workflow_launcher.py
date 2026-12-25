@@ -132,6 +132,8 @@ def prepare(config):
     if type(config) is not WorkflowLaunchConfig:
         raise DeploymentError("validated workflow configuration required")
     journal=NativeWorkflowJournal(config.history_file) if config.history_file is not None else None
+    if journal is not None and config.require_project_claim_fence:
+        journal.check_launch_policy(require_project_claim_fence=True)
     deployment=_deployment(config)
     deployment.verify_runtime()
     _check_server_certificate(config)
