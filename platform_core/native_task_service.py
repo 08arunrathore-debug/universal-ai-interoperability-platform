@@ -29,6 +29,8 @@ def load_config(path,*,worker):
 
 def prepare(config,*,worker):
     if (type(worker) is not bool or type(config) is not ServiceConfig
+            or type(config.require_project_claim_fence) is not bool
+            or (config.require_project_claim_fence and not worker)
             or (config.client_ca is not None)!=worker
             or type(config.bindings) is not (NativeServiceBindings if worker else NativeHumanBindings)
             or {row[0] for row in config.roles}!=set(_TASK_PROFILES)
@@ -45,7 +47,8 @@ def prepare(config,*,worker):
     # No local-client or model endpoint override exposed by this launcher.
     app=create_postgres_task_app(*targets,config.bindings,config.verifier,
                                  audit_store=audit,workloads=registry,browser_port=None if worker else config.port,
-                                 accounting_version=config.schema_version)
+                                 accounting_version=config.schema_version,
+                                 require_project_claim_fence=config.require_project_claim_fence)
     guard_native_listener(app,deployment,monitor_interval=config.monitor_interval)
     tls={}
     if worker:
