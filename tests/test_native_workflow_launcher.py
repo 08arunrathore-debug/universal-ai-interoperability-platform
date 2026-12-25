@@ -289,3 +289,24 @@ class WorkflowLauncherTests(unittest.TestCase):
             main(["upgrade-history","--journal",path,"--target-version","3"])
         with NativeWorkflowJournal(path).preflight() as state:
             self.assertEqual(state["version"],3)
+
+    def test_strict_project_fence_forwarded_to_both_review_commands(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        self.obj["require_project_claim_fence"]=True
+        with patch.dict("os.environ",{},clear=True), \
+                patch("platform_core.native_workflow_launcher.prepare") as listener, \
+                patch("platform_core.native_workflow_launcher.reconcile_workflow_run",
+                      return_value={"dispatch_enabled":False}) as reconcile, \
+                patch("platform_core.native_workflow_launcher.acknowledge_workflow_review",
+                      return_value={"dispatch_enabled":False}) as acknowledge, \
+                patch("sys.stdout",new_callable=io.StringIO):
+            args=["--config",self.config(),"--run-id","a"*32]
+            main(["reconcile",*args])
+            main(["acknowledge-reviewed",*args,"--review-digest","b"*64,"--confirm-inspected"])
+            self.assertEqual(reconcile.call_args.kwargs,{"require_project_claim_fence":True})
+            self.assertEqual(acknowledge.call_args.kwargs,
+                {"expected_review_digest":"b"*64,"confirmed":True,"require_project_claim_fence":True})
+            listener.assert_not_called()
