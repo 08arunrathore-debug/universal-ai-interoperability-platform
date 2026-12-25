@@ -109,7 +109,7 @@ python -m platform_core.native_workflow_launcher acknowledge-reviewed --config /
 
 The command revalidates runtime authorization and scope, and re-observes evidence under the local journal lock. If the evidence changed, access fails, or an assigned claim is still claimed, started or expired, it refuses to acknowledge. An unknown terminal outcome still requires independent human assessment and is not permission to retry. A receipt and the acknowledgement timestamp commit together in SQLite; failure does not clear the pending review. The prior outcome is unchanged. History shows the receipt for evidence-bound review and null for legacy manual acknowledgements in version 2. No provider or execution dispatch is called.
 
-When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay.
+When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay. A recorded project-wide conflict requires fresh project/worker claim evidence in both reconciliation and evidence-bound acknowledgement, even when the current strict flag is omitted or false. A recorded pinned-cohort conflict alone does not expand legacy review scope.
 
 The digest is a correlation fingerprint, not a signature, authenticated operator identity, historical attribution or global database fence. The execution and outbox snapshots remain separate; other authorized activity may change the database after inspection. A review receipt attests matching observed evidence and explicit operator consent, not proof of success or permission to replay. No new PostgreSQL grants, migrations, or production activation are required.
 
@@ -199,9 +199,13 @@ and refuses acknowledgement while any project/worker claim is nonterminal,
 even if no pinned task is involved. Expiry does not clear this blocker; an
 independent native operator must resolve it. A matching legacy pin-only digest
 cannot be used for a strict review, even when the predicate is clear. Legacy
-configuration and the separate manual `acknowledge` command are unchanged;
-use the evidence-bound path consistently for guarded installations. The flag
-is trusted current configuration, not a stored immutable journal policy.
+configuration for runs without a recorded project-wide conflict and the
+separate manual `acknowledge` command are unchanged; use the evidence-bound
+path consistently for guarded installations. The flag is trusted current
+configuration, not a stored immutable journal policy. However, a validated
+historical `project_worker_claim_pending` code makes the evidence-bound review
+strict regardless of the current flag. Previously inspected pin-only digests
+for such runs must be refreshed. The historical failure remains unchanged.
 Use authorized native task interfaces for separate review of unpinned records.
 Neither a passing preflight nor a terminal outcome is execution authorization.
 
