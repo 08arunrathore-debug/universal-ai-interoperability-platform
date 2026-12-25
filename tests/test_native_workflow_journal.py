@@ -240,7 +240,14 @@ class JournalTests(unittest.TestCase):
             self.assertFalse("secret" in str(snapshot))
             with self.assertRaises(RuntimeError):
                 reopened.start("a"*64)
-            reopened.acknowledge(run,confirmed=True)
+            before=self.path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+                reopened.acknowledge(run,confirmed=True)
+            self.assertEqual(self.path.read_bytes(),before)
+            # Exercise the private receipt transaction in isolation; native
+            # authorization and evidence are covered by reconciliation tests.
+            with reopened.review(run,"a"*64):
+                reopened._commit_review(run,"a"*64,"failed","c"*64,"2026-01-01T00:00:00+00:00")
         for invalid in (dict(status("failed"),failure_blocker="private-detail"),
                         dict(status("failed"),failure_blocker=None),
                         dict(status("completed"),failure_blocker="project_worker_claim_pending")):
@@ -253,3 +260,36 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(snapshot["pending_review"],1)
             self.assertNotIn("private-detail",str(snapshot))
             self.journal.acknowledge(run,confirmed=True)
+
+
+    def test_manual_review_denies_recorded_blockers_in_v1_and_v3(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DROP TABLE workflow_review_receipts")
+            conn.execute("PRAGMA user_version=1")
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,dict(status("failed"),failure_blocker="project_worker_claim_pending"))
+        for version in (1,2,3):
+            if version>1:
+                self.journal.upgrade(target_version=version)
+            before=self.path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+                self.journal.acknowledge(run,confirmed=True)
+            self.assertEqual(self.path.read_bytes(),before)
+            self.assertEqual(self.journal.snapshot()["pending_review"],1)
+            with self.assertRaisesRegex(RuntimeError,"prior run requires operator inspection"):
+                self.journal.start("b"*64)
+
+    def test_manual_review_fails_closed_for_malformed_blocker_counters(self):
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,status("failed"))
+        for malformed in ({"failure_blocker":"private-detail"},
+                          {"failure_blocker":"project_worker_claim_pending","errors":True},
+                          [], "malformed"):
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("UPDATE workflow_runs SET counters=? WHERE run_id=?",
+                             (json.dumps(malformed),run))
+            before=self.path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,"invalid journal"):
+                self.journal.acknowledge(run,confirmed=True)
+            self.assertEqual(self.path.read_bytes(),before)
+            self.assertEqual(self.journal.snapshot()["pending_review"],1)
