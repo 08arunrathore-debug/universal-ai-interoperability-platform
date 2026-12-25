@@ -409,3 +409,82 @@ class JournalTests(unittest.TestCase):
             with self.journal._connection() as conn:
                 conn.execute("INSERT INTO workflow_run_policies VALUES (?,?,1)",("f"*32,"a"*64))
         self.assertEqual(self.journal.snapshot()["runs"],[])
+
+    def test_receipt_inventory_rejects_corrupt_hidden_history(self):
+        self.journal.upgrade(target_version=3)
+        old=self.journal.start("a"*64,before_start=self.startup_evidence)
+        self.journal.finish(old,status("failed"))
+        with self.journal.review(old,"a"*64):
+            receipt=self.journal._commit_review(old,"a"*64,"failed","c"*64,"2026-01-01T00:00:00+00:00")
+        pending=self.journal.start("b"*64)
+        self.journal.finish(pending,status("failed"))
+        self.assertIsNone(self.journal.snapshot(1)["runs"][0]["review_receipt"])
+        for table,column,invalid,original,label in (
+            ("workflow_review_receipts","scope_digest","b"*64,"a"*64,"review"),
+            ("workflow_review_receipts","review_digest","private text","c"*64,"review"),
+            ("workflow_review_receipts","execution_as_of","2026-01-01T00:00:00",receipt["execution_as_of"],"review"),
+            ("workflow_review_receipts","acknowledged_at","2026-01-01T00:00:00+00:00",receipt["acknowledged_at"],"review"),
+            ("workflow_startup_receipts","scope_digest","b"*64,"a"*64,"startup"),
+            ("workflow_startup_receipts","preflight_digest","private text","c"*64,"startup"),
+            ("workflow_startup_receipts","execution_as_of","2026-01-01T00:00:00",self.startup_evidence()["execution_as_of"],"startup")):
+            with self.subTest(table=table,column=column):
+                with sqlite3.connect(self.path) as conn:
+                    conn.execute(f"UPDATE {table} SET {column}=? WHERE run_id=?",(invalid,old))
+                before=self.path.read_bytes()
+                for action in (lambda:NativeWorkflowJournal(self.path),lambda:self.journal.snapshot(1),
+                               lambda:self.journal.acknowledge(pending,confirmed=True),
+                               lambda:self.journal.start("b"*64)):
+                    with self.assertRaisesRegex(RuntimeError,f"invalid journal {label} receipt"):
+                        action()
+                with self.assertRaisesRegex(RuntimeError,f"invalid journal {label} receipt"):
+                    with self.journal.preflight():
+                        self.fail("corrupt receipts must not pass preflight")
+                self.assertEqual(self.path.read_bytes(),before)
+                with sqlite3.connect(self.path) as conn:
+                    conn.execute(f"UPDATE {table} SET {column}=? WHERE run_id=?",(original,old))
+        self.journal.acknowledge(pending,confirmed=True)
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+
+    def test_acknowledged_guarded_policy_requires_matching_review_receipt(self):
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        legacy=self.journal.start("a"*64)
+        self.journal.finish(legacy,status("failed"))
+        self.journal.acknowledge(legacy,confirmed=True)
+        run=self.journal.start("b"*64,require_project_claim_fence=True)
+        self.journal.finish(run,status("failed"))
+        with self.journal.review(run,"b"*64):
+            self.journal._commit_review(run,"b"*64,"failed","c"*64,"2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("DELETE FROM workflow_review_receipts WHERE run_id=?",(run,))
+        before=self.path.read_bytes()
+        for action in (lambda:self.journal.snapshot(),lambda:self.journal.start("a"*64),
+                       lambda:self.journal.check_launch_policy(require_project_claim_fence=True)):
+            with self.assertRaisesRegex(RuntimeError,"guarded journal acknowledgement missing review receipt"):
+                action()
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_receipt_timestamp_validation_rejects_invalid_write(self):
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,status("failed"))
+        before=self.path.read_bytes()
+        with self.journal.review(run,"a"*64):
+            for invalid in ("private text","2026-01-01T00:00:00","2026-01-01"):
+                with self.assertRaisesRegex(ValueError,"valid review evidence required"):
+                    self.journal._commit_review(run,"a"*64,"failed","c"*64,invalid)
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def test_orphan_receipts_are_rejected_before_local_review(self):
+        self.journal.upgrade(target_version=3)
+        for table,row in (
+            ("workflow_review_receipts",("f"*32,"a"*64,"b"*64,"2026-01-01T00:00:00+00:00","2026-01-01T00:00:00+00:00")),
+            ("workflow_startup_receipts",("f"*32,"a"*64,"b"*64,None,"2026-01-01T00:00:00+00:00"))):
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(f"INSERT INTO {table} VALUES (?,?,?,?,?)",row)
+            with self.assertRaisesRegex(RuntimeError,"invalid journal .* receipt"):
+                self.journal.snapshot()
+            with sqlite3.connect(self.path) as conn:
+                conn.execute(f"DELETE FROM {table}")
+        self.assertEqual(self.journal.snapshot()["runs"],[])
