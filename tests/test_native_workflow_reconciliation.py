@@ -191,12 +191,13 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         run=self.record()
         self.finish(self.start(),result="private answer")
         report=self.reconcile(run)
-        with sqlite3.connect(self.journal.path) as conn:
-            conn.execute("INSERT INTO workflow_review_receipts VALUES (?,?,?,?,?)",
-                (run,"a"*64,"b"*64,report["execution_as_of"],report["execution_as_of"]))
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.review_ack(run,report["review_digest"])
+        before=self.journal.path.read_bytes()
+        with patch.object(self.journal,"_insert_review_receipt",side_effect=sqlite3.IntegrityError("fixture write failure")):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.review_ack(run,report["review_digest"])
+        self.assertEqual(self.journal.path.read_bytes(),before)
         self.assertEqual(self.journal.snapshot()["pending_review"],1)
+        self.assertIsNone(self.journal.snapshot()["runs"][0]["review_receipt"])
 
     def preflight(self,pins=None):
         return preflight_workflow_scope(self.deployment,pins or self.pins,self.journal)
@@ -550,5 +551,21 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         before=self.journal.path.read_bytes()
         with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
             preflight_workflow_scope(self.deployment,self.pins,self.journal,require_project_claim_fence=True)
+        self.verify.assert_not_called()
+        self.assertEqual(self.journal.path.read_bytes(),before)
+
+    def test_premature_review_receipt_fails_before_native_access(self):
+        run=self.record("failed")
+        scope=scope_digest(self.deployment,self.pins)
+        with sqlite3.connect(self.journal.path) as conn:
+            conn.execute("INSERT INTO workflow_review_receipts VALUES (?,?,?,?,?)",
+                (run,scope,"a"*64,"2026-01-01T00:00:00+00:00","2026-01-01T00:00:00+00:00"))
+        before=self.journal.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,"invalid journal review receipt"):
+            self.reconcile(run)
+        with self.assertRaisesRegex(RuntimeError,"invalid journal review receipt"):
+            self.review_ack(run,"a"*64)
+        with self.assertRaisesRegex(RuntimeError,"invalid journal review receipt"):
+            self.preflight()
         self.verify.assert_not_called()
         self.assertEqual(self.journal.path.read_bytes(),before)
