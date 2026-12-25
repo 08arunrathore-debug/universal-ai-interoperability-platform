@@ -70,7 +70,7 @@ python -m platform_core.native_workflow_launcher history --journal /private/work
 
 When a native step fails with a confirmed project or pinned-cohort claim fence conflict, the supervisor remains failed, closes readiness, and records the same allowlisted `failure_blocker` in the terminal journal counters when journaling is configured. Legacy history and other error counters are unchanged; the failure code is informational, not a claim identifier or proof that the blocker remains present. Generic transaction conflicts and other failures never receive a claim-fence code merely because of their exception text. The journal still requires explicit review; no automatic retry, restart, or acknowledgement is introduced.
 
-The check command only reads an initialized journal. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
+The check command only reads an initialized journal. A guarded journal-backed `check` or launcher preparation rejects a pre-v4 journal before connecting to PostgreSQL; it does not inspect native operational gates, reserve a run or replace the locked startup recheck. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
 
 An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Prefer the evidence-bound review command below. If the original trusted native evidence is inaccessible and independently authorized inspection has been completed, the legacy manual attestation remains available for matching local runs **without a recorded claim-conflict blocker or strict project-fence launch policy**:
 
@@ -219,7 +219,15 @@ conflict or strict launch policy (v1 requires upgrade for review receipts).
 Existing records without the marker are not backfilled. The marker is not a
 tamper-proof record or authority to launch, and does not constrain an
 independent journal or future configuration. Older executables refuse the v4
-journal inventory; never downgrade a guarded journal. No PostgreSQL schema
+journal inventory; never downgrade a guarded journal. Every v4 journal
+inventory verification checks all stored policy rows for an existing matching
+run, valid scope fingerprint and fixed true flag, including rows outside the
+bounded history view. Orphaned or mismatched policy rows fail closed before
+native preflight/review or local acknowledgement; journal connections enforce
+SQLite foreign keys. These checks detect inconsistent existing rows, not
+arbitrary deletion or coordinated tampering in an untrusted local file.
+Restore only from independently verified private backups and investigate
+inconsistencies rather than editing a policy to clear review. No PostgreSQL schema
 change is needed. Previously inspected weaker digests must be refreshed; the
 historical outcome remains unchanged.
 Use authorized native task interfaces for separate review of unpinned records.

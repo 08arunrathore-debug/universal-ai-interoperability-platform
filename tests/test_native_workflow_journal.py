@@ -361,3 +361,51 @@ class JournalTests(unittest.TestCase):
             with self.journal.review(run,"a"*64):
                 self.fail("malformed policy must not be reviewed")
         self.assertEqual(self.path.read_bytes(),before)
+
+    def test_policy_inventory_checks_hidden_history_and_orphans(self):
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        old=self.journal.start("a"*64,require_project_claim_fence=True)
+        self.journal.finish(old,status())
+        pending=self.journal.start("b"*64)
+        self.journal.finish(pending,status("failed"))
+        self.assertNotIn("project_claim_fence_required",self.journal.snapshot(1)["runs"][0])
+        for kind in ("scope","orphan","flag"):
+            with self.subTest(kind=kind):
+                with sqlite3.connect(self.path) as conn:
+                    if kind=="scope":
+                        conn.execute("UPDATE workflow_run_policies SET scope_digest=? WHERE run_id=?",("c"*64,old))
+                    elif kind=="orphan":
+                        conn.execute("INSERT INTO workflow_run_policies VALUES (?,?,1)",("f"*32,"a"*64))
+                    else:
+                        conn.execute("PRAGMA ignore_check_constraints=ON")
+                        conn.execute("UPDATE workflow_run_policies SET project_claim_fence_required=0 WHERE run_id=?",(old,))
+                before=self.path.read_bytes()
+                for action in (
+                    lambda: NativeWorkflowJournal(self.path),
+                    lambda: self.journal.snapshot(1),
+                    lambda: self.journal.check_launch_policy(require_project_claim_fence=True),
+                    lambda: self.journal.start("b"*64),
+                    lambda: self.journal.acknowledge(pending,confirmed=True)):
+                    with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
+                        action()
+                with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
+                    with self.journal.preflight():
+                        self.fail("corrupt inventory must not pass preflight")
+                with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
+                    with self.journal.review(pending,"b"*64):
+                        self.fail("corrupt inventory must not pass review")
+                self.assertEqual(self.path.read_bytes(),before)
+                with sqlite3.connect(self.path) as conn:
+                    conn.execute("DELETE FROM workflow_run_policies WHERE run_id=?",("f"*32,))
+                    conn.execute("UPDATE workflow_run_policies SET scope_digest=?,project_claim_fence_required=1 WHERE run_id=?",("a"*64,old))
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+        self.journal.acknowledge(pending,confirmed=True)
+
+    def test_policy_foreign_key_enforced_on_journal_connections(self):
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.journal._connection() as conn:
+                conn.execute("INSERT INTO workflow_run_policies VALUES (?,?,1)",("f"*32,"a"*64))
+        self.assertEqual(self.journal.snapshot()["runs"],[])

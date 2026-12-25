@@ -539,3 +539,16 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.assertNotEqual(original["review_digest"],changed["review_digest"])
         with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
             self.review_ack(run,original["review_digest"],**options)
+
+    def test_corrupt_policy_inventory_blocks_preflight_before_native_access(self):
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        run=self.journal.start(scope_digest(self.deployment,self.pins),require_project_claim_fence=True)
+        self.journal.finish(run,status("completed"))
+        with sqlite3.connect(self.journal.path) as conn:
+            conn.execute("UPDATE workflow_run_policies SET scope_digest=? WHERE run_id=?",("f"*64,run))
+        before=self.journal.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
+            preflight_workflow_scope(self.deployment,self.pins,self.journal,require_project_claim_fence=True)
+        self.verify.assert_not_called()
+        self.assertEqual(self.journal.path.read_bytes(),before)
