@@ -133,6 +133,10 @@ def _native_preflight(deployment,pins,*,require_project_claim_fence=False):
 
 
 def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fence=False):
+    # A validated historical project conflict requires present project-wide
+    # evidence even if the current launcher configuration omits the fence.
+    require_project_claim_fence=(require_project_claim_fence
+        or recorded.get("failure_blocker")=="project_worker_claim_pending")
     evidence,graph_evidence,task_evidence,events=_collect(deployment,pins,
         require_project_claim_fence=require_project_claim_fence)
     completed=all(graph["completed"] for graph in evidence["workflows"])

@@ -419,6 +419,57 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.review_ack(run,changed["review_digest"])
         self.assertEqual(self.journal.snapshot()["pending_review"],0)
 
+    def test_recorded_project_blocker_requires_project_review_without_flag(self):
+        other=self.task("historical-project-blocker")
+        graph=self.registry.create(self.a,"p",{other:[]})
+        self.pins=[WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])]
+        run=self.journal.start(scope_digest(self.deployment,self.pins))
+        self.journal.finish(run,dict(status("failed"),failure_blocker="project_worker_claim_pending"))
+        original=self.journal.path.read_bytes()
+        strict=dict(require_project_claim_fence=True)
+        pending=self.reconcile(run)
+        self.assertTrue(pending["project_claim_pending"])
+        self.assertEqual(pending["assigned_claim_states"],{})
+        self.assertEqual(pending["review_digest"],self.reconcile(run,**strict)["review_digest"])
+        for private in (self.ident,self.claim["claim_id"],self.pin.workflow_id):
+            self.assertNotIn(private,str(pending))
+        with self.assertRaisesRegex(RuntimeError,"project worker has an unresolved claim"):
+            self.review_ack(run,pending["review_digest"],require_project_claim_fence=False)
+        self.clock+=timedelta(seconds=90)
+        expired=self.reconcile(run)
+        self.assertEqual(expired["review_digest"],pending["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"project worker has an unresolved claim"):
+            self.review_ack(run,expired["review_digest"])
+        self.assertEqual(original,self.journal.path.read_bytes())
+        self.assertEqual(self.recover()["status"],"unknown")
+        cleared=self.reconcile(run)
+        self.assertFalse(cleared["project_claim_pending"])
+        self.assertEqual(cleared["review_digest"],self.reconcile(run,**strict)["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,pending["review_digest"])
+        self.assertEqual(original,self.journal.path.read_bytes())
+        receipt=self.review_ack(run,cleared["review_digest"])
+        self.assertEqual(receipt["receipt"]["review_digest"],cleared["review_digest"])
+        self.assertFalse(receipt["dispatch_enabled"])
+        self.assertFalse(receipt["historical_outcome_changed"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+        self.assertEqual(self.reconcile(run)["journal_state"],"failed")
+
+    def test_recorded_pinned_blocker_does_not_expand_legacy_review_scope(self):
+        other=self.task("historical-pinned-blocker")
+        graph=self.registry.create(self.a,"p",{other:[]})
+        self.pins=[WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])]
+        run=self.journal.start(scope_digest(self.deployment,self.pins))
+        self.journal.finish(run,dict(status("failed"),failure_blocker="native_claim_inspection_required"))
+        legacy=self.reconcile(run)
+        self.assertNotIn("project_claim_pending",legacy)
+        strict=self.reconcile(run,require_project_claim_fence=True)
+        self.assertTrue(strict["project_claim_pending"])
+        self.assertNotEqual(legacy["review_digest"],strict["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,legacy["review_digest"],require_project_claim_fence=True)
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
     def test_invalid_recorded_blocker_fails_before_native_access(self):
         run=self.record("failed")
         with sqlite3.connect(self.journal.path) as conn:
