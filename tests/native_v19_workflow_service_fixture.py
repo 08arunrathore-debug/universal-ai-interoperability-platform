@@ -161,6 +161,10 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         # The strict policy must be persisted before a guarded run starts.
         # Exercise the real CLI refusal on the old inventory, then explicitly upgrade.
         before_upgrade=NativeWorkflowJournal(history).snapshot()
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
+            with test.assertRaisesRegex(RuntimeError,"upgrade journal to version 4"):
+                prepare(load_config(path))
+        test.assertEqual(NativeWorkflowJournal(history).snapshot(),before_upgrade)
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
                 patch("sys.stdout",new_callable=io.StringIO) as output:
             with test.assertRaises(SystemExit) as blocked:
