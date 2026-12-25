@@ -13,11 +13,13 @@ from platform_core.context_store import Conflict, Principal
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.postgres_deployment_registry import DeploymentAdmin
 from platform_core.postgres_execution_admission import (
-    ExecutionBudgetAdmin, PostgresExecutionAdmission, project_claim_pending)
+    ExecutionBudgetAdmin, PostgresExecutionAdmission, ProjectClaimFenceConflict, project_claim_pending)
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
-from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
+from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
+from platform_core.postgres_workflow_worker import WorkflowWorkerPin
 
 
 def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_activation=None):
@@ -185,12 +187,26 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
     test.assertEqual(str(blocked.exception),"project worker has an unresolved claim; inspect current state")
     test.assertEqual(snapshot(),after)
+    # The real restricted-role supervisor reports only a fixed blocker code
+    # for the disjoint pin, never the winning task, claim or exception text.
+    guarded_supervisor=PostgresWorkflowSupervisor(scheduler(),[
+        WorkflowWorkerPin(worker,project,pin["workflow_id"],pin["content_hash"])],max_rounds=1)
+    with test.assertRaises(ProjectClaimFenceConflict):
+        guarded_supervisor.run()
+    status=guarded_supervisor.status()
+    test.assertEqual(status["state"],"failed")
+    test.assertEqual(status["failure_blocker"],"project_worker_claim_pending")
+    test.assertEqual((status["steps_started"],status["steps_finished"],status["errors"]),(1,0,1))
+    test.assertFalse(status["dispatch_enabled"])
+    for private in (winner,claim["claim_id"],pin["workflow_id"],pin["content_hash"]):
+        test.assertNotIn(private,str(status))
+    test.assertEqual(snapshot(),after)
     # Guarded claim-next also rejects before any outbox poll, even for an
     # empty candidate set in the already-claimed winning graph.
     for graph in (pins[loser],pins[winner]):
         guarded=scheduler()
         with patch.object(guarded._outbox,"admission_event",wraps=guarded._outbox.admission_event) as event:
-            with test.assertRaises(Conflict) as early_block:
+            with test.assertRaises(ProjectClaimFenceConflict) as early_block:
                 guarded.claim_next(worker,project,graph["workflow_id"],expected_digest=graph["content_hash"])
             test.assertEqual(str(early_block.exception),
                 "project worker has an unresolved claim; inspect current state")
@@ -204,7 +220,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     cohort_scheduler=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"])
     with patch.object(cohort_scheduler._outbox,"admission_event",
                       wraps=cohort_scheduler._outbox.admission_event) as event:
-        with test.assertRaises(Conflict) as cohort_blocked:
+        with test.assertRaises(PinnedClaimFenceConflict) as cohort_blocked:
             cohort_scheduler.claim_next(worker,project,cohort[0][0],expected_digest=cohort[0][1],
                 _single_inflight=True,_cohort=cohort)
         test.assertEqual(str(cohort_blocked.exception),
