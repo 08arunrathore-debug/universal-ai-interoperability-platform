@@ -426,6 +426,8 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         run=self.journal.start(scope_digest(self.deployment,self.pins))
         self.journal.finish(run,dict(status("failed"),failure_blocker="project_worker_claim_pending"))
         original=self.journal.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+            self.journal.acknowledge(run,confirmed=True)
         strict=dict(require_project_claim_fence=True)
         pending=self.reconcile(run)
         self.assertTrue(pending["project_claim_pending"])
@@ -461,6 +463,8 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.pins=[WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])]
         run=self.journal.start(scope_digest(self.deployment,self.pins))
         self.journal.finish(run,dict(status("failed"),failure_blocker="native_claim_inspection_required"))
+        with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+            self.journal.acknowledge(run,confirmed=True)
         legacy=self.reconcile(run)
         self.assertNotIn("project_claim_pending",legacy)
         strict=self.reconcile(run,require_project_claim_fence=True)
@@ -469,6 +473,8 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
             self.review_ack(run,legacy["review_digest"],require_project_claim_fence=True)
         self.assertEqual(self.journal.snapshot()["pending_review"],1)
+        self.review_ack(run,legacy["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
 
     def test_invalid_recorded_blocker_fails_before_native_access(self):
         run=self.record("failed")

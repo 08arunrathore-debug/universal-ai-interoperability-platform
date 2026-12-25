@@ -301,6 +301,25 @@ class NativeWorkflowJournal:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _recorded_failure_blocker(state,raw_counters):
+        if raw_counters is None:
+            return None
+        counters=json.loads(raw_counters)
+        if type(counters) is not dict:
+            raise RuntimeError("invalid journal counters")
+        if "failure_blocker" not in counters:
+            return None
+        blocker=counters["failure_blocker"]
+        if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
+                or state!="failed" or type(counters.get("errors")) is not int
+                or counters["errors"]!=1
+                or type(counters.get("steps_started")) is not int
+                or type(counters.get("steps_finished")) is not int
+                or counters["steps_started"]!=counters["steps_finished"]+1):
+            raise RuntimeError("invalid journal failure blocker")
+        return blocker
+
     @contextmanager
     def review(self,run_id,digest):
         """Read one exact matching run under the cooperative local lock."""
@@ -317,20 +336,9 @@ class NativeWorkflowJournal:
                 if row is None:
                     raise RuntimeError("matching journal observation unavailable")
                 recorded=dict(state=row[0],acknowledged=row[1] is not None,version=version)
-                if row[2] is not None:
-                    counters=json.loads(row[2])
-                    if type(counters) is not dict:
-                        raise RuntimeError("invalid journal counters")
-                    if "failure_blocker" in counters:
-                        blocker=counters["failure_blocker"]
-                        if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
-                                or row[0]!="failed" or type(counters.get("errors")) is not int
-                                or counters["errors"]!=1
-                                or type(counters.get("steps_started")) is not int
-                                or type(counters.get("steps_finished")) is not int
-                                or counters["steps_started"]!=counters["steps_finished"]+1):
-                            raise RuntimeError("invalid journal failure blocker")
-                        recorded["failure_blocker"]=blocker
+                blocker=self._recorded_failure_blocker(row[0],row[2])
+                if blocker is not None:
+                    recorded["failure_blocker"]=blocker
                 if version==3:
                     recorded["startup_receipt"]=self._read_startup_receipt(conn,run_id,digest)
             yield recorded
@@ -357,13 +365,20 @@ class NativeWorkflowJournal:
                     execution_as_of=execution_as_of,acknowledged_at=stamp)
 
     def acknowledge(self,run_id,*,confirmed=False):
-        """Attest external inspection, never change a historical outcome."""
+        """Attest legacy external inspection; recorded claim conflicts require evidence."""
         if confirmed is not True or type(run_id) is not str or not re.fullmatch(r"[a-f0-9]{32}",run_id):
             raise ValueError("explicit inspected run acknowledgement required")
         fd=self._lock(self.path)
         try:
             with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 self._verify(conn)
+                row=conn.execute("SELECT state,counters FROM workflow_runs WHERE run_id=? AND "+_PENDING,
+                                 (run_id,)).fetchone()
+                if row is None:
+                    raise RuntimeError("unreviewed run not found")
+                if self._recorded_failure_blocker(*row) is not None:
+                    raise RuntimeError("recorded claim conflict requires evidence-bound review")
                 result=conn.execute("UPDATE workflow_runs SET acknowledged_at=? WHERE run_id=? AND "+_PENDING,
                                     (_now(),run_id))
                 if result.rowcount!=1:
