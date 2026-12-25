@@ -54,15 +54,21 @@ def _scope(deployment,pins,journal):
     return pins,scope_digest(deployment,pins)
 
 
-def reconcile_workflow_run(deployment,pins,journal,run_id):
+def reconcile_workflow_run(deployment,pins,journal,run_id,*,require_project_claim_fence=False):
     """Observe present authorized evidence, not historical causality or permission."""
+    if type(require_project_claim_fence) is not bool:
+        raise ValueError("explicit project claim fence flag required")
     pins,digest=_scope(deployment,pins,journal)
     with journal.review(run_id,digest) as recorded:
-        return _observe(deployment,pins,run_id,digest,recorded)
+        return _observe(deployment,pins,run_id,digest,recorded,
+            require_project_claim_fence=require_project_claim_fence)
 
 
-def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review_digest,confirmed=False):
+def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review_digest,confirmed=False,
+                                require_project_claim_fence=False):
     """Re-read evidence then atomically attest the matching local observation."""
+    if type(require_project_claim_fence) is not bool:
+        raise ValueError("explicit project claim fence flag required")
     if (confirmed is not True or type(expected_review_digest) is not str
             or not re.fullmatch(r"[a-f0-9]{64}",expected_review_digest)):
         raise ValueError("explicit inspected review digest required")
@@ -73,11 +79,14 @@ def acknowledge_workflow_review(deployment,pins,journal,run_id,*,expected_review
         if recorded["acknowledged"] or recorded["state"] not in (
                 "started","claim_acquired","inspection_required","failed"):
             raise RuntimeError("matching unreviewed run required")
-        report=_observe(deployment,pins,run_id,digest,recorded)
+        report=_observe(deployment,pins,run_id,digest,recorded,
+            require_project_claim_fence=require_project_claim_fence)
         if not hmac.compare_digest(report["review_digest"],expected_review_digest):
             raise RuntimeError("review evidence changed; inspect again")
         if any(report["assigned_claim_states"].get(state,0) for state in ("claimed","started","expired")):
             raise RuntimeError("nonterminal claims require native operator resolution")
+        if report.get("project_claim_pending"):
+            raise RuntimeError("project worker has an unresolved claim; inspect current state")
         receipt=journal._commit_review(run_id,digest,recorded["state"],report["review_digest"],
                                        report["execution_as_of"])
         return dict(receipt=receipt,authority="host_local_operator_attestation",
@@ -123,8 +132,9 @@ def _native_preflight(deployment,pins,*,require_project_claim_fence=False):
     return evidence,blockers
 
 
-def _observe(deployment,pins,run_id,digest,recorded):
-    evidence,graph_evidence,task_evidence,events=_collect(deployment,pins)
+def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fence=False):
+    evidence,graph_evidence,task_evidence,events=_collect(deployment,pins,
+        require_project_claim_fence=require_project_claim_fence)
     completed=all(graph["completed"] for graph in evidence["workflows"])
     local=recorded["state"]
     comparison=("completion_observed" if completed else "completion_not_observed") if local=="completed" else (
@@ -137,6 +147,9 @@ def _observe(deployment,pins,run_id,digest,recorded):
     # Preserve the digest contract for old runs, including migrated v2 history.
     if recorded.get("startup_receipt") is not None:
         binding.extend(["startup-receipt-v1",recorded["startup_receipt"]])
+    # Bind the opt-in scope and its redacted predicate, not other task identities.
+    if require_project_claim_fence:
+        binding.extend(["project-worker-claim-fence-v1",evidence["project_claim_pending"]])
     review_digest=hashlib.sha256(json.dumps(binding,
         sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
     return dict(run_id=run_id,review_digest=review_digest,journal_state=local,journal_acknowledged=recorded["acknowledged"],
