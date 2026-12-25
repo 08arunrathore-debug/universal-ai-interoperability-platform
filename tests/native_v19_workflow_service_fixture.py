@@ -158,6 +158,22 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             "schema_version":19,"recovery_activation":digest,"history_file":history,
             "require_operational_preflight":True,"require_project_claim_fence":True}
         path=private("workflow-launcher.json",json.dumps(obj))
+        # The strict policy must be persisted before a guarded run starts.
+        # Exercise the real CLI refusal on the old inventory, then explicitly upgrade.
+        before_upgrade=NativeWorkflowJournal(history).snapshot()
+        with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            with test.assertRaises(SystemExit) as blocked:
+                main(["preflight","--config",path])
+            test.assertEqual(blocked.exception.code,2)
+            blocked_report=json.loads(output.getvalue())
+        test.assertEqual(blocked_report["blockers"],["journal_policy_upgrade_required"])
+        test.assertEqual(blocked_report["journal_version"],3)
+        test.assertFalse(blocked_report["native_evidence_checked"])
+        test.assertEqual(NativeWorkflowJournal(history).snapshot(),before_upgrade)
+        with patch("sys.stdout",new_callable=io.StringIO):
+            main(["upgrade-history","--journal",history,"--target-version","4"])
+        test.assertEqual(NativeWorkflowJournal(history).snapshot(),before_upgrade)
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
             server,service=prepare(load_config(path))
         test.assertEqual(service.status()["steps_started"],0)
@@ -169,7 +185,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertTrue(preflight["preflight_passed"])
         test.assertTrue(preflight["native_evidence_checked"])
         test.assertFalse(preflight["project_claim_pending"])
-        test.assertEqual(preflight["journal_version"],3)
+        test.assertEqual(preflight["journal_version"],4)
         test.assertEqual(preflight["assigned_claim_states"],{"completed":1})
         test.assertFalse(preflight["run_started"])
         test.assertEqual(NativeWorkflowJournal(history).snapshot()["runs"],[])
@@ -207,6 +223,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(len(saved["runs"]),1)
         test.assertEqual(saved["runs"][0]["state"],"completed")
         test.assertEqual(saved["runs"][0]["counters"]["steps_finished"],1)
+        test.assertTrue(saved["runs"][0]["project_claim_fence_required"])
         startup=saved["runs"][0]["startup_receipt"]
         test.assertEqual(startup["preflight_digest"],obj["expected_preflight_digest"])
         test.assertEqual(startup["expected_preflight_digest"],obj["expected_preflight_digest"])
@@ -220,6 +237,8 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
             reconciliation=json.loads(output.getvalue())
         test.assertEqual(reconciliation["comparison"],"completion_observed")
         test.assertEqual(reconciliation["startup_receipt"],startup)
+        test.assertTrue(reconciliation["project_claim_fence_required"])
+        test.assertFalse(reconciliation["project_claim_pending"])
         test.assertEqual(reconciliation["assigned_claim_states"],{"completed":1})
         test.assertEqual(reconciliation["admission_notifications_verified"],1)
         test.assertEqual(reconciliation["unresolved_assigned_claims"],0)
@@ -232,7 +251,7 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         # any worker polling; subsequently inspect the real recovered database.
         subprocess.run([sys.executable,"-c",
             "import os,sys; from platform_core.native_workflow_journal import NativeWorkflowJournal; "
-            "NativeWorkflowJournal(sys.argv[1]).start(sys.argv[2]); os._exit(0)",
+            "NativeWorkflowJournal(sys.argv[1]).start(sys.argv[2],require_project_claim_fence=True); os._exit(0)",
             history,saved["runs"][0]["scope_digest"]],check=True,timeout=15)
         interrupted=NativeWorkflowJournal(history).snapshot()
         test.assertEqual(interrupted["pending_review"],1)
@@ -247,11 +266,21 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         run=interrupted["runs"][0]["run_id"]
         test.assertEqual(interrupted["runs"][0]["state"],"started")
         test.assertIsNone(interrupted["runs"][0]["startup_receipt"])
+        test.assertTrue(interrupted["runs"][0]["project_claim_fence_required"])
+        with test.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+            NativeWorkflowJournal(history).acknowledge(run,confirmed=True)
+        test.assertEqual(NativeWorkflowJournal(history).snapshot(),interrupted)
+        # Deliberately omit the current flag; the persisted policy must still
+        # require the wider observation during both review and acknowledgement.
+        obj.pop("require_project_claim_fence")
+        private("workflow-launcher.json",json.dumps(obj))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
                 patch("sys.stdout",new_callable=io.StringIO) as output:
             main(["reconcile","--config",path,"--run-id",run])
             reviewed=json.loads(output.getvalue())
         test.assertEqual(reviewed["assigned_claim_states"],{"completed":1})
+        test.assertTrue(reviewed["project_claim_fence_required"])
+        test.assertFalse(reviewed["project_claim_pending"])
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
                 patch("sys.stdout",new_callable=io.StringIO) as output:
             main(["acknowledge-reviewed","--config",path,"--run-id",run,
@@ -264,6 +293,9 @@ async def verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,digest)
         test.assertEqual(receipt["receipt"]["review_digest"],reviewed["review_digest"])
         test.assertFalse(receipt["dispatch_enabled"])
         test.assertEqual(after["runs"][1],saved["runs"][0])
+        test.assertTrue(after["runs"][0]["project_claim_fence_required"])
+        obj["require_project_claim_fence"]=True
+        private("workflow-launcher.json",json.dumps(obj))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True), \
                 patch("sys.stdout",new_callable=io.StringIO) as output:
             main(["preflight","--config",path])
