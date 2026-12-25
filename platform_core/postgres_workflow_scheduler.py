@@ -11,7 +11,7 @@ from .context_store import AccessDenied, Conflict, NotFound, Principal, _identif
 from .postgres_authorization import authorize_context, authorize_project
 from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _digest
-from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit, project_claim_pending
+from .postgres_execution_admission import PostgresExecutionAdmission, ProjectClaimFenceConflict, _TASK, _audit, project_claim_pending
 from .postgres_execution_attempts import _claim
 from .postgres_knowledge_authorization import _subject
 from .postgres_execution_outbox import PostgresExecutionOutbox
@@ -24,6 +24,12 @@ from .postgres_workflow_registry import PostgresWorkflowRegistry, WORKFLOW_SUMMA
 def _schedule_binding(actor, project, workflow_id, digest, task, worker, native_binding):
     return _digest(json.dumps(["uai.workflow.schedule.v1",actor.tenant_id,project,workflow_id,
         digest,task,actor.user_id,worker,native_binding],separators=(",",":")).encode("utf-8"))
+
+
+class PinnedClaimFenceConflict(Conflict):
+    """A revalidated exact cohort contains a claim requiring inspection."""
+    def __init__(self):
+        super().__init__("workflow worker has an unresolved claim in pinned scope; inspect current state")
 
 
 class PostgresWorkflowScheduler:
@@ -145,7 +151,7 @@ class PostgresWorkflowScheduler:
 
     def _check_project_claim_fence(self,conn,worker,project):
         if self._require_project_claim_fence and self._project_claim_pending(conn,worker,project):
-            raise Conflict("project worker has an unresolved claim; inspect current state")
+            raise ProjectClaimFenceConflict()
 
     def claim(self,worker,project,workflow_id,task_id,*,expected_digest,binding,_outbox_poll=False,
               _single_inflight=False,_cohort=None):
@@ -163,7 +169,7 @@ class PostgresWorkflowScheduler:
             if _single_inflight:
                 for _,_,member in graphs:
                     if self._worker_barrier(conn,worker,project,member) is not None:
-                        raise Conflict("workflow worker has an unresolved claim in pinned scope; inspect current state")
+                        raise PinnedClaimFenceConflict()
             # This predicate read and the new claim share the serializable
             # transaction. Cooperating claims on disjoint pins cannot both
             # observe an empty scope and commit; no serialization retry.
@@ -200,7 +206,7 @@ class PostgresWorkflowScheduler:
             if pins is not None:
                 for _,_,member in graphs:
                     if self._worker_barrier(conn,worker,project,member) is not None:
-                        raise Conflict("workflow worker has an unresolved claim in pinned scope; inspect current state")
+                        raise PinnedClaimFenceConflict()
             # A mutating poll must fail closed even when no task is ready.
             # Keep pending_claim an observation; the final write still rechecks.
             if claim_poll:
