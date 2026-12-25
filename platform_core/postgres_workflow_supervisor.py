@@ -3,10 +3,16 @@ import math
 from threading import Event, Lock
 
 from .context_store import _identifier
-from .postgres_workflow_scheduler import PostgresWorkflowScheduler
+from .postgres_execution_admission import ProjectClaimFenceConflict
+from .postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
 from .postgres_workflow_worker import WorkflowWorkerPin
 
 _STEPS=("idle","completed","claim_acquired","inspection_required")
+# Only explicit native conflict types may produce these identifier-free codes.
+_FAILURE_BLOCKERS={
+    ProjectClaimFenceConflict:"project_worker_claim_pending",
+    PinnedClaimFenceConflict:"native_claim_inspection_required",
+}
 
 
 class PostgresWorkflowSupervisor:
@@ -40,15 +46,19 @@ class PostgresWorkflowSupervisor:
         self._started=0
         self._counts=dict.fromkeys(_STEPS,0)
         self._errors=0
+        self._failure_blocker=None
         self._in_flight=False
 
     def status(self):
         """Thread-safe run-local aggregate metrics, not a database health probe."""
         with self._lock:
-            return dict(state=self._state,workflow_count=len(self.pins),rounds=self._rounds,
+            result=dict(state=self._state,workflow_count=len(self.pins),rounds=self._rounds,
                         steps_started=self._started,steps_finished=sum(self._counts.values()),
                         outcomes=dict(self._counts),errors=self._errors,in_flight=self._in_flight,
                         dispatch_enabled=False)
+            if self._failure_blocker is not None:
+                result["failure_blocker"]=self._failure_blocker
+            return result
 
     def _report_step(self,pin,outcome):
         if (type(outcome) is not dict or outcome.get("dispatch_enabled") is not False
@@ -124,8 +134,9 @@ class PostgresWorkflowSupervisor:
                 if stop.is_set() or (round_number<self.max_rounds and stop.wait(self.interval_seconds)):
                     return self._finish("stopped")
             return self._finish("poll_limit")
-        except BaseException:
+        except BaseException as exc:
             with self._lock:
+                self._failure_blocker=_FAILURE_BLOCKERS.get(type(exc))
                 self._errors+=1
                 self._in_flight=False
                 self._state="failed"
