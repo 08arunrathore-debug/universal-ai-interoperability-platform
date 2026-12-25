@@ -126,8 +126,8 @@ class NativeWorkflowJournal:
         finally:
             conn.close()
 
-    @staticmethod
-    def _verify(conn):
+    @classmethod
+    def _verify(cls,conn):
         version=conn.execute("PRAGMA user_version").fetchone()
         if version not in ((1,),(2,),(3,),(4,)):
             raise RuntimeError("workflow journal inventory unavailable")
@@ -161,7 +161,59 @@ class NativeWorkflowJournal:
                     OR typeof(p.scope_digest)!='text' OR length(p.scope_digest)!=64
                     OR p.scope_digest GLOB '*[^0-9a-f]*' LIMIT 1""").fetchone():
             raise RuntimeError("invalid journal project claim fence policy")
+        cls._verify_receipts(conn,version[0])
         return version[0]
+
+    @staticmethod
+    def _valid_timestamp(value):
+        if type(value) is not str or len(value)>64:
+            return False
+        try:
+            stamp=datetime.fromisoformat(value)
+            return stamp.utcoffset() is not None and stamp.isoformat()==value
+        except (ValueError,OverflowError):
+            return False
+
+    @staticmethod
+    def _valid_fingerprint(value,length=64):
+        return type(value) is str and re.fullmatch(r"[a-f0-9]{"+str(length)+"}",value) is not None
+
+    @classmethod
+    def _verify_receipts(cls,conn,version):
+        # Validate all stored receipts, not just the current history page.
+        # A review receipt is meaningful only alongside its matching
+        # acknowledgement on a run that actually required operator review.
+        if version>=2:
+            for run,scope,digest,observed,ack,linked_scope,linked_ack,state in conn.execute("""
+                    SELECT e.run_id,e.scope_digest,e.review_digest,e.execution_as_of,e.acknowledged_at,
+                           r.scope_digest,r.acknowledged_at,r.state
+                    FROM workflow_review_receipts e LEFT JOIN workflow_runs r ON r.run_id=e.run_id"""):
+                if (not cls._valid_fingerprint(run,32) or not cls._valid_fingerprint(scope)
+                        or not cls._valid_fingerprint(digest) or scope!=linked_scope or ack!=linked_ack
+                        or state not in ("started","claim_acquired","inspection_required","failed")
+                        or not cls._valid_timestamp(observed) or not cls._valid_timestamp(ack)):
+                    raise RuntimeError("invalid journal review receipt")
+        if version>=3:
+            for run,scope,digest,expected,observed,linked_scope in conn.execute("""
+                    SELECT e.run_id,e.scope_digest,e.preflight_digest,e.expected_preflight_digest,
+                           e.execution_as_of,r.scope_digest
+                    FROM workflow_startup_receipts e LEFT JOIN workflow_runs r ON r.run_id=e.run_id"""):
+                if (not cls._valid_fingerprint(run,32) or not cls._valid_fingerprint(scope)
+                        or scope!=linked_scope):
+                    raise RuntimeError("invalid journal startup receipt")
+                try:
+                    cls._startup_fields(dict(preflight_digest=digest,expected_preflight_digest=expected,
+                                             execution_as_of=observed))
+                except ValueError:
+                    raise RuntimeError("invalid journal startup receipt") from None
+        # v4 guarded runs have never permitted manual acknowledgement. Missing
+        # receipts on acknowledged guarded runs are inconsistent, unlike
+        # older/unmarked records which may have legitimate manual attestations.
+        if version>=4 and conn.execute("""SELECT 1 FROM workflow_run_policies p
+                JOIN workflow_runs r ON r.run_id=p.run_id
+                LEFT JOIN workflow_review_receipts e ON e.run_id=r.run_id
+                WHERE r.acknowledged_at IS NOT NULL AND e.run_id IS NULL LIMIT 1""").fetchone():
+            raise RuntimeError("guarded journal acknowledgement missing review receipt")
 
     @staticmethod
     def _require_policy_version(version,require_project_claim_fence):
@@ -210,12 +262,8 @@ class NativeWorkflowJournal:
                 or (expected is not None and (type(expected) is not str or expected!=observed))
                 or type(as_of) is not str or len(as_of)>64):
             raise ValueError("valid startup observation required")
-        try:
-            stamp=datetime.fromisoformat(as_of)
-            if stamp.utcoffset() is None or stamp.isoformat()!=as_of:
-                raise ValueError()
-        except (ValueError,OverflowError):
-            raise ValueError("valid startup observation timestamp required") from None
+        if not NativeWorkflowJournal._valid_timestamp(as_of):
+            raise ValueError("valid startup observation timestamp required")
         return observed,expected,as_of
 
     @staticmethod
@@ -413,10 +461,14 @@ class NativeWorkflowJournal:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _insert_review_receipt(conn,run_id,digest,review_digest,execution_as_of,stamp):
+        conn.execute("INSERT INTO workflow_review_receipts VALUES (?,?,?,?,?)",
+                     (run_id,digest,review_digest,execution_as_of,stamp))
+
     def _commit_review(self,run_id,digest,state,review_digest,execution_as_of):
         """Called only inside the matching review lock after fresh inspection."""
-        if (type(review_digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",review_digest)
-                or type(execution_as_of) is not str or len(execution_as_of)>64):
+        if (not self._valid_fingerprint(review_digest) or not self._valid_timestamp(execution_as_of)):
             raise ValueError("valid review evidence required")
         stamp=_now()
         with self._connection() as conn:
@@ -427,8 +479,7 @@ class NativeWorkflowJournal:
                                 (stamp,run_id,digest,state))
             if result.rowcount!=1:
                 raise RuntimeError("matching unreviewed run not found")
-            conn.execute("INSERT INTO workflow_review_receipts VALUES (?,?,?,?,?)",
-                         (run_id,digest,review_digest,execution_as_of,stamp))
+            self._insert_review_receipt(conn,run_id,digest,review_digest,execution_as_of,stamp)
         return dict(run_id=run_id,scope_digest=digest,review_digest=review_digest,
                     execution_as_of=execution_as_of,acknowledged_at=stamp)
 
