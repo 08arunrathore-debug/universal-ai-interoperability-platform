@@ -293,3 +293,71 @@ class JournalTests(unittest.TestCase):
                 self.journal.acknowledge(run,confirmed=True)
             self.assertEqual(self.path.read_bytes(),before)
             self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def test_guarded_start_survives_abrupt_exit_and_requires_review(self):
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        result=subprocess.run([sys.executable,"-c",
+            "import sys,os; from platform_core.native_workflow_journal import NativeWorkflowJournal; "
+            "NativeWorkflowJournal(sys.argv[1]).start('a'*64,require_project_claim_fence=True); os._exit(0)",
+            str(self.path)],capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        reopened=NativeWorkflowJournal(self.path)
+        record=reopened.snapshot()["runs"][0]
+        self.assertEqual(record["state"],"started")
+        self.assertIsNone(record["counters"])
+        self.assertTrue(record["project_claim_fence_required"])
+        before=self.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+            reopened.acknowledge(record["run_id"],confirmed=True)
+        with self.assertRaises(RuntimeError):
+            reopened.start("b"*64)
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_guarded_start_requires_v4_and_upgrade_preserves_history(self):
+        old=self.journal.start("a"*64)
+        self.journal.finish(old,status("failed"))
+        self.journal.acknowledge(old,confirmed=True)
+        gate=[]
+        for version in (2,3):
+            if version==3:
+                self.journal.upgrade(target_version=3)
+            before=self.path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError,"upgrade journal to version 4"):
+                self.journal.start("a"*64,require_project_claim_fence=True,before_start=lambda:gate.append(True))
+            self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(gate,[])
+        before=self.journal.snapshot()
+        self.journal.upgrade(target_version=4)
+        self.assertEqual(before,self.journal.snapshot())
+        run=self.journal.start("a"*64,require_project_claim_fence=True)
+        with self.assertRaises(ValueError):
+            self.journal.finish(run,dict(status("failed"),dispatch_enabled=True))
+        with self.journal.review(run,"a"*64) as record:
+            self.assertTrue(record["project_claim_fence_required"])
+            self.assertEqual(record["state"],"started")
+        with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+            self.journal.acknowledge(run,confirmed=True)
+
+    def test_policy_is_validated_and_not_supplied_by_terminal_status(self):
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        for invalid in (None,1,"true"):
+            with self.assertRaises(ValueError):
+                self.journal.start("a"*64,require_project_claim_fence=invalid)
+        run=self.journal.start("a"*64)
+        self.journal.finish(run,dict(status("failed"),project_claim_fence_required=True))
+        self.assertNotIn("project_claim_fence_required",self.journal.snapshot()["runs"][0])
+        self.journal.acknowledge(run,confirmed=True)
+        run=self.journal.start("a"*64,require_project_claim_fence=True)
+        self.journal.finish(run,dict(status("failed"),project_claim_fence_required=False))
+        self.assertTrue(self.journal.snapshot()["runs"][0]["project_claim_fence_required"])
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE workflow_run_policies SET scope_digest=? WHERE run_id=?",("b"*64,run))
+        before=self.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
+            self.journal.acknowledge(run,confirmed=True)
+        with self.assertRaisesRegex(RuntimeError,"invalid journal project claim fence policy"):
+            with self.journal.review(run,"a"*64):
+                self.fail("malformed policy must not be reviewed")
+        self.assertEqual(self.path.read_bytes(),before)

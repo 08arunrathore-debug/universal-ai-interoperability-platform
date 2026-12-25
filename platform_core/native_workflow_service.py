@@ -89,10 +89,10 @@ class NativeWorkflowService:
                 raise RuntimeError("workflow service cannot restart; inspect outcome first")
             self._started=True
             if self._journal is not None:
+                options={"require_project_claim_fence":True} if self._require_project_claim_fence else {}
                 if self._require_operational_preflight:
-                    self._run_id=self._journal.start(self._journal_scope,before_start=self._check_operational_start)
-                else:
-                    self._run_id=self._journal.start(self._journal_scope)
+                    options["before_start"]=self._check_operational_start
+                self._run_id=self._journal.start(self._journal_scope,**options)
                 self._journal_state="pending"
 
     def _check_operational_start(self):

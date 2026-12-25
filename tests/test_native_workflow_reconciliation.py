@@ -278,6 +278,12 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         def observe():
             return preflight_workflow_scope(self.deployment,[pin],self.journal,
                 require_project_claim_fence=True)
+        blocked=observe()
+        self.assertEqual(blocked["blockers"],["journal_policy_upgrade_required"])
+        self.assertFalse(blocked["native_evidence_checked"])
+        self.verify.assert_not_called()
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
         legacy=self.preflight([pin])
         self.assertTrue(legacy["preflight_passed"])
         before=self.journal.path.read_bytes()
@@ -488,3 +494,48 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
             self.review_ack(run,"a"*64)
         self.verify.assert_not_called()
         self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def test_guarded_generic_failure_requires_current_project_evidence(self):
+        other=self.task("guarded-generic-failure")
+        graph=self.registry.create(self.a,"p",{other:[]})
+        self.pins=[WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])]
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        run=self.journal.start(scope_digest(self.deployment,self.pins),require_project_claim_fence=True)
+        self.journal.finish(run,status("failed"))
+        before=self.journal.path.read_bytes()
+        pending=self.reconcile(run)
+        self.assertTrue(pending["project_claim_fence_required"])
+        self.assertTrue(pending["project_claim_pending"])
+        self.assertNotIn("failure_blocker",pending)
+        self.assertNotIn(self.claim["claim_id"],str(pending))
+        self.assertEqual(pending["review_digest"],self.reconcile(run,require_project_claim_fence=True)["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+            self.journal.acknowledge(run,confirmed=True)
+        with self.assertRaisesRegex(RuntimeError,"project worker has an unresolved claim"):
+            self.review_ack(run,pending["review_digest"],require_project_claim_fence=False)
+        self.assertEqual(self.journal.path.read_bytes(),before)
+        self.finish(self.start())
+        clear=self.reconcile(run)
+        self.assertFalse(clear["project_claim_pending"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,pending["review_digest"])
+        receipt=self.review_ack(run,clear["review_digest"])
+        self.assertFalse(receipt["dispatch_enabled"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+
+    def test_recorded_policy_is_bound_even_when_current_flag_is_strict(self):
+        self.finish(self.start())
+        self.journal.upgrade(target_version=3)
+        self.journal.upgrade(target_version=4)
+        run=self.journal.start(scope_digest(self.deployment,self.pins),require_project_claim_fence=True)
+        self.journal.finish(run,status("failed"))
+        options=dict(require_project_claim_fence=True)
+        original=self.reconcile(run,**options)
+        with sqlite3.connect(self.journal.path) as conn:
+            conn.execute("DELETE FROM workflow_run_policies WHERE run_id=?",(run,))
+        changed=self.reconcile(run,**options)
+        self.assertFalse(changed["project_claim_pending"])
+        self.assertNotEqual(original["review_digest"],changed["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,original["review_digest"],**options)

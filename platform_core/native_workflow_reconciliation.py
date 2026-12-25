@@ -105,6 +105,9 @@ def preflight_workflow_scope(deployment,pins,journal,*,require_project_claim_fen
         if history["pending_review"]:
             return dict(report,preflight_passed=False,blockers=["pending_journal_review"],
                         native_evidence_checked=False)
+        if require_project_claim_fence and history["version"]<4:
+            return dict(report,preflight_passed=False,blockers=["journal_policy_upgrade_required"],
+                        native_evidence_checked=False)
         evidence,blockers=_native_preflight(deployment,pins,require_project_claim_fence=require_project_claim_fence)
         return dict(report,**evidence,preflight_passed=not blockers,blockers=blockers,
                     native_evidence_checked=True)
@@ -133,9 +136,10 @@ def _native_preflight(deployment,pins,*,require_project_claim_fence=False):
 
 
 def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fence=False):
-    # A validated historical project conflict requires present project-wide
+    # A recorded launch policy or project conflict requires present project
     # evidence even if the current launcher configuration omits the fence.
     require_project_claim_fence=(require_project_claim_fence
+        or recorded.get("project_claim_fence_required",False)
         or recorded.get("failure_blocker")=="project_worker_claim_pending")
     evidence,graph_evidence,task_evidence,events=_collect(deployment,pins,
         require_project_claim_fence=require_project_claim_fence)
@@ -154,6 +158,8 @@ def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fenc
     # Bind a recorded runtime blocker without changing legacy review digests.
     if "failure_blocker" in recorded:
         binding.extend(["runtime-failure-blocker-v1",recorded["failure_blocker"]])
+    if recorded.get("project_claim_fence_required"):
+        binding.extend(["recorded-project-claim-fence-v1",True])
     # Bind the opt-in scope and its redacted predicate, not other task identities.
     if require_project_claim_fence:
         binding.extend(["project-worker-claim-fence-v1",evidence["project_claim_pending"]])
@@ -163,6 +169,7 @@ def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fenc
         comparison=comparison,**evidence,authority="current_native_records_not_run_attribution",
         operator_review_required=True,dispatch_enabled=False,acknowledgement_performed=False,
         **({"failure_blocker":recorded["failure_blocker"]} if "failure_blocker" in recorded else {}),
+        **({"project_claim_fence_required":True} if recorded.get("project_claim_fence_required") else {}),
         **({"startup_receipt":recorded["startup_receipt"]} if "startup_receipt" in recorded else {}))
 
 

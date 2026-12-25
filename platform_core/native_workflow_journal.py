@@ -31,6 +31,14 @@ _STARTUP_SQL="""CREATE TABLE workflow_startup_receipts (
 )"""
 
 
+_POLICY_COLUMNS="run_id,scope_digest,project_claim_fence_required"
+_POLICY_SQL="""CREATE TABLE workflow_run_policies (
+    run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
+    scope_digest TEXT NOT NULL,
+    project_claim_fence_required INTEGER NOT NULL CHECK(project_claim_fence_required=1)
+)"""
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -118,26 +126,30 @@ class NativeWorkflowJournal:
     @staticmethod
     def _verify(conn):
         version=conn.execute("PRAGMA user_version").fetchone()
-        if version not in ((1,),(2,),(3,)):
+        if version not in ((1,),(2,),(3,),(4,)):
             raise RuntimeError("workflow journal inventory unavailable")
         expected={("workflow_runs","table")}
         if version[0]>=2:
             expected.add(("workflow_review_receipts","table"))
-        if version==(3,):
+        if version[0]>=3:
             expected.add(("workflow_startup_receipts","table"))
+        if version[0]>=4:
+            expected.add(("workflow_run_policies","table"))
         if (conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
                 or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())!=expected
                 or tuple(row[1] for row in conn.execute("PRAGMA table_info(workflow_runs)"))!=tuple(_COLUMNS.split(","))
                 or (version[0]>=2 and tuple(row[1] for row in conn.execute(
                     "PRAGMA table_info(workflow_review_receipts)"))!=tuple(_RECEIPT_COLUMNS.split(",")))
-                or (version==(3,) and tuple(row[1] for row in conn.execute(
-                    "PRAGMA table_info(workflow_startup_receipts)"))!=tuple(_STARTUP_COLUMNS.split(",")))):
+                or (version[0]>=3 and tuple(row[1] for row in conn.execute(
+                    "PRAGMA table_info(workflow_startup_receipts)"))!=tuple(_STARTUP_COLUMNS.split(",")))
+                or (version[0]>=4 and tuple(row[1] for row in conn.execute(
+                    "PRAGMA table_info(workflow_run_policies)"))!=tuple(_POLICY_COLUMNS.split(",")))):
             raise RuntimeError("workflow journal inventory unavailable")
         return version[0]
 
     def upgrade(self,*,target_version=2):
         """Explicit locked one-version upgrade; preserve all old observations."""
-        if type(target_version) is not int or target_version not in (2,3):
+        if type(target_version) is not int or target_version not in (2,3,4):
             raise ValueError("explicit supported journal upgrade target required")
         fd=self._lock(self.path)
         try:
@@ -148,9 +160,12 @@ class NativeWorkflowJournal:
                 if target_version==2:
                     conn.execute(_RECEIPT_SQL)
                     conn.execute("PRAGMA user_version=2")
-                else:
+                elif target_version==3:
                     conn.execute(_STARTUP_SQL)
                     conn.execute("PRAGMA user_version=3")
+                else:
+                    conn.execute(_POLICY_SQL)
+                    conn.execute("PRAGMA user_version=4")
         finally:
             os.close(fd)
 
@@ -192,8 +207,22 @@ class NativeWorkflowJournal:
                             ("preflight_digest","expected_preflight_digest","execution_as_of")})
         return receipt
 
-    def start(self,digest,*,before_start=None):
+    @staticmethod
+    def _read_policy(conn,version,run_id,digest):
+        if version<4:
+            return False
+        row=conn.execute("SELECT scope_digest,project_claim_fence_required FROM workflow_run_policies WHERE run_id=?",
+                         (run_id,)).fetchone()
+        if row is None:
+            return False
+        if row[0]!=digest or type(row[1]) is not int or row[1]!=1:
+            raise RuntimeError("invalid journal project claim fence policy")
+        return True
+
+    def start(self,digest,*,before_start=None,require_project_claim_fence=False):
         """Optionally inspect startup gates under the same cooperative run lock."""
+        if type(require_project_claim_fence) is not bool:
+            raise ValueError("explicit project claim fence flag required")
         if before_start is not None and not callable(before_start):
             raise ValueError("callable startup inspection required")
         if self._fd is not None or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}",digest):
@@ -206,21 +235,29 @@ class NativeWorkflowJournal:
                 # Do not hold a SQLite write transaction during native inspection.
                 with self._connection(read_only=True) as conn:
                     inspected_version=self._verify(conn)
+                    if require_project_claim_fence and inspected_version<4:
+                        raise RuntimeError("upgrade journal to version 4 before guarded startup")
                     if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
                         raise RuntimeError("prior run requires operator inspection")
                 observed=before_start()
-                if inspected_version==3:
+                if inspected_version>=3:
                     fields=self._startup_fields(observed)
             run_id=uuid4().hex
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 version=self._verify(conn)
+                if require_project_claim_fence and version<4:
+                    raise RuntimeError("upgrade journal to version 4 before guarded startup")
                 if inspected_version is not None and version!=inspected_version:
                     raise RuntimeError("journal inventory changed during startup")
                 if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
                     raise RuntimeError("prior run requires operator inspection")
                 conn.execute("""INSERT INTO workflow_runs(run_id,scope_digest,started_at,state)
                     VALUES (?,?,?,'started')""",(run_id,digest,_now()))
+                # Commit policy with the run, before polling; terminal writes
+                # cannot remove the policy and legacy executables reject v4.
+                if require_project_claim_fence:
+                    conn.execute("INSERT INTO workflow_run_policies VALUES (?,?,1)",(run_id,digest))
                 if fields is not None:
                     self._insert_startup_receipt(conn,run_id,digest,fields)
             self._fd,self._run_id=fd,run_id
@@ -283,8 +320,10 @@ class NativeWorkflowJournal:
                     receipt=conn.execute("SELECT "+_RECEIPT_COLUMNS+
                         " FROM workflow_review_receipts WHERE run_id=?",(record["run_id"],)).fetchone()
                     record["review_receipt"]=dict(zip(_RECEIPT_COLUMNS.split(","),receipt)) if receipt else None
-                if version==3:
+                if version>=3:
                     record["startup_receipt"]=self._read_startup_receipt(conn,record["run_id"],record["scope_digest"])
+                if self._read_policy(conn,version,record["run_id"],record["scope_digest"]):
+                    record["project_claim_fence_required"]=True
                 records.append(record)
         return dict(runs=records,pending_review=pending,authority="host_local_observation")
 
@@ -339,7 +378,9 @@ class NativeWorkflowJournal:
                 blocker=self._recorded_failure_blocker(row[0],row[2])
                 if blocker is not None:
                     recorded["failure_blocker"]=blocker
-                if version==3:
+                if self._read_policy(conn,version,run_id,digest):
+                    recorded["project_claim_fence_required"]=True
+                if version>=3:
                     recorded["startup_receipt"]=self._read_startup_receipt(conn,run_id,digest)
             yield recorded
         finally:
@@ -372,12 +413,14 @@ class NativeWorkflowJournal:
         try:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                self._verify(conn)
-                row=conn.execute("SELECT state,counters FROM workflow_runs WHERE run_id=? AND "+_PENDING,
+                version=self._verify(conn)
+                row=conn.execute("SELECT state,counters,scope_digest FROM workflow_runs WHERE run_id=? AND "+_PENDING,
                                  (run_id,)).fetchone()
                 if row is None:
                     raise RuntimeError("unreviewed run not found")
-                if self._recorded_failure_blocker(*row) is not None:
+                if self._read_policy(conn,version,run_id,row[2]):
+                    raise RuntimeError("recorded project claim fence policy requires evidence-bound review")
+                if self._recorded_failure_blocker(row[0],row[1]) is not None:
                     raise RuntimeError("recorded claim conflict requires evidence-bound review")
                 result=conn.execute("UPDATE workflow_runs SET acknowledged_at=? WHERE run_id=? AND "+_PENDING,
                                     (_now(),run_id))

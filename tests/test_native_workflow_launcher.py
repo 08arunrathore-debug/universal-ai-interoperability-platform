@@ -289,6 +289,10 @@ class WorkflowLauncherTests(unittest.TestCase):
             main(["upgrade-history","--journal",path,"--target-version","3"])
         with NativeWorkflowJournal(path).preflight() as state:
             self.assertEqual(state["version"],3)
+        with patch("sys.stdout",new_callable=io.StringIO):
+            main(["upgrade-history","--journal",path,"--target-version","4"])
+        with NativeWorkflowJournal(path).preflight() as state:
+            self.assertEqual(state["version"],4)
 
     def test_strict_project_fence_forwarded_to_both_review_commands(self):
         from platform_core.native_workflow_journal import NativeWorkflowJournal
@@ -310,3 +314,4 @@ class WorkflowLauncherTests(unittest.TestCase):
             self.assertEqual(acknowledge.call_args.kwargs,
                 {"expected_review_digest":"b"*64,"confirmed":True,"require_project_claim_fence":True})
             listener.assert_not_called()
+

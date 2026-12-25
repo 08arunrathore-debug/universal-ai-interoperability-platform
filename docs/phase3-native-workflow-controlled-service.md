@@ -72,7 +72,7 @@ When a native step fails with a confirmed project or pinned-cohort claim fence c
 
 The check command only reads an initialized journal. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
 
-An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Prefer the evidence-bound review command below. If the original trusted native evidence is inaccessible and independently authorized inspection has been completed, the legacy manual attestation remains available for matching local runs **without a recorded claim-conflict blocker**:
+An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Prefer the evidence-bound review command below. If the original trusted native evidence is inaccessible and independently authorized inspection has been completed, the legacy manual attestation remains available for matching local runs **without a recorded claim-conflict blocker or strict project-fence launch policy**:
 
 ```sh
 python -m platform_core.native_workflow_launcher acknowledge --journal /private/workflow-history.sqlite --run-id RUN_ID --confirm-inspected
@@ -95,7 +95,7 @@ The private JSON output reports the recorded journal state, current per-pin task
 
 ### Evidence-bound operator review receipts
 
-New journals use local schema version 2. Existing version 1 journals remain readable and usable with their original manual attestation for runs without a recorded claim-conflict blocker. Stop the supervisor, back up the private journal, and explicitly upgrade a version 1 file before requesting a review receipt:
+New journals use local schema version 2. Existing version 1 journals remain readable and usable with their original manual attestation for runs without a recorded claim-conflict blocker or strict project-fence launch policy. Stop the supervisor, back up the private journal, and explicitly upgrade a version 1 file before requesting a review receipt:
 
 ```sh
 python -m platform_core.native_workflow_launcher upgrade-history --journal /private/workflow-history.sqlite
@@ -199,14 +199,29 @@ and refuses acknowledgement while any project/worker claim is nonterminal,
 even if no pinned task is involved. Expiry does not clear this blocker; an
 independent native operator must resolve it. A matching legacy pin-only digest
 cannot be used for a strict review, even when the predicate is clear. Legacy
-configuration for runs without a recorded project-wide conflict remains
-unchanged. The separate manual `acknowledge` command is available only
-for runs without a recorded claim-conflict blocker; use the evidence-bound
-path consistently for guarded installations. The flag is trusted current
-configuration, not a stored immutable journal policy. However, a validated
-historical `project_worker_claim_pending` code makes the evidence-bound review
-strict regardless of the current flag. Previously inspected pin-only digests
-for such runs must be refreshed. The historical failure remains unchanged.
+configuration for runs without a recorded project-wide conflict or strict
+launch policy remains unchanged. When journaling is enabled, a new guarded
+run requires local journal schema v4 and atomically records
+`project_claim_fence_required: true` in a separate run-policy row before the
+first poll, with or without operational preflight. The policy is separate from
+terminal counters and is visible in private history. A started run still has
+no terminal counters. Stop the supervisor, back up the journal and apply the
+explicit sequential upgrades up to v4 (from v2, use `upgrade-history --journal
+/private/workflow-history.sqlite --target-version 3`, then repeat with
+`--target-version 4`). A guarded launch with an older journal refuses to start;
+strict read-only preflight reports `journal_policy_upgrade_required` without native access until the upgrade is complete.
+The marker survives an interrupted process or failed terminal write; it is
+included in private reconciliation and its review digest. Both the recorded
+launch policy and a validated historical `project_worker_claim_pending` code
+require project-wide evidence regardless of the current configuration.
+Manual acknowledgement refuses a pending run with either recorded claim
+conflict or strict launch policy (v1 requires upgrade for review receipts).
+Existing records without the marker are not backfilled. The marker is not a
+tamper-proof record or authority to launch, and does not constrain an
+independent journal or future configuration. Older executables refuse the v4
+journal inventory; never downgrade a guarded journal. No PostgreSQL schema
+change is needed. Previously inspected weaker digests must be refreshed; the
+historical outcome remains unchanged.
 Use authorized native task interfaces for separate review of unpinned records.
 Neither a passing preflight nor a terminal outcome is execution authorization.
 

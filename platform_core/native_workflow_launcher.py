@@ -167,7 +167,7 @@ def main(argv=None):
         sub=commands.add_parser(command)
         sub.add_argument("--journal",required=True)
         if command=="upgrade-history":
-            sub.add_argument("--target-version",type=int,choices=(2,3),default=2)
+            sub.add_argument("--target-version",type=int,choices=(2,3,4),default=2)
         if command=="acknowledge":
             sub.add_argument("--run-id",required=True)
             sub.add_argument("--confirm-inspected",action="store_true",required=True)
@@ -229,3 +229,4 @@ def main(argv=None):
 
 if __name__=="__main__":
     main()
+

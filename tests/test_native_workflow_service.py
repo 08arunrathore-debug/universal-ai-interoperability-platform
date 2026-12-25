@@ -233,6 +233,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_project_fence_startup_blocker_prevents_journal_and_poll(self):
         journal,_=self.journal_service(strict=True)
+        journal.upgrade(target_version=3)
+        journal.upgrade(target_version=4)
         service=NativeWorkflowService(self.deployment,[self.pin],journal=journal,
             require_operational_preflight=True,require_project_claim_fence=True)
         app=service.create_app()
@@ -401,3 +403,30 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reopened["pending_review"],1)
             self.assertEqual(reopened["runs"][0]["state"],"failed")
             self.assertEqual(reopened["runs"][0]["counters"]["failure_blocker"],code)
+
+    async def test_guarded_policy_is_persisted_before_poll_and_after_terminal(self):
+        for preflight in (False,True):
+            journal,_=self.journal_service()
+            journal.upgrade(target_version=3)
+            journal.upgrade(target_version=4)
+            service=NativeWorkflowService(self.deployment,[self.pin],max_rounds=1,journal=journal,
+                require_operational_preflight=preflight,require_project_claim_fence=True)
+            app=service.create_app()
+            def worker(*args,**kwargs):
+                record=journal.snapshot()["runs"][0]
+                self.assertEqual(record["state"],"started")
+                self.assertIsNone(record["counters"])
+                self.assertTrue(record["project_claim_fence_required"])
+                return self.result("completed")
+            with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                    patch("platform_core.native_workflow_service._native_preflight",return_value=({"preflight_digest":"a"*64,"execution_as_of":"2026-01-01T00:00:00+00:00"},[])), \
+                    patch.object(service._supervisor.scheduler,"worker_step",side_effect=worker) as step:
+                async with app.router.lifespan_context(app):
+                    await self.until(lambda:service.report() is not None)
+                    async with self.client(app) as client:
+                        status=(await client.get("/ops/workflow-status")).json()
+                        self.assertNotIn("project_claim_fence_required",status)
+                step.assert_called_once()
+            record=journal.snapshot()["runs"][0]
+            self.assertEqual(record["state"],"completed")
+            self.assertTrue(record["project_claim_fence_required"])
