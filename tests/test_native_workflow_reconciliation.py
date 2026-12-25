@@ -59,8 +59,8 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.journal.finish(run,status(state))
         return run
 
-    def reconcile(self,run,pins=None):
-        return reconcile_workflow_run(self.deployment,pins or self.pins,self.journal,run)
+    def reconcile(self,run,pins=None,**options):
+        return reconcile_workflow_run(self.deployment,pins or self.pins,self.journal,run,**options)
 
     def test_claim_evidence_is_read_only_and_not_attributed(self):
         run=self.record()
@@ -143,9 +143,9 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.reconcile(run,list(reversed(self.pins)))
 
-    def review_ack(self,run,digest,confirmed=True):
+    def review_ack(self,run,digest,confirmed=True,**options):
         return acknowledge_workflow_review(self.deployment,self.pins,self.journal,run,
-            expected_review_digest=digest,confirmed=confirmed)
+            expected_review_digest=digest,confirmed=confirmed,**options)
 
     def test_review_receipt_requires_current_terminal_evidence(self):
         run=self.record()
@@ -320,3 +320,81 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
             self.review_ack(run,before["review_digest"])
         self.review_ack(run,changed["review_digest"])
         self.assertEqual(self.journal.snapshot()["pending_review"],0)
+
+    def test_strict_review_blocks_unpinned_claim_until_native_quarantine(self):
+        other=self.task("review-independent")
+        graph=self.registry.create(self.a,"p",{other:[]})
+        self.pins=[WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])]
+        run=self.record("failed")
+        original=self.journal.path.read_bytes()
+        options=dict(require_project_claim_fence=True)
+        legacy=self.reconcile(run)
+        self.assertNotIn("project_claim_pending",legacy)
+        strict=self.reconcile(run,**options)
+        self.assertTrue(strict["project_claim_pending"])
+        self.assertEqual(strict["assigned_claim_states"],{})
+        self.assertNotEqual(strict["review_digest"],legacy["review_digest"])
+        for private in (self.ident,self.claim["claim_id"],self.pin.workflow_id):
+            self.assertNotIn(private,str(strict))
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,legacy["review_digest"],**options)
+        with self.assertRaisesRegex(RuntimeError,"project worker has an unresolved claim"):
+            self.review_ack(run,strict["review_digest"],**options)
+        self.clock+=timedelta(seconds=90)
+        expired=self.reconcile(run,**options)
+        self.assertEqual(strict["review_digest"],expired["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"project worker has an unresolved claim"):
+            self.review_ack(run,expired["review_digest"],**options)
+        self.assertEqual(original,self.journal.path.read_bytes())
+        self.assertEqual(self.recover()["status"],"unknown")
+        cleared=self.reconcile(run,**options)
+        self.assertFalse(cleared["project_claim_pending"])
+        self.assertEqual(legacy["review_digest"],self.reconcile(run)["review_digest"])
+        self.assertNotEqual(cleared["review_digest"],legacy["review_digest"])
+        self.assertNotEqual(cleared["review_digest"],strict["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,strict["review_digest"],**options)
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,legacy["review_digest"],**options)
+        self.assertEqual(original,self.journal.path.read_bytes())
+        flags=len(self.f.flags)
+        receipt=self.review_ack(run,cleared["review_digest"],**options)
+        self.assertTrue(all(self.f.flags[flags:]))
+        self.assertFalse(receipt["dispatch_enabled"])
+        self.assertEqual(receipt["receipt"]["review_digest"],cleared["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+
+    def test_strict_review_flag_requires_boolean_before_native_access(self):
+        run=self.record("failed")
+        for invalid in (1,"true",None):
+            with self.assertRaises(ValueError):
+                self.reconcile(run,require_project_claim_fence=invalid)
+            with self.assertRaises(ValueError):
+                self.review_ack(run,"a"*64,require_project_claim_fence=invalid)
+        self.verify.assert_not_called()
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def test_new_unpinned_claim_invalidates_previously_clear_strict_review(self):
+        self.finish(self.start())
+        other=self.task("new-unpinned-claim")
+        admitted=self.admit(other)
+        run=self.record("failed")
+        options=dict(require_project_claim_fence=True)
+        before=self.reconcile(run,**options)
+        self.assertFalse(before["project_claim_pending"])
+        original=self.journal.path.read_bytes()
+        claim=self.service.claim(self.w,"p",other,binding=admitted["binding"])
+        after=self.reconcile(run,**options)
+        self.assertEqual(before["assigned_claim_states"],after["assigned_claim_states"])
+        self.assertTrue(after["project_claim_pending"])
+        self.assertNotIn(other,str(after))
+        self.assertNotIn(claim["claim_id"],str(after))
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,before["review_digest"],**options)
+        self.assertEqual(self.journal.path.read_bytes(),original)
+        with patch("platform_core.postgres_workflow_scheduler.PostgresWorkflowScheduler._project_claim_pending") as predicate:
+            self.f.db.execute("DELETE FROM uai_persistence.memberships WHERE user_id=?",(self.w.user_id,))
+            with self.assertRaises(AccessDenied):
+                self.reconcile(run,**options)
+            predicate.assert_not_called()
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
