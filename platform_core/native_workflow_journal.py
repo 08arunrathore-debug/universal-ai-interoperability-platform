@@ -80,6 +80,7 @@ class NativeWorkflowJournal:
             conn=sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,timeout=1)
             try:
                 conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA foreign_keys=ON")
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute("""CREATE TABLE workflow_runs (
@@ -116,6 +117,8 @@ class NativeWorkflowJournal:
         conn=sqlite3.connect(self.path.as_uri()+("?mode=ro" if read_only else "?mode=rw"),
                              uri=True,timeout=1)
         try:
+            # SQLite foreign-key enforcement is per connection, not persistent.
+            conn.execute("PRAGMA foreign_keys=ON")
             if not read_only:
                 conn.execute("PRAGMA synchronous=FULL")
             with conn:
@@ -145,7 +148,33 @@ class NativeWorkflowJournal:
                 or (version[0]>=4 and tuple(row[1] for row in conn.execute(
                     "PRAGMA table_info(workflow_run_policies)"))!=tuple(_POLICY_COLUMNS.split(",")))):
             raise RuntimeError("workflow journal inventory unavailable")
+        # Check the entire policy inventory, not just a selected/paged run.
+        # Foreign keys alone cannot validate a duplicated scope fingerprint or
+        # detect orphan rows inserted by older/offline SQLite connections.
+        if version[0]>=4 and conn.execute("""SELECT 1 FROM workflow_run_policies p
+                LEFT JOIN workflow_runs r ON r.run_id=p.run_id
+                WHERE r.run_id IS NULL OR p.scope_digest IS NOT r.scope_digest
+                    OR typeof(p.project_claim_fence_required)!='integer'
+                    OR p.project_claim_fence_required IS NOT 1
+                    OR typeof(p.run_id)!='text' OR length(p.run_id)!=32
+                    OR p.run_id GLOB '*[^0-9a-f]*'
+                    OR typeof(p.scope_digest)!='text' OR length(p.scope_digest)!=64
+                    OR p.scope_digest GLOB '*[^0-9a-f]*' LIMIT 1""").fetchone():
+            raise RuntimeError("invalid journal project claim fence policy")
         return version[0]
+
+    @staticmethod
+    def _require_policy_version(version,require_project_claim_fence):
+        if require_project_claim_fence and version<4:
+            raise RuntimeError("upgrade journal to version 4 before guarded startup")
+
+    def check_launch_policy(self,*,require_project_claim_fence=False):
+        """Read-only compatibility check; does not reserve or authorize a run."""
+        if type(require_project_claim_fence) is not bool:
+            raise ValueError("explicit project claim fence flag required")
+        with self._connection(read_only=True) as conn:
+            conn.execute("BEGIN")
+            self._require_policy_version(self._verify(conn),require_project_claim_fence)
 
     def upgrade(self,*,target_version=2):
         """Explicit locked one-version upgrade; preserve all old observations."""
@@ -235,8 +264,7 @@ class NativeWorkflowJournal:
                 # Do not hold a SQLite write transaction during native inspection.
                 with self._connection(read_only=True) as conn:
                     inspected_version=self._verify(conn)
-                    if require_project_claim_fence and inspected_version<4:
-                        raise RuntimeError("upgrade journal to version 4 before guarded startup")
+                    self._require_policy_version(inspected_version,require_project_claim_fence)
                     if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
                         raise RuntimeError("prior run requires operator inspection")
                 observed=before_start()
@@ -246,8 +274,7 @@ class NativeWorkflowJournal:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 version=self._verify(conn)
-                if require_project_claim_fence and version<4:
-                    raise RuntimeError("upgrade journal to version 4 before guarded startup")
+                self._require_policy_version(version,require_project_claim_fence)
                 if inspected_version is not None and version!=inspected_version:
                     raise RuntimeError("journal inventory changed during startup")
                 if conn.execute("SELECT 1 FROM workflow_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
