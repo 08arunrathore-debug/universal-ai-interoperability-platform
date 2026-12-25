@@ -10,7 +10,7 @@ import sqlite3
 from uuid import uuid4
 
 from .identity_cli import _existing_private_path
-from .postgres_workflow_supervisor import _STEPS
+from .postgres_workflow_supervisor import _FAILURE_BLOCKERS, _STEPS
 
 _TERMINAL=("completed","claim_acquired","inspection_required","stopped","poll_limit","failed")
 _PENDING="acknowledged_at IS NULL AND (state IN ('started','claim_acquired','inspection_required','failed'))"
@@ -241,7 +241,15 @@ class NativeWorkflowJournal:
                 or status["steps_finished"]!=sum(status["outcomes"].values())
                 or status["steps_started"]<status["steps_finished"]):
             raise ValueError("invalid terminal supervisor counters")
-        return dict({k:status[k] for k in numeric},outcomes=dict(status["outcomes"]))
+        counters=dict({k:status[k] for k in numeric},outcomes=dict(status["outcomes"]))
+        if "failure_blocker" in status:
+            blocker=status["failure_blocker"]
+            if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
+                    or status["state"]!="failed" or status["errors"]!=1
+                    or status["steps_started"]!=status["steps_finished"]+1):
+                raise ValueError("invalid terminal supervisor blocker")
+            counters["failure_blocker"]=blocker
+        return counters
 
     def finish(self,run_id,status):
         if self._fd is None or run_id!=self._run_id:
