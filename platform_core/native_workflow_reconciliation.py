@@ -147,6 +147,9 @@ def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fenc
     # Preserve the digest contract for old runs, including migrated v2 history.
     if recorded.get("startup_receipt") is not None:
         binding.extend(["startup-receipt-v1",recorded["startup_receipt"]])
+    # Bind a recorded runtime blocker without changing legacy review digests.
+    if "failure_blocker" in recorded:
+        binding.extend(["runtime-failure-blocker-v1",recorded["failure_blocker"]])
     # Bind the opt-in scope and its redacted predicate, not other task identities.
     if require_project_claim_fence:
         binding.extend(["project-worker-claim-fence-v1",evidence["project_claim_pending"]])
@@ -155,6 +158,7 @@ def _observe(deployment,pins,run_id,digest,recorded,*,require_project_claim_fenc
     return dict(run_id=run_id,review_digest=review_digest,journal_state=local,journal_acknowledged=recorded["acknowledged"],
         comparison=comparison,**evidence,authority="current_native_records_not_run_attribution",
         operator_review_required=True,dispatch_enabled=False,acknowledgement_performed=False,
+        **({"failure_blocker":recorded["failure_blocker"]} if "failure_blocker" in recorded else {}),
         **({"startup_receipt":recorded["startup_receipt"]} if "startup_receipt" in recorded else {}))
 
 
