@@ -12,7 +12,9 @@ from platform_core.context_store import Principal
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint, DeploymentError
 from platform_core.native_workflow_service import NativeWorkflowService
 from platform_core.native_workflow_journal import NativeWorkflowJournal
+from platform_core.postgres_execution_admission import ProjectClaimFenceConflict
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
+from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
 
 
@@ -372,3 +374,30 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             worker.assert_not_called()
         self.assertEqual(journal.snapshot()["runs"],[])
 
+
+    async def test_runtime_claim_blockers_close_readiness_and_persist_fixed_code(self):
+        for failure,code in ((ProjectClaimFenceConflict(),"project_worker_claim_pending"),
+                             (PinnedClaimFenceConflict(),"native_claim_inspection_required")):
+            journal,service=self.journal_service()
+            app=service.create_app()
+            with patch.object(self.deployment,"verify_runtime",return_value={"verified":True}), \
+                    patch.object(service._supervisor.scheduler,"worker_step",side_effect=failure) as step:
+                async with app.router.lifespan_context(app):
+                    await self.until(service._stop.is_set)
+                    async with self.client(app) as client:
+                        self.assertEqual((await client.get("/readyz")).status_code,503)
+                        response=await client.get("/ops/workflow-status")
+                        status=response.json()
+                        self.assertEqual(status["state"],"failed")
+                        self.assertEqual(status["journal_status"],"recorded")
+                        self.assertEqual(status["failure_blocker"],code)
+                        self.assertFalse(status["dispatch_enabled"])
+                        self.assertNotIn(str(failure),response.text)
+                        for key in ("task_id","workflow_id","claim_id","content_hash","attention","run_id"):
+                            self.assertNotIn(key,status)
+                        self.assertIsNone(service.report())
+                step.assert_called_once()
+            reopened=NativeWorkflowJournal(journal.path).snapshot()
+            self.assertEqual(reopened["pending_review"],1)
+            self.assertEqual(reopened["runs"][0]["state"],"failed")
+            self.assertEqual(reopened["runs"][0]["counters"]["failure_blocker"],code)

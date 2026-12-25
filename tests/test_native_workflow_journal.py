@@ -228,3 +228,28 @@ class JournalTests(unittest.TestCase):
                 NativeWorkflowJournal(self.path).upgrade(target_version=3)
         finally:
             self.journal.finish(run,status())
+
+    def test_fixed_blocker_is_durable_and_unknown_codes_cannot_be_persisted(self):
+        for code in ("project_worker_claim_pending","native_claim_inspection_required"):
+            run=self.journal.start("a"*64)
+            self.journal.finish(run,dict(status("failed"),failure_blocker=code))
+            reopened=NativeWorkflowJournal(self.path)
+            snapshot=reopened.snapshot()
+            self.assertEqual(snapshot["runs"][0]["counters"]["failure_blocker"],code)
+            self.assertEqual(snapshot["pending_review"],1)
+            self.assertFalse("secret" in str(snapshot))
+            with self.assertRaises(RuntimeError):
+                reopened.start("a"*64)
+            reopened.acknowledge(run,confirmed=True)
+        for invalid in (dict(status("failed"),failure_blocker="private-detail"),
+                        dict(status("failed"),failure_blocker=None),
+                        dict(status("completed"),failure_blocker="project_worker_claim_pending")):
+            run=self.journal.start("a"*64)
+            with self.assertRaises(ValueError):
+                self.journal.finish(run,invalid)
+            snapshot=self.journal.snapshot()
+            self.assertEqual(snapshot["runs"][0]["state"],"started")
+            self.assertIsNone(snapshot["runs"][0]["counters"])
+            self.assertEqual(snapshot["pending_review"],1)
+            self.assertNotIn("private-detail",str(snapshot))
+            self.journal.acknowledge(run,confirmed=True)
