@@ -72,7 +72,7 @@ When a native step fails with a confirmed project or pinned-cohort claim fence c
 
 The check command only reads an initialized journal. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
 
-An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Prefer the evidence-bound review command below. If the original trusted native evidence is inaccessible and independently authorized inspection has been completed, the legacy manual attestation remains available for the matching local run ID:
+An unresolved start, claim-acquired, inspection-required or failed run blocks another run using the same journal. A local POSIX advisory lock prevents acknowledgement while a cooperating supervisor holds that journal. After stopping the prior process, inspect the durable PostgreSQL task, claims, attempts and outbox records against the original trusted pin configuration, and resolve any uncertain outcomes through the existing authorized operations. Prefer the evidence-bound review command below. If the original trusted native evidence is inaccessible and independently authorized inspection has been completed, the legacy manual attestation remains available for matching local runs **without a recorded claim-conflict blocker**:
 
 ```sh
 python -m platform_core.native_workflow_launcher acknowledge --journal /private/workflow-history.sqlite --run-id RUN_ID --confirm-inspected
@@ -95,7 +95,7 @@ The private JSON output reports the recorded journal state, current per-pin task
 
 ### Evidence-bound operator review receipts
 
-New journals use local schema version 2. Existing version 1 journals remain readable and usable with their original manual attestation. Stop the supervisor, back up the private journal, and explicitly upgrade a version 1 file before requesting a review receipt:
+New journals use local schema version 2. Existing version 1 journals remain readable and usable with their original manual attestation for runs without a recorded claim-conflict blocker. Stop the supervisor, back up the private journal, and explicitly upgrade a version 1 file before requesting a review receipt:
 
 ```sh
 python -m platform_core.native_workflow_launcher upgrade-history --journal /private/workflow-history.sqlite
@@ -109,7 +109,7 @@ python -m platform_core.native_workflow_launcher acknowledge-reviewed --config /
 
 The command revalidates runtime authorization and scope, and re-observes evidence under the local journal lock. If the evidence changed, access fails, or an assigned claim is still claimed, started or expired, it refuses to acknowledge. An unknown terminal outcome still requires independent human assessment and is not permission to retry. A receipt and the acknowledgement timestamp commit together in SQLite; failure does not clear the pending review. The prior outcome is unchanged. History shows the receipt for evidence-bound review and null for legacy manual acknowledgements in version 2. No provider or execution dispatch is called.
 
-When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay. A recorded project-wide conflict requires fresh project/worker claim evidence in both reconciliation and evidence-bound acknowledgement, even when the current strict flag is omitted or false. A recorded pinned-cohort conflict alone does not expand legacy review scope.
+When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay. A recorded project-wide conflict requires fresh project/worker claim evidence in both reconciliation and evidence-bound acknowledgement, even when the current strict flag is omitted or false. A recorded pinned-cohort conflict alone does not expand legacy review scope. Both recorded conflict codes require evidence-bound acknowledgement; the manual command refuses them regardless of journal version, even after native resolution. For v1, explicitly upgrade before recording the receipt. Invalid blocker counters also prevent manual acknowledgement. Earlier acknowledgements are not retroactively changed.
 
 The digest is a correlation fingerprint, not a signature, authenticated operator identity, historical attribution or global database fence. The execution and outbox snapshots remain separate; other authorized activity may change the database after inspection. A review receipt attests matching observed evidence and explicit operator consent, not proof of success or permission to replay. No new PostgreSQL grants, migrations, or production activation are required.
 
@@ -199,8 +199,9 @@ and refuses acknowledgement while any project/worker claim is nonterminal,
 even if no pinned task is involved. Expiry does not clear this blocker; an
 independent native operator must resolve it. A matching legacy pin-only digest
 cannot be used for a strict review, even when the predicate is clear. Legacy
-configuration for runs without a recorded project-wide conflict and the
-separate manual `acknowledge` command are unchanged; use the evidence-bound
+configuration for runs without a recorded project-wide conflict remains
+unchanged. The separate manual `acknowledge` command is available only
+for runs without a recorded claim-conflict blocker; use the evidence-bound
 path consistently for guarded installations. The flag is trusted current
 configuration, not a stored immutable journal policy. However, a validated
 historical `project_worker_claim_pending` code makes the evidence-bound review
