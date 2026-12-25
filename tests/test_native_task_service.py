@@ -1,8 +1,10 @@
 """Separate, strict task listener configuration without external services."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 from platform_core.native_content_service import load_config as content_config
 from platform_core.native_deployment import DeploymentError
@@ -77,5 +79,58 @@ class TaskServiceTests(unittest.TestCase):
         self.assertEqual(load_config(self.config(),worker=False).schema_version,19)
         self.obj["client_ca"]=self.file("client-ca")
         self.assertEqual(load_config(self.config(),worker=True).schema_version,19)
+        with self.assertRaises(DeploymentError):
+            workload_config(self.config())
+
+    def test_claim_fence_is_worker_only_and_strict_boolean(self):
+        human=load_config(self.config(),worker=False)
+        self.assertFalse(human.require_project_claim_fence)
+        self.obj["require_project_claim_fence"]=False
+        with self.assertRaises(DeploymentError):
+            load_config(self.config(),worker=False)
+        self.obj["client_ca"]=self.file("client-ca")
+        for invalid in (1,"true",None,[],{}):
+            self.obj["require_project_claim_fence"]=invalid
+            with self.assertRaises(DeploymentError):
+                load_config(self.config(),worker=True)
+        self.obj["require_project_claim_fence"]=True
+        config=load_config(self.config(),worker=True)
+        self.assertTrue(config.require_project_claim_fence)
+        with self.assertRaises(DeploymentError):
+            prepare(replace(human,require_project_claim_fence=True),worker=False)
+        with self.assertRaises(DeploymentError):
+            prepare(replace(config,require_project_claim_fence=1),worker=True)
+        self.obj["require_project_claim_fence"]=False
+        self.assertFalse(load_config(self.config(),worker=True).require_project_claim_fence)
+        del self.obj["require_project_claim_fence"]
+        self.assertFalse(load_config(self.config(),worker=True).require_project_claim_fence)
+
+    def test_claim_fence_forwarded_to_worker_factory(self):
+        self.obj["client_ca"]=self.file("client-ca")
+        for enabled in (False,True):
+            self.obj["require_project_claim_fence"]=enabled
+            config=load_config(self.config(),worker=True)
+            with patch("platform_core.native_task_service.uvicorn.__version__","0.55.0"), \
+                    patch("platform_core.native_task_service.build_deployment") as deployment, \
+                    patch("platform_core.native_task_service._check_server_certificate"), \
+                    patch("platform_core.native_task_service._registered_store"), \
+                    patch("platform_core.native_task_service.WorkloadRegistry"), \
+                    patch("platform_core.native_task_service.create_postgres_task_app") as factory, \
+                    patch("platform_core.native_task_service.guard_native_listener"), \
+                    patch("platform_core.native_task_service.uvicorn.Config") as server:
+                server.return_value.ssl=MagicMock()
+                prepare(config,worker=True)
+                self.assertIs(factory.call_args.kwargs["require_project_claim_fence"],enabled)
+                deployment.return_value.verify_runtime.assert_called_once()
+
+    def test_claim_fence_rejected_by_other_service_profiles(self):
+        self.obj["require_project_claim_fence"]=True
+        self.obj["roles"]={name:{"role":name+"_role","password_file":self.file(name)}
+                for name in ("context","document")}
+        with self.assertRaises(DeploymentError):
+            content_config(self.config())
+        self.obj["client_ca"]=self.file("client-ca")
+        self.obj["roles"]={name:{"role":name+"_role","password_file":self.file(name)}
+                for name in ("knowledge","promotion","ingest")}
         with self.assertRaises(DeploymentError):
             workload_config(self.config())
