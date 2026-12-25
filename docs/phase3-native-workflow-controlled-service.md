@@ -109,6 +109,8 @@ python -m platform_core.native_workflow_launcher acknowledge-reviewed --config /
 
 The command revalidates runtime authorization and scope, and re-observes evidence under the local journal lock. If the evidence changed, access fails, or an assigned claim is still claimed, started or expired, it refuses to acknowledge. An unknown terminal outcome still requires independent human assessment and is not permission to retry. A receipt and the acknowledgement timestamp commit together in SQLite; failure does not clear the pending review. The prior outcome is unchanged. History shows the receipt for evidence-bound review and null for legacy manual acknowledgements in version 2. No provider or execution dispatch is called.
 
+When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay.
+
 The digest is a correlation fingerprint, not a signature, authenticated operator identity, historical attribution or global database fence. The execution and outbox snapshots remain separate; other authorized activity may change the database after inspection. A review receipt attests matching observed evidence and explicit operator consent, not proof of success or permission to replay. No new PostgreSQL grants, migrations, or production activation are required.
 
 

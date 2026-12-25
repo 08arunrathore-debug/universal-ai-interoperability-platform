@@ -3,6 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 import tempfile
 import sqlite3
+import json
 import unittest
 from unittest.mock import patch
 
@@ -397,4 +398,36 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
             with self.assertRaises(AccessDenied):
                 self.reconcile(run,**options)
             predicate.assert_not_called()
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    def test_recorded_runtime_blocker_is_bound_to_review_digest(self):
+        self.finish(self.start())
+        run=self.journal.start(scope_digest(self.deployment,self.pins))
+        self.journal.finish(run,dict(status("failed"),failure_blocker="project_worker_claim_pending"))
+        before=self.reconcile(run)
+        self.assertEqual(before["failure_blocker"],"project_worker_claim_pending")
+        with sqlite3.connect(self.journal.path) as conn:
+            counters=json.loads(conn.execute("SELECT counters FROM workflow_runs WHERE run_id=?",(run,)).fetchone()[0])
+            counters["failure_blocker"]="native_claim_inspection_required"
+            conn.execute("UPDATE workflow_runs SET counters=? WHERE run_id=?",(json.dumps(counters),run))
+        changed=self.reconcile(run)
+        self.assertEqual(changed["failure_blocker"],"native_claim_inspection_required")
+        self.assertNotEqual(before["review_digest"],changed["review_digest"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,before["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+        self.review_ack(run,changed["review_digest"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+
+    def test_invalid_recorded_blocker_fails_before_native_access(self):
+        run=self.record("failed")
+        with sqlite3.connect(self.journal.path) as conn:
+            counters=json.loads(conn.execute("SELECT counters FROM workflow_runs WHERE run_id=?",(run,)).fetchone()[0])
+            counters["failure_blocker"]="private unrecognized detail"
+            conn.execute("UPDATE workflow_runs SET counters=? WHERE run_id=?",(json.dumps(counters),run))
+        with self.assertRaisesRegex(RuntimeError,"invalid journal failure blocker"):
+            self.reconcile(run)
+        with self.assertRaisesRegex(RuntimeError,"invalid journal failure blocker"):
+            self.review_ack(run,"a"*64)
+        self.verify.assert_not_called()
         self.assertEqual(self.journal.snapshot()["pending_review"],1)
