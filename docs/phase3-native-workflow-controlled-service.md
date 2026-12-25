@@ -266,6 +266,17 @@ fixture verifies exact claim, audit and event deltas and no dispatch or
 reservation changes during acquisition. This is exercised in v18 and both
 v19 TLS lifecycle gates.
 
+A third race uses two additional reviewed direct task admissions, with
+independent guarded execution service instances and no workflow graph or
+notification access on either acquisition path. The same bounded barrier
+observes both genuine empty predicate reads on distinct serializable
+restricted-role connections (TLS in v19). Exactly one commits and one
+serialization conflict leaves no durable claim, audit or outbox write.
+A fresh direct service must reject the losing task before and after expiry
+until explicit human quarantine, then acquire and quarantine that task.
+Exact claim, audit, outbox and reservation inventories and zero dispatch
+artifacts are required in all three lifecycle gates.
+
 This exercises the cooperating protocol under actual simultaneous transactions,
 not a database-wide exclusion guarantee or multi-host production load trial.
 The v19 race fixtures additionally verify TLS on the competing connections;
