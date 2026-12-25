@@ -315,3 +315,31 @@ class WorkflowLauncherTests(unittest.TestCase):
                 {"expected_review_digest":"b"*64,"confirmed":True,"require_project_claim_fence":True})
             listener.assert_not_called()
 
+
+    def test_guarded_check_requires_policy_version_before_deployment(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        path=self.file("history.sqlite","")
+        journal=NativeWorkflowJournal.initialize(path)
+        self.obj["history_file"]=path
+        self.obj["require_project_claim_fence"]=True
+        self.certificate()
+        for version in (2,3):
+            if version==3:
+                journal.upgrade(target_version=3)
+            before=Path(path).read_bytes()
+            with patch("platform_core.native_workflow_launcher._deployment") as deploy:
+                with self.assertRaisesRegex(RuntimeError,"upgrade journal to version 4"):
+                    prepare(load_config(self.config()))
+                with self.assertRaises(SystemExit) as denied:
+                    main(["check","--config",self.config()])
+                self.assertEqual(denied.exception.code,2)
+                deploy.assert_not_called()
+            self.assertEqual(Path(path).read_bytes(),before)
+        journal.upgrade(target_version=4)
+        before=Path(path).read_bytes()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            main(["check","--config",self.config()])
+            self.assertIn("no polling performed",output.getvalue())
+        self.assertEqual(Path(path).read_bytes(),before)
