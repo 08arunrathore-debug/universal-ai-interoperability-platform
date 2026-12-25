@@ -21,7 +21,7 @@ Periodic readiness monitoring is mandatory. On readiness loss, the gate closes a
 Private GET endpoints:
 
 - /livez and /readyz use the existing guard.
-- /ops/workflow-status exposes only run-local aggregate status and counts, even after readiness closes. No claims, IDs, digests or exception details.
+- /ops/workflow-status exposes only run-local aggregate status and counts, even after readiness closes. For a confirmed native claim fence conflict during a step it also returns a fixed `failure_blocker` code (`project_worker_claim_pending` or `native_claim_inspection_required`). No claims, IDs, digests or exception details.
 - /ops/readiness-metrics is available only when explicitly configured with the existing durable probe-counter store.
 
 The trusted in-process host may inspect `service.report()` for a completed run's claim metadata; the report is not durable or exposed over HTTP. PostgreSQL remains the durable authority. Restrict the monitoring routes at the network/proxy layer. This dedicated app has no dispatch, approval or scheduling HTTP routes. No automatic service deployment, public bind, provider call, new credentials, database migration or global concurrency fence is included.
@@ -67,6 +67,8 @@ The operator can select a separate, existing private file in the launcher JSON v
 python -m platform_core.native_workflow_launcher init-history --journal /private/workflow-history.sqlite
 python -m platform_core.native_workflow_launcher history --journal /private/workflow-history.sqlite
 ```
+
+When a native step fails with a confirmed project or pinned-cohort claim fence conflict, the supervisor remains failed, closes readiness, and records the same allowlisted `failure_blocker` in the terminal journal counters when journaling is configured. Legacy history and other error counters are unchanged; the failure code is informational, not a claim identifier or proof that the blocker remains present. Generic transaction conflicts and other failures never receive a claim-fence code merely because of their exception text. The journal still requires explicit review; no automatic retry, restart, or acknowledgement is introduced.
 
 The check command only reads an initialized journal. After successful runtime readiness preflight, a run-start record must commit before any polling. A terminal record then stores a timestamp, fixed aggregate counters and outcome; only a correlation fingerprint of the target and pin configuration is persisted. No raw workflow IDs, claim IDs, model output, credentials, error text or signed recovery token are written. The status route exposes only an optional aggregate journal status, not the run history. If terminal recording fails, the in-memory report is preserved, readiness closes and journal status is `unconfirmed`; the CLI reports failure after the process stops. A start without a terminal record means **unknown or still active**, not a successful execution.
 
