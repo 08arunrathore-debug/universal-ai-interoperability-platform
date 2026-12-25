@@ -3,9 +3,10 @@ import unittest
 from threading import Event
 from unittest.mock import Mock, patch
 
-from platform_core.context_store import Principal
+from platform_core.context_store import Conflict, Principal
+from platform_core.postgres_execution_admission import ProjectClaimFenceConflict
 from platform_core.postgres_persistence import PersistenceError
-from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
 from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
 
@@ -140,3 +141,33 @@ class SupervisorTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     supervisor.run()
                 self.assertEqual(supervisor.status()["state"],"failed")
+
+    def test_only_typed_native_blockers_are_reported_and_never_retried(self):
+        for failure,code in (
+                (ProjectClaimFenceConflict(),"project_worker_claim_pending"),
+                (PinnedClaimFenceConflict(),"native_claim_inspection_required"),
+                (Conflict(str(ProjectClaimFenceConflict())),None),
+                (Conflict(str(PinnedClaimFenceConflict())),None),
+                (PersistenceError("private detail"),None)):
+            with self.subTest(failure=type(failure).__name__):
+                supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins)
+                self.scheduler.worker_step.reset_mock()
+                self.scheduler.worker_step.side_effect=[self.result(self.pins[0],"completed"),failure]
+                self.assertNotIn("failure_blocker",supervisor.status())
+                with self.assertRaises(type(failure)) as raised:
+                    supervisor.run()
+                self.assertIs(raised.exception,failure)
+                status=supervisor.status()
+                self.assertEqual(status["state"],"failed")
+                self.assertEqual(status["steps_started"],2)
+                self.assertEqual(status["steps_finished"],1)
+                self.assertEqual(status["errors"],1)
+                self.assertEqual(status.get("failure_blocker"),code)
+                if code is None:
+                    self.assertNotIn("failure_blocker",status)
+                self.assertFalse(status["dispatch_enabled"])
+                self.assertFalse(status["in_flight"])
+                self.assertNotIn("private detail",str(status))
+                self.assertEqual(self.scheduler.worker_step.call_count,2)
+                with self.assertRaises(RuntimeError):
+                    supervisor.run()
