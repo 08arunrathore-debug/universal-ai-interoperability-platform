@@ -77,6 +77,12 @@ class ExecutionBudgetAdmin:
         return token_limit
 
 
+class ProjectClaimFenceConflict(Conflict):
+    """An authorized project/worker predicate actually found an unresolved claim."""
+    def __init__(self):
+        super().__init__("project worker has an unresolved claim; inspect current state")
+
+
 def project_claim_pending(conn,principal,project):
     """Authorized claim callers only: return no task or claim identifiers."""
     row=conn.execute("""SELECT 1 FROM uai_persistence.execution_claims c
@@ -202,7 +208,7 @@ class PostgresExecutionAdmission:
         # Check only after all normal authorization and binding checks. The
         # predicate read shares this serializable transaction with the insert.
         if self._require_project_claim_fence and project_claim_pending(conn,principal,project):
-            raise Conflict("project worker has an unresolved claim; inspect current state")
+            raise ProjectClaimFenceConflict()
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
