@@ -187,8 +187,18 @@ The standalone and enforced startup preflight honor the same option and
 report only the boolean `project_claim_pending` and the fixed blocker
 `project_worker_claim_pending`. The strict preflight digest binds this
 additional gate and differs from a legacy pin-only digest even if both pass.
-The local journal and existing reconciliation scope remain pin-bound; use the
-authorized native task interfaces for separate review of unpinned records.
+The journal identity and detailed reconciliation evidence remain pin-bound.
+With the strict flag enabled, `reconcile` also reports the identifier-free
+`project_claim_pending` boolean, and binds that observation and flag into the
+review digest. `acknowledge-reviewed` re-reads it under the journal review lock
+and refuses acknowledgement while any project/worker claim is nonterminal,
+even if no pinned task is involved. Expiry does not clear this blocker; an
+independent native operator must resolve it. A matching legacy pin-only digest
+cannot be used for a strict review, even when the predicate is clear. Legacy
+configuration and the separate manual `acknowledge` command are unchanged;
+use the evidence-bound path consistently for guarded installations. The flag
+is trusted current configuration, not a stored immutable journal policy.
+Use authorized native task interfaces for separate review of unpinned records.
 Neither a passing preflight nor a terminal outcome is execution authorization.
 
 The fence applies only to cooperating claim callers that explicitly enable it
