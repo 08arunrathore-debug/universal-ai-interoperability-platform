@@ -292,7 +292,10 @@ class JournalTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"invalid journal"):
                 self.journal.acknowledge(run,confirmed=True)
             self.assertEqual(self.path.read_bytes(),before)
-            self.assertEqual(self.journal.snapshot()["pending_review"],1)
+            with self.assertRaisesRegex(RuntimeError,"invalid journal"):
+                self.journal.snapshot()
+            with sqlite3.connect(self.path) as conn:
+                self.assertIsNone(conn.execute("SELECT acknowledged_at FROM workflow_runs WHERE run_id=?",(run,)).fetchone()[0])
 
     def test_guarded_start_survives_abrupt_exit_and_requires_review(self):
         self.journal.upgrade(target_version=3)
@@ -488,3 +491,61 @@ class JournalTests(unittest.TestCase):
             with sqlite3.connect(self.path) as conn:
                 conn.execute(f"DELETE FROM {table}")
         self.assertEqual(self.journal.snapshot()["runs"],[])
+
+    def test_run_inventory_validates_hidden_history_before_operations(self):
+        old=self.journal.start("a"*64)
+        self.journal.finish(old,status())
+        original=self.journal.snapshot()["runs"][0]
+        pending=self.journal.start("b"*64)
+        self.journal.finish(pending,status("failed"))
+        self.assertEqual(self.journal.snapshot(1)["runs"][0]["run_id"],pending)
+        counters=original["counters"]
+        malformed_counters=(
+            "not-json",json.dumps({**counters,"private_extra":"private data"}),
+            json.dumps({**counters,"errors":True}),json.dumps({**counters,"rounds":-1}),
+            json.dumps({**counters,"steps_finished":0}),
+            json.dumps({**counters,"outcomes":[]}),
+            json.dumps({k:v for k,v in counters.items() if k!="rounds"}),
+            json.dumps(counters)[:-1]+',"errors":0}'," "*4097)
+        mutations=[("scope_digest","private data",original["scope_digest"]),
+                   ("started_at","2026-01-01",original["started_at"]),
+                   ("finished_at","2026-01-01T00:00:00",original["finished_at"]),
+                   ("acknowledged_at",original["finished_at"],None),
+                   ("state","invalid",original["state"])]
+        mutations.extend(("counters",raw,json.dumps(counters)) for raw in malformed_counters)
+        for field,value,restore in mutations:
+            with self.subTest(field=field):
+                with sqlite3.connect(self.path) as conn:
+                    conn.execute("PRAGMA ignore_check_constraints=ON")
+                    conn.execute(f"UPDATE workflow_runs SET {field}=? WHERE run_id=?",(value,old))
+                before=self.path.read_bytes()
+                for action in (lambda:NativeWorkflowJournal(self.path),lambda:self.journal.snapshot(1),
+                               lambda:self.journal.acknowledge(pending,confirmed=True),
+                               lambda:self.journal.start("b"*64)):
+                    with self.assertRaisesRegex(RuntimeError,"invalid journal (run record|counters)"):
+                        action()
+                with self.assertRaisesRegex(RuntimeError,"invalid journal (run record|counters)"):
+                    with self.journal.preflight():
+                        self.fail("corrupt run must not pass preflight")
+                with self.assertRaisesRegex(RuntimeError,"invalid journal (run record|counters)"):
+                    with self.journal.review(pending,"b"*64):
+                        self.fail("corrupt run must not pass review")
+                self.assertEqual(self.path.read_bytes(),before)
+                with sqlite3.connect(self.path) as conn:
+                    conn.execute(f"UPDATE workflow_runs SET {field}=? WHERE run_id=?",(restore,old))
+        self.journal.acknowledge(pending,confirmed=True)
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+
+    def test_legacy_started_and_terminal_history_remains_valid(self):
+        completed=self.journal.start("a"*64)
+        self.journal.finish(completed,status())
+        result=subprocess.run([sys.executable,"-c",
+            "import sys,os; from platform_core.native_workflow_journal import NativeWorkflowJournal; "
+            "NativeWorkflowJournal(sys.argv[1]).start('b'*64); os._exit(0)",
+            str(self.path)],capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
+        record=self.journal.snapshot()["runs"][0]
+        self.assertIsNone(record["counters"])
+        self.journal.acknowledge(record["run_id"],confirmed=True)
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+        self.assertEqual(self.journal.snapshot()["runs"][0]["state"],"started")
