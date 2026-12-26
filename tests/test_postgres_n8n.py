@@ -118,13 +118,44 @@ class N8nIngressTests(AdmissionFixture, unittest.IsolatedAsyncioTestCase):
         self.claims["scope"] = "platform.access task.submit"
         self.assertEqual((await self.send(raw)).status_code, 403)
         self.claims["scope"] = "platform.access task.submit task.read"
-        for headers in (signed(raw, b"b"*32), signed(raw, self.key, int(time.time())-301),
-                        signed(raw, self.key, int(time.time())+301), signed(raw+b" ", self.key)):
-            self.assertEqual((await self.send(raw, headers)).status_code, 401)
+        # Freeze only the ingress clock: crossing a wall-clock second
+        # between signing and verification can make a +301s fixture valid.
+        now = int(time.time())
+        with patch("platform_core.postgres_n8n.time", wraps=time) as clock:
+            clock.time.return_value = now
+            cases = (
+                ("wrong key", signed(raw, b"b"*32, now)),
+                ("expired", signed(raw, self.key, now-301)),
+                ("too far in future", signed(raw, self.key, now+301)),
+                ("changed bytes", signed(raw+b" ", self.key, now)),
+            )
+            for label, headers in cases:
+                with self.subTest(case=label):
+                    self.assertEqual((await self.send(raw, headers)).status_code, 401)
+                    self.assertEqual(self.count(), 0)
         headers = signed(raw, self.key)
         headers = list(headers.items()) + [("X-UAIP-Timestamp", headers["X-UAIP-Timestamp"])]
         self.assertEqual((await self.send(raw, headers)).status_code, 401)
         self.assertEqual(self.count(), 0)
+
+    async def test_signature_window_exact_boundaries(self):
+        raw = b'{"event_id":"window","objective":"review request"}'
+        now = int(time.time())
+        with patch("platform_core.postgres_n8n.time", wraps=time) as clock:
+            clock.time.return_value = now
+            for delta in (-301, 301):
+                with self.subTest(delta=delta):
+                    response = await self.send(raw, signed(raw, self.key, now+delta))
+                    self.assertEqual(response.status_code, 401)
+                    self.assertEqual(self.count(), 0)
+            receipts = []
+            for delta in (-300, 300):
+                with self.subTest(delta=delta):
+                    response = await self.send(raw, signed(raw, self.key, now+delta))
+                    self.assertEqual(response.status_code, 202)
+                    receipts.append(response.json())
+            self.assertEqual(receipts[0], receipts[1])
+            self.assertEqual(self.count(), 1)
 
     async def test_rejects_invalid_payloads_and_native_policy(self):
         for raw in (b'{"event_id":"one","event_id":"two","objective":"review"}',
@@ -179,3 +210,4 @@ class N8nIngressTests(AdmissionFixture, unittest.IsolatedAsyncioTestCase):
             await verify_native_n8n(self, self.database, {"intent":self.database, "broker":self.database},
                 self.a, self.r, self.w, "p", "https://issuer.example", self.verifier,
                 self.audit, self.registry, self.peer)
+
