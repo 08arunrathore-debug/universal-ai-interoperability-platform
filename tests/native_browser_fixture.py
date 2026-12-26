@@ -325,3 +325,52 @@ async def verify_finops_browser(root, origin, project, *, schema_version=18):
                       "disconnect clears in-memory token")
         if await ui.evaluate("!!document.getElementById('apply')"):
             raise AssertionError("FinOps exposes mutation control")
+
+
+
+async def verify_task_review_browser(root, origin, project, task, objective, context_id):
+    """Approve the existing disposable task using the actual same-origin DOM."""
+    async with browser(root, origin, "/task-review") as ui:
+        await ui.fill("project", project)
+        await ui.fill("token", "reviewer")
+        await ui.click("load")
+        await ui.wait("!document.getElementById('load').disabled&&"
+                      "document.getElementById('message').textContent.startsWith('Select a task')",
+                      "task inventory")
+        prefix = "/v1/task-review/projects/"+project+"/tasks"
+        listing = await ui.response(prefix+"?limit=25", 200)
+        if [item["task_id"] for item in listing.json()["items"]] != [task]:
+            raise AssertionError("Unexpected task inventory")
+        await ui.evaluate("Array.from(document.querySelectorAll('#tasks button')).find(b=>b.textContent==="
+                          +json.dumps(task)+").click()")
+        await ui.wait("!document.getElementById('choice').disabled&&"
+                      "document.getElementById('message').textContent.startsWith('Review the exact task')",
+                      "reviewed native intent")
+        await ui.response(prefix+"/"+task, 200)
+        await ui.response(prefix+"/"+task+"/events", 200)
+        await ui.wait("document.getElementById('details').textContent.includes("+json.dumps(objective)+")&&"
+                      "document.getElementById('details').textContent.includes("+json.dumps(context_id+" @ 1")+")&&"
+                      "!document.querySelector('#details b')", "literal task objective and pinned context")
+        await ui.wait("document.getElementById('apply').disabled&&document.getElementById('consent').disabled",
+                      "decision absent by default")
+        await ui.fill("choice", "reject")
+        await ui.click("consent")
+        await ui.wait("!document.getElementById('apply').disabled", "explicit rejection consent")
+        await ui.fill("choice", "approve")
+        await ui.wait("document.getElementById('apply').disabled&&!document.getElementById('consent').checked",
+                      "decision change invalidates consent")
+        await ui.click("consent")
+        await ui.click("apply")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Recorded intent status: approved')",
+                      "confirmed approval")
+        result = await ui.response(prefix+"/"+task+"/decision", 200)
+        if result.json() != {"task_id": task, "status": "approved", "revision": 2}:
+            raise AssertionError("Wrong confirmed task decision")
+        await ui.wait("document.getElementById('details').textContent===''&&"
+                      "document.getElementById('apply').disabled&&"
+                      "!document.getElementById('token').value&&localStorage.length===0&&"
+                      "sessionStorage.length===0&&document.cookie===''", "review cleared and credentials in memory")
+        await ui.click("disconnect")
+        await ui.click("load")
+        await ui.wait("document.getElementById('message').textContent.includes('Supply a token')",
+                      "disconnect clears task token")

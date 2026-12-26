@@ -15,7 +15,7 @@ import httpx
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
-from native_browser_fixture import enabled as browser_enabled, verify_finops_browser
+from native_browser_fixture import enabled as browser_enabled, verify_finops_browser, verify_task_review_browser
 from platform_core.context_store import ContextStore
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_task_service import load_config, prepare
@@ -138,14 +138,51 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 if recovery_activation is not None:
                     await call(h,"GET","/v1/projects/v19-after-release/execution-usage","reviewer",404)
                 await call(w,"GET",usage_path,"worker",404)
-                task=await call(h,"POST",path,"writer",201,{"target_agent":"agent","objective":"Summarize approved source",
+                review_root="/v1/task-review/projects/"+project+"/tasks"
+                for asset in ("/task-review","/task-review-assets/review.js","/task-review-assets/review.css"):
+                    response=await h.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                    test.assertEqual((await w.get(asset,headers={"Authorization":"Bearer worker"})).status_code,404)
+                test.assertEqual((await h.get("/task-review",headers={"Host":"untrusted.example"})).status_code,403)
+                test.assertEqual((await h.get(review_root,headers={"Origin":"https://untrusted.example"})).status_code,403)
+                test.assertEqual((await h.get(review_root)).status_code,401)
+                await call(w,"GET",review_root,"worker",404)
+                objective="Summarize approved source <b>literal</b>"
+                task=await call(h,"POST",path,"writer",201,{"target_agent":"agent","objective":objective,
                     "request_key":"supervised-task","capabilities":["text.generate"],
                     "context_refs":[{"context_id":context["context_id"],"version":1}],"max_tokens":32,"max_runtime_seconds":90})
                 item=path+"/"+task["task_id"]
                 decision={"approved":True,"expected_revision":1,"binding":task["binding"]}
                 await call(w,"POST",item+"/decision","worker",404,decision)
                 await call(h,"POST",item+"/decision","writer",404,decision)
-                await call(h,"POST",item+"/decision","reviewer",200,decision)
+                review_item=review_root+"/"+task["task_id"]
+                review=(await call(h,"GET",review_item,"reviewer",200))
+                test.assertEqual(review["objective"],objective)
+                test.assertEqual(review["binding"],task["binding"])
+                test.assertEqual(review["context_refs"],[{"context_id":context["context_id"],"version":"1"}])
+                test.assertEqual((await call(h,"GET",review_item+"/events","reviewer",200))[0]["status"],"approval")
+                origin=str(h.base_url).rstrip("/")
+                consent={**decision,"consent":True}
+                response=await h.post(review_item+"/decision",json=consent,
+                    headers={"Authorization":"Bearer reviewer"})
+                test.assertEqual(response.status_code,403)
+                response=await h.post(review_item+"/decision",json={**consent,"consent":False},
+                    headers={"Authorization":"Bearer reviewer","Origin":origin})
+                test.assertEqual(response.status_code,422)
+                response=await h.post(review_item+"/decision",json=consent,
+                    headers={"Authorization":"Bearer writer","Origin":origin})
+                test.assertEqual(response.status_code,404)
+                if browser_enabled() and schema_version==18:
+                    await verify_task_review_browser(root,origin,project,task["task_id"],objective,context["context_id"])
+                else:
+                    response=await h.post(review_item+"/decision",json=consent,
+                        headers={"Authorization":"Bearer reviewer","Origin":origin})
+                    test.assertEqual(response.status_code,200,response.text)
+                    test.assertEqual(response.json()["status"],"approved")
+                response=await h.post(review_item+"/decision",json=consent,
+                    headers={"Authorization":"Bearer reviewer","Origin":origin})
+                test.assertEqual(response.status_code,409)
                 preview=await call(h,"POST",item+"/admission/preview","reviewer",200,{"worker":worker.user_id})
                 await call(h,"POST",item+"/admission/approve","reviewer",200,
                     {"worker":worker.user_id,"binding":preview["binding"],"consent":True})
@@ -208,6 +245,10 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     await verify_finops_browser(root,str(h.base_url).rstrip("/"),project,schema_version=schema_version)
                 state=await call(h,"GET",item+"/execution","reviewer",200)
                 test.assertEqual(state["outcome"]["result"],"Supervised result")
+                review_result=await call(h,"GET",review_item+"/execution","reviewer",200)
+                test.assertEqual(review_result["result"],"Supervised result")
+                test.assertEqual(review_result["trust_level"],"untrusted")
+                test.assertNotIn("binding",str(review_result))
                 await call(h,"GET",item,"worker",403)
                 # Exercise the actual launcher option on two distinct admissions
                 # without changing the primary FinOps/usage or v19 recovery fixture.
@@ -314,3 +355,4 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 with test.assertRaises(httpx.HTTPError):
                     await anonymous.get("/readyz")
     print("Native supervised task: real TLS human approval, mTLS claim, consent-bound deterministic dispatch, durable result and replay denial verified")
+
