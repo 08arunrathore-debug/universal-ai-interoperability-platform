@@ -66,7 +66,8 @@ class PostgresManagementDashboard:
         return self._governance.get_dlp(actor,project)
 
 
-def create_postgres_management_dashboard_app(database,bindings,verifier,*,audit_store,administrators,port):
+def create_postgres_management_dashboard_app(database,bindings,verifier,*,audit_store,administrators,port,
+                                              monitor_snapshot=None,monitor_operators=frozenset()):
     if (not isinstance(database,PostgresDatabase) or type(bindings) is not NativeHumanBindings
             or not isinstance(verifier,TokenVerifier) or not isinstance(audit_store,ContextStore)
             or type(port) is not int or not 1024<=port<=65535):
@@ -74,6 +75,11 @@ def create_postgres_management_dashboard_app(database,bindings,verifier,*,audit_
     administrators=_admins(administrators)
     if not administrators<=frozenset(bindings._bindings.values()):
         raise ValueError("administrators must be explicitly mapped")
+    from .native_monitor_snapshot import MonitorSnapshot, MonitorError
+    if (type(monitor_operators) is not frozenset or not monitor_operators<=administrators
+            or (monitor_snapshot is None and monitor_operators)
+            or (monitor_snapshot is not None and (type(monitor_snapshot) is not MonitorSnapshot or not monitor_operators))):
+        raise ValueError("explicit host operator configuration required")
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,database_type=_DashboardDatabase)
     host=f"127.0.0.1:{port}"
     origin="https://"+host
@@ -93,7 +99,8 @@ def create_postgres_management_dashboard_app(database,bindings,verifier,*,audit_
 
     @app.get("/dashboard")
     async def dashboard():
-        return Response(_HTML,media_type="text/html")
+        return Response(_HTML if monitor_snapshot is None else _HTML.replace('</footer>',
+            ' <a href="/dashboard/operations">Operational monitoring</a></footer>'),media_type="text/html")
 
     @app.get("/dashboard-assets/dashboard.css")
     async def css():
@@ -135,4 +142,36 @@ def create_postgres_management_dashboard_app(database,bindings,verifier,*,audit_
     async def dlp(project:str,authorization:list[str]|None=Header(default=None)):
         return await call(authorization,("policy.manage","dlp.manage"),"dlp",project)
 
+    if monitor_snapshot is not None:
+        from .native_operations_dashboard import HTML, JS
+
+        class OperationsReader:
+            def __init__(self,db):
+                self.db=db
+
+            def read(self,actor):
+                if actor not in monitor_operators:
+                    raise AccessDenied("host operator required")
+                with self.db.transaction(read_only=True):
+                    return monitor_snapshot.read()
+
+        @app.get("/dashboard/operations")
+        async def operations_page():
+            return Response(HTML,media_type="text/html")
+
+        @app.get("/dashboard-assets/operations.js")
+        async def operations_js():
+            return Response(JS,media_type="text/javascript")
+
+        @app.get("/v1/dashboard/operations")
+        async def operations(authorization:list[str]|None=Header(default=None)):
+            actor=await principal_for(authorization,("dashboard.read","project.manage","dashboard.operations.read"))
+            try:
+                return await invoke(OperationsReader,database,"read",actor)
+            except AccessDenied:
+                raise HTTPException(404,"Dashboard section unavailable") from None
+            except MonitorError:
+                raise HTTPException(503,"Monitoring snapshot unavailable") from None
+
     return app
+

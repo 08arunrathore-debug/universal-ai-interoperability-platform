@@ -229,7 +229,7 @@ async def run_cycle(config):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description="Private native service health monitor")
-    parser.add_argument("command",choices=("check","once"))
+    parser.add_argument("command",choices=("check","once","snapshot"))
     parser.add_argument("--config",required=True)
     args=parser.parse_args(argv)
     try:
@@ -238,6 +238,10 @@ def main(argv=None):
             with _exclusive_state(config.state),closing(_open_state(config)):
                 pass
             print("native monitoring local preflight passed",flush=True)
+            return
+        if args.command=="snapshot":
+            from .native_monitor_snapshot import export_snapshot
+            print(json.dumps(export_snapshot(config),separators=(",",":")),flush=True)
             return
         result=asyncio.run(run_cycle(config))
         print(json.dumps(result,separators=(",",":")),flush=True)
@@ -248,4 +252,6 @@ def main(argv=None):
 
 
 if __name__=="__main__":
-    main()
+    from .native_health_monitor import main as entrypoint
+    entrypoint()
+
