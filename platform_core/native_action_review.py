@@ -47,7 +47,7 @@ _HTML = """<!doctype html>
 <option value="approve">Approve action</option><option value="reject">Reject action</option></select>
 <label class="check"><input id="consent" type="checkbox" disabled> I reviewed the exact payload, destination, configuration and worker and confirm this decision.</label>
 <button id="apply" type="button" disabled>Confirm decision</button>
-<p>Execution, recovery and reconciliation are separate authorized operations. No automatic retry.</p></section>
+<p>Execution, recovery and reconciliation are separate authorized operations. No automatic retry. <a href="/action-recovery">Open recovery console</a>.</p></section>
 </main></body></html>"""
 
 _STYLE = _CSS + """

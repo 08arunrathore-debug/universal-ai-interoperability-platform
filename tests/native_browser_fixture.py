@@ -541,3 +541,47 @@ async def verify_execution_review_browser(root, origin, project, task, worker, b
                       "document.getElementById('dispatch-result').textContent===''&&localStorage.length===0&&sessionStorage.length===0&&document.cookie===''",
                       "disconnect clears approval data")
         return body
+
+
+async def verify_action_recovery_browser(root, origin, project, action):
+    """Quarantine and record an unverified finding through the actual DOM."""
+    async with browser(root, origin, "/action-recovery") as ui:
+        await ui.fill("project",project)
+        await ui.fill("action",action)
+        await ui.fill("token","reviewer")
+        path="/v1/action-recovery/projects/"+project+"/actions/"+action
+        await ui.click("preview")
+        await ui.wait("!document.getElementById('consent').disabled","expired claim review")
+        preview=(await ui.response(path+"/preview",200)).json()
+        if preview["status"]!="expired" or preview["provider_verified"] or preview["dispatch_enabled"]:
+            raise AssertionError("Invalid recovery preview")
+        await ui.wait("document.getElementById('details').textContent.includes("+json.dumps(preview["review_digest"])+")&&"
+                      "document.getElementById('confirm').disabled","bound quarantine preview")
+        await ui.click("consent")
+        await ui.click("confirm")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Recorded.')","quarantined claim")
+        result=(await ui.response(path+"/confirm",200)).json()
+        if result["status"]!="unknown" or result["provider_verified"] or result["dispatch_enabled"]:
+            raise AssertionError("Quarantine must not verify or dispatch")
+        await ui.fill("operation","reconcile")
+        await ui.fill("finding","reported_not_applied")
+        await ui.fill("evidence","Synthetic operator observation")
+        await ui.click("preview")
+        await ui.wait("!document.getElementById('consent').disabled","finding review")
+        await ui.click("consent")
+        await ui.fill("evidence","Synthetic operator observation <script>")
+        await ui.wait("document.getElementById('confirm').disabled&&!document.getElementById('consent').checked",
+                      "edited evidence invalidates consent")
+        await ui.click("preview")
+        await ui.wait("!document.getElementById('consent').disabled&&"
+                      "document.getElementById('details').textContent.includes('<script>')&&"
+                      "!document.querySelector('#details script')","untrusted evidence rendered as text")
+        await ui.click("consent")
+        await ui.click("confirm")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Recorded.')&&"
+                      "document.getElementById('confirm').disabled&&!document.getElementById('evidence').value&&"
+                      "!document.getElementById('token').value&&localStorage.length===0&&sessionStorage.length===0",
+                      "finding recorded without provider verification")
+        await ui.click("disconnect")
+        await ui.click("preview")
+        await ui.wait("document.getElementById('message').textContent.includes('Supply a human')","token cleared")

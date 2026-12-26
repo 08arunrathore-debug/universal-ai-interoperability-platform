@@ -5,6 +5,7 @@ An uncertain effect stays unknown, even after an operator records a finding.
 """
 import asyncio
 from dataclasses import dataclass
+import hmac
 import json
 import math
 import re
@@ -334,11 +335,13 @@ class PostgresApprovedActions:
                 raise ExternalActionUnavailable("External outcome uncertain; inspect claim, do not retry") from None
             return await _db_call(self._finish,worker,project,action,approval_binding,ident,canonical)
 
-    def recover_expired(self,principal,project,action,*,consent):
+    def recover_expired(self,principal,project,action,*,consent,expected_review_digest=None):
         _identifier(action,"action_id")
         if consent is not True:
             raise ValueError("explicit quarantine consent required")
         with self._tx(read_only=False) as conn:
+            if expected_review_digest is not None:
+                self._verify_recovery(conn,principal,project,action,expected_review_digest,operation="recover")
             authorize_project(conn,principal,project,operation="action.manage")
             key,item=self._load(conn,principal,project,action)
             if _subject(conn,*key,principal.user_id)[1]!="human":
@@ -351,12 +354,14 @@ class PostgresApprovedActions:
             self._terminal(conn,key,action,claim,principal.user_id,"unknown",None,now)
         return "unknown"
 
-    def reconcile(self,principal,project,action,*,finding,evidence,consent):
+    def reconcile(self,principal,project,action,*,finding,evidence,consent,expected_review_digest=None):
         _identifier(action,"action_id")
         _pg_text(evidence,"evidence",4096)
         if consent is not True or finding not in ("reported_applied","reported_not_applied") or len(evidence.encode())>4096:
             raise ValueError("explicit bounded reconciliation evidence required")
         with self._tx(read_only=False) as conn:
+            if expected_review_digest is not None:
+                self._verify_recovery(conn,principal,project,action,expected_review_digest,operation="reconcile",finding=finding,evidence=evidence)
             authorize_project(conn,principal,project,operation="action.manage")
             key,item=self._load(conn,principal,project,action)
             if _subject(conn,*key,principal.user_id)[1]!="human":
@@ -379,6 +384,12 @@ class PostgresApprovedActions:
         return {"status":"unknown","finding":finding,"provider_verified":False}
 
     def _inspect(self,conn,principal,project,action,*,now=None):
+        _,item,_,_,outcome,reconciliation,status=self._inspect_records(conn,principal,project,action,now=now)
+        item.pop("request_key")
+        return dict(item,status=status,result=json.loads(outcome[3]) if outcome and outcome[3] is not None else None,
+            reconciliation=reconciliation,trust_level="untrusted")
+
+    def _inspect_records(self,conn,principal,project,action,*,now=None):
         key,item=self._load(conn,principal,project,action)
         decision=self._decision(conn,key,action,item)
         claim=self._claim(conn,key,action,decision)
@@ -396,9 +407,64 @@ class PostgresApprovedActions:
             now=_time(conn)
         status=(outcome[1] if outcome else ("expired" if now>=claim[4] else "running") if claim else
             ("rejected" if decision[3]==0 else "expired" if now>=decision[5] else "approved") if decision else "approval")
-        item.pop("request_key")
-        return dict(item,status=status,result=json.loads(outcome[3]) if outcome and outcome[3] is not None else None,
-            reconciliation=reconciliation,trust_level="untrusted")
+        return key,item,decision,claim,outcome,reconciliation,status
+
+    def _recovery_review(self,conn,principal,project,action,*,operation,finding=None,evidence=None):
+        if operation=="recover":
+            if finding is not None or evidence is not None:
+                raise ValueError("quarantine does not accept findings")
+        elif operation=="reconcile":
+            _pg_text(evidence,"evidence",4096)
+            if finding not in ("reported_applied","reported_not_applied") or len(evidence.encode())>4096:
+                raise ValueError("bounded reconciliation evidence required")
+        else:
+            raise ValueError("invalid recovery operation")
+        authorize_project(conn,principal,project,operation="action.manage")
+        now=_time(conn)
+        key,item,decision,claim,outcome,reconciliation,status=self._inspect_records(
+            conn,principal,project,action,now=now)
+        if _subject(conn,*key,principal.user_id)[1]!="human":
+            raise AccessDenied("human operator required")
+        if operation=="recover":
+            if claim is None or outcome is not None or now<claim[4]:
+                raise Conflict("no expired unresolved claim")
+        else:
+            if status!="unknown" or reconciliation is not None or now<outcome[4]:
+                raise Conflict("unreconciled unknown action required")
+            _dlp(conn,key,evidence)
+        digest=_hash(["external-action-recovery-v1",*key,action,principal.user_id,item["binding"],
+                      decision,claim,outcome,operation,finding,evidence])
+        return dict(project_id=project,action_id=action,operator=principal.user_id,operation=operation,
+                    kind=item["kind"],destination=item["destination"],config_digest=item["config_digest"],
+                    intent_binding=item["binding"],claim_id=claim[0],worker=claim[1],claim_deadline=claim[4],
+                    status=status,outcome_binding=outcome[5] if outcome else None,finding=finding,evidence=evidence,
+                    review_digest=digest,provider_verified=False,dispatch_enabled=False)
+
+    def preview_recovery(self,principal,project,action,*,operation,finding=None,evidence=None):
+        _identifier(action,"action_id")
+        with self._tx(read_only=True) as conn:
+            return self._recovery_review(conn,principal,project,action,operation=operation,
+                                         finding=finding,evidence=evidence)
+
+    def _verify_recovery(self,conn,principal,project,action,expected,**kwargs):
+        if not isinstance(expected,str) or not re.fullmatch(r"sha256:[a-f0-9]{64}",expected):
+            raise ValueError("recovery review digest required")
+        current=self._recovery_review(conn,principal,project,action,**kwargs)
+        if not hmac.compare_digest(current["review_digest"],expected):
+            raise Conflict("recovery review changed")
+
+    def confirm_recovery(self,principal,project,action,*,operation,review_digest,consent,finding=None,evidence=None):
+        if not isinstance(review_digest,str) or not re.fullmatch(r"sha256:[a-f0-9]{64}",review_digest):
+            raise ValueError("recovery review digest required")
+        if operation=="recover" and finding is None and evidence is None:
+            self.recover_expired(principal,project,action,consent=consent,expected_review_digest=review_digest)
+        elif operation=="reconcile":
+            self.reconcile(principal,project,action,finding=finding,evidence=evidence,consent=consent,
+                           expected_review_digest=review_digest)
+        else:
+            raise ValueError("invalid recovery operation")
+        return dict(project_id=project,action_id=action,operation=operation,review_digest=review_digest,
+                    status="unknown",finding=finding,provider_verified=False,dispatch_enabled=False)
 
     def get(self,principal,project,action):
         _identifier(action,"action_id")
