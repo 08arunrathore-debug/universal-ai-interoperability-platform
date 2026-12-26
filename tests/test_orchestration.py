@@ -142,3 +142,60 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repeated,result); self.assertEqual(self.client.calls,1)
         with self.assertRaises(Conflict):
             await self.coordinator.runner.run(self.principal,'project',result['task_id'],expected_revision=1)
+
+
+from test_native_workflow_execution import NativeExecutionFixture
+
+
+@unittest.skipUnless(_HAS_FRAMEWORKS, 'optional Temporal/LangGraph dependencies not installed')
+class NativeOrchestrationTests(NativeExecutionFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_graph_uses_guarded_native_supervisor(self):
+        from unittest.mock import patch
+        from platform_core.native_orchestration import NativeClaimCoordinator
+        with patch.object(self.scheduler, "worker_step", return_value=self.result()) as step:
+            coordinator = NativeClaimCoordinator(self.execution)
+            summary = await coordinator.run()
+            self.assertEqual(summary["state"], "claim_acquired")
+            self.assertNotIn("private-", str(summary))
+            self.assertEqual(self.journal.snapshot()["runs"][0]["state"], "claim_acquired")
+            step.assert_called_once()
+
+    async def test_activity_rejects_wrong_run_or_retry(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from platform_core.native_orchestration import NativeClaimActivities, NativeClaimCoordinator
+        nonce = "a" * 64
+        handler = NativeClaimActivities(NativeClaimCoordinator(self.execution), nonce)
+        with patch.object(self.scheduler, "worker_step") as step:
+            for supplied, workflow_id, attempt in (
+                    ("b" * 64, "native-claim-" + nonce, 1),
+                    (nonce, "unrelated", 1),
+                    (nonce, "native-claim-" + nonce, 2)):
+                with patch("platform_core.native_orchestration.activity.info",
+                           return_value=SimpleNamespace(workflow_id=workflow_id, attempt=attempt)):
+                    with self.assertRaises(ApplicationError):
+                        await handler.execute(supplied)
+            step.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get('UAIP_RUN_TEMPORAL_TESTS') == '1', 'real Temporal test server is opt-in')
+    async def test_native_claim_real_temporal_workflow(self):
+        from unittest.mock import patch
+        from platform_core.native_orchestration import (NativeClaimActivities, NativeClaimCoordinator,
+            start_native_claim_workflow)
+        from platform_core.native_temporal_workflow import NativeClaimWorkflow
+        nonce = "c" * 64
+        existing = os.environ.get('UAIP_TEMPORAL_TEST_SERVER')
+        environment = await WorkflowEnvironment.start_time_skipping(test_server_existing_path=existing)
+        async with environment:
+            handler = NativeClaimActivities(NativeClaimCoordinator(self.execution), nonce)
+            with patch.object(self.scheduler, "worker_step", return_value=self.result()) as step:
+                async with Worker(environment.client, task_queue="native-claim-test",
+                                  workflows=[NativeClaimWorkflow], activities=[handler.execute]):
+                    handle = await start_native_claim_workflow(environment.client, nonce,
+                                                               task_queue="native-claim-test")
+                    summary = await handle.result()
+                    self.assertEqual(summary["state"], "claim_acquired")
+                    self.assertFalse(summary["dispatch_enabled"])
+                    self.assertNotIn("private-", str(summary))
+                    self.assertEqual(self.journal.snapshot()["runs"][0]["state"], "claim_acquired")
+                    step.assert_called_once()
