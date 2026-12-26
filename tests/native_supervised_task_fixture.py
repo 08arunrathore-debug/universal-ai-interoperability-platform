@@ -15,7 +15,7 @@ import httpx
 from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
-from native_browser_fixture import enabled as browser_enabled, verify_finops_browser, verify_task_review_browser
+from native_browser_fixture import enabled as browser_enabled, verify_finops_browser, verify_task_review_browser, verify_execution_review_browser
 from platform_core.context_store import ContextStore
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_task_service import load_config, prepare
@@ -184,43 +184,64 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     headers={"Authorization":"Bearer reviewer","Origin":origin})
                 test.assertEqual(response.status_code,409)
                 preview=await call(h,"POST",item+"/admission/preview","reviewer",200,{"worker":worker.user_id})
-                await call(h,"POST",item+"/admission/approve","reviewer",200,
-                    {"worker":worker.user_id,"binding":preview["binding"],"consent":True})
-                admitted=await call(h,"GET",usage_path,"reviewer",200)
-                test.assertEqual(admitted["states"]["admitted"],{"count":1,"reserved_output_tokens":32})
-                test.assertEqual(admitted["remaining_output_tokens"],96)
-                await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
                 workflow_service=None
-                if workflow_fixture is not None:
-                    from native_v19_workflow_service_fixture import (
-                        create_v19_workflow_service,run_v19_workflow_service,verify_recovered_workflow_denials,
-                        verify_recovered_workflow_launcher,
-                    )
-                    raw_roles,deployment=workflow_fixture
-                    workflow_service,pin=create_v19_workflow_service(test,database,raw_roles,deployment,
-                        writer,worker,project,task["task_id"])
-                    await verify_recovered_workflow_denials(test,database,raw_roles,workflow_service.deployment,pin)
-                    report=await run_v19_workflow_service(test,workflow_service,"claim_acquired")
-                    claim=report["attention"]["claim"]
-                    test.assertEqual(claim["task_id"],task["task_id"])
+                pin=None
+                async def claim_after_admission():
+                    nonlocal workflow_service,pin
+                    admitted=await call(h,"GET",usage_path,"reviewer",200)
+                    test.assertEqual(admitted["states"]["admitted"],{"count":1,"reserved_output_tokens":32})
+                    test.assertEqual(admitted["remaining_output_tokens"],96)
+                    await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
+                    if workflow_fixture is not None:
+                        from native_v19_workflow_service_fixture import (
+                            create_v19_workflow_service,run_v19_workflow_service,verify_recovered_workflow_denials,
+                        )
+                        raw_roles,deployment=workflow_fixture
+                        workflow_service,pin=create_v19_workflow_service(test,database,raw_roles,deployment,
+                            writer,worker,project,task["task_id"])
+                        await verify_recovered_workflow_denials(test,database,raw_roles,workflow_service.deployment,pin)
+                        report=await run_v19_workflow_service(test,workflow_service,"claim_acquired")
+                        claim=report["attention"]["claim"]
+                        test.assertEqual(claim["task_id"],task["task_id"])
+                        test.assertEqual(local.calls,0)
+                        await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
+                    else:
+                        claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
+                    claimed=await call(h,"GET",usage_path,"reviewer",200)
+                    test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
+                    return claim
+
+                async def before_dispatch(claim):
+                    dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":claim["claim_id"]})
+                    body={"claim_id":claim["claim_id"],"dispatch_binding":dispatch["dispatch_binding"]}
+                    await call(h,"POST",item+"/dispatch/run","reviewer",404,body)
+                    with patch("platform_core.postgres_local_dispatch.LiteLLMLocalClient",return_value=local):
+                        await call(w,"POST",item+"/dispatch/run","worker",404,body)
                     test.assertEqual(local.calls,0)
-                    await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
+                    return body
+
+                for asset in ("/execution-review","/execution-review-assets/review.js","/execution-review-assets/review.css"):
+                    response=await h.get(asset)
+                    test.assertEqual(response.status_code,200)
+                    test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                    test.assertEqual((await w.get(asset,headers={"Authorization":"Bearer worker"})).status_code,404)
+                if browser_enabled() and schema_version==18:
+                    body=await verify_execution_review_browser(root,origin,project,task["task_id"],worker.user_id,
+                        preview["binding"],claim_after_admission,before_dispatch)
                 else:
-                    claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
-                claimed=await call(h,"GET",usage_path,"reviewer",200)
-                test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
-                dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":claim["claim_id"]})
-                body={"claim_id":claim["claim_id"],"dispatch_binding":dispatch["dispatch_binding"]}
-                await call(h,"POST",item+"/dispatch/run","reviewer",404,body)
-                with patch("platform_core.postgres_local_dispatch.LiteLLMLocalClient",return_value=local):
-                    await call(w,"POST",item+"/dispatch/run","worker",404,body)
-                    test.assertEqual(local.calls,0)
+                    await call(h,"POST",item+"/admission/approve","reviewer",200,
+                        {"worker":worker.user_id,"binding":preview["binding"],"consent":True})
+                    claim=await claim_after_admission()
+                    body=await before_dispatch(claim)
                     await call(h,"POST",item+"/dispatch/approve","reviewer",200,{**body,"consent":True})
+                test.assertEqual(local.calls,0)
+                with patch("platform_core.postgres_local_dispatch.LiteLLMLocalClient",return_value=local):
                     result=await call(w,"POST",item+"/dispatch/run","worker",200,body)
                     test.assertEqual(result["result"],"Supervised result")
                     await call(w,"POST",item+"/dispatch/run","worker",409,body)
                     test.assertEqual(local.calls,1)
                 if workflow_service is not None:
+                    from native_v19_workflow_service_fixture import verify_recovered_workflow_launcher
                     await verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,recovery_activation)
                     test.assertEqual(local.calls,1)
                 usage=await call(h,"GET",usage_path,"reviewer",200)
