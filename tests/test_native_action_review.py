@@ -106,3 +106,64 @@ class ActionReviewTests(unittest.IsolatedAsyncioTestCase):
         for route in ("run","recover","reconcile"):
             await self.request("POST",self.path+"/"+route,404,{},self.origin)
         self.assertEqual(self.provider.calls,0)
+
+    async def test_bounded_inventory_current_visibility_and_state(self):
+        root="/v1/action-review/projects/p/actions"
+        native="/v1/projects/p/actions"
+        third=self.actions.submit(self.a,"p","fixture",{"message":"4111 1111 1111 1111"},"third")["action_id"]
+        visible=sorted([self.ident,self.aid,third])
+        self.claims["scope"]="platform.access action.read"
+        items=[]
+        cursor=None
+        for expected in visible:
+            route=root+"?limit=1"+("&after="+cursor if cursor else "")
+            page=(await self.request("GET",route,200)).json()
+            self.assertEqual(len(page["items"]),1)
+            row=page["items"][0]
+            self.assertEqual(set(row),{"action_id","kind","created_at","status"})
+            self.assertEqual(row["action_id"],expected)
+            self.assertEqual(row["status"],"approval")
+            items.append(row)
+            cursor=page["next_cursor"]
+            self.assertEqual(cursor,expected if expected!=visible[-1] else None)
+        self.assertEqual((await self.request("GET",native,200)).json()["items"],items)
+        for route in (root+"?limit=0",root+"?limit=51",root+"?after=",root+"?limit=1&after="+("a"*129)):
+            await self.request("GET",route,422)
+        await self.request("GET",root,401,headers={})
+        await self.request("GET",root,403,headers=self.auth|{"Origin":"https://elsewhere.example"})
+        await self.request("GET",root.replace("/p/","/other/"),404)
+        self.claims["scope"]="platform.access"
+        await self.request("GET",root,403)
+        self.claims["scope"]="platform.access action.read"
+        self.f.db.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','action',?,3)",(self.ident,))
+        self.f.db.execute("INSERT INTO uai_persistence.project_dlp_policies VALUES ('t','p',1)")
+        filtered=(await self.request("GET",root+"?limit=1",200)).json()
+        self.assertEqual([r["action_id"] for r in filtered["items"]],[self.aid])
+        self.assertIsNone(filtered["next_cursor"])
+        await self.request("GET",root+"/"+third,404)
+        self.f.db.execute("DELETE FROM uai_persistence.document_labels")
+        self.f.db.execute("DELETE FROM uai_persistence.project_dlp_policies")
+        self.f.db.execute("INSERT INTO uai_persistence.principal_suspensions VALUES (?,?)",
+                          (self.r.tenant_id,self.r.user_id))
+        await self.request("GET",root,404)
+        self.f.db.execute("DELETE FROM uai_persistence.principal_suspensions")
+        with patch("platform_core.postgres_approved_actions.MAX_ACTION_SCAN",1):
+            await self.request("GET",root,503)
+        self.claims["scope"]="platform.access action.read action.approve"
+        await self.request("POST",self.path+"/decision",200,self.body,self.origin)
+        def status(page):
+            return next(r["status"] for r in page["items"] if r["action_id"]==self.aid)
+        self.assertEqual(status((await self.request("GET",root,200)).json()),"approved")
+        self.service._start(self.w,"p",self.aid,self.approval)
+        self.assertEqual(status((await self.request("GET",root,200)).json()),"running")
+        self.now+=61
+        self.assertEqual(status((await self.request("GET",root,200)).json()),"expired")
+        self.service.recover_expired(self.r,"p",self.aid,consent=True)
+        self.service.reconcile(self.r,"p",self.aid,finding="reported_not_applied",evidence="operator observation",consent=True)
+        final=(await self.request("GET",root,200)).json()
+        self.assertEqual(status(final),"unknown")
+        self.assertNotIn("operator observation",str(final))
+        self.f.db.execute("UPDATE uai_persistence.external_action_requests SET binding='corrupt' WHERE action_id=?",(self.aid,))
+        await self.request("GET",root,500)
+        self.assertEqual(self.provider.calls,0)
+        self.assertEqual(self.effects,[])

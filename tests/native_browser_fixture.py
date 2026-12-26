@@ -380,9 +380,20 @@ async def verify_action_review_browser(root, origin, project, action, worker, bi
     """Confirm one bound action via real browser before the separate worker runs."""
     async with browser(root, origin, "/action-review") as ui:
         await ui.fill("project", project)
-        await ui.fill("action", action)
         await ui.fill("worker", worker)
         await ui.fill("token", "reviewer")
+        await ui.click("browse")
+        await ui.wait("document.querySelectorAll('#inventory tbody tr').length===1", "visible action inventory")
+        listing=(await ui.response("/v1/action-review/projects/"+project+"/actions?limit=25",200)).json()
+        if len(listing["items"])!=1 or listing["items"][0]["action_id"]!=action or listing["items"][0]["status"]!="approval":
+            raise AssertionError("Wrong action inventory")
+        if set(listing["items"][0])!={"action_id","kind","status","created_at"} or listing["next_cursor"] is not None:
+            raise AssertionError("Action inventory disclosure")
+        await ui.wait("document.getElementById('next').disabled&&!document.getElementById('token').value&&"
+                      "!document.getElementById('inventory').textContent.includes('Synthetic fixture')", "metadata-only inventory")
+        await ui.evaluate("document.querySelector('#inventory tbody button').click()")
+        await ui.wait("document.getElementById('action').value==="+json.dumps(action)+"&&document.getElementById('preview').disabled",
+                      "selection does not authorize approval")
         await ui.click("inspect")
         await ui.wait("!document.getElementById('preview').disabled", "action inspected")
         path = "/v1/action-review/projects/"+project+"/actions/"+action

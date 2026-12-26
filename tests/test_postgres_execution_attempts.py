@@ -24,9 +24,13 @@ class AttemptFixture(AdmissionFixture):
         self.admitted=self.admit(self.ident)
         self.claim=self.service.claim(self.w,"p",self.ident,binding=self.admitted["binding"])
         self.clock=datetime.now(timezone.utc)+timedelta(seconds=1)
-        p=patch("platform_core.postgres_execution_attempts._clock",side_effect=lambda conn:self.clock)
-        p.start()
-        self.addCleanup(p.stop)
+        # The SQL-shaped fixture has no real database clock. Keep later
+        # claim/admission timestamps on the same manually advanced clock
+        # used by attempt validation, independent of CI wall-clock speed.
+        for p in (patch("platform_core.postgres_execution_attempts._clock",side_effect=lambda conn:self.clock),
+                  patch("platform_core.postgres_execution_admission._now",side_effect=lambda:self.clock.isoformat())):
+            p.start()
+            self.addCleanup(p.stop)
 
     def start(self,actor=None,cap="text.generate"):
         return self.attempts.start(actor or self.w,"p",self.ident,self.claim["claim_id"],cap)
@@ -40,6 +44,24 @@ class AttemptFixture(AdmissionFixture):
         return self.attempts.recover_expired(self.r,"p",self.ident,claim_id=self.claim["claim_id"],consent=True)
 
 class AttemptTests(AttemptFixture,unittest.TestCase):
+    def test_new_claim_uses_same_fixture_clock_even_if_wall_time_advances(self):
+        # Simulate a slow CI runner without sleeping. A later real wall clock
+        # must not leak into the frozen SQL-shaped execution fixture.
+        other=self.task("clock-regression")
+        admitted=self.admit(other)
+        with patch("platform_core.postgres_document_store.datetime",wraps=datetime) as wall:
+            wall.now.return_value=self.clock+timedelta(seconds=10)
+            claim=self.service.claim(self.w,"p",other,binding=admitted["binding"])
+        self.assertEqual(self.attempts.get(self.r,"p",other)["status"],"claimed")
+        claimed_at=self.f.db.execute(
+            "SELECT claimed_at FROM uai_persistence.execution_claims WHERE task_id=?",(other,)).fetchone()[0]
+        self.assertEqual(datetime.fromisoformat(claimed_at),self.clock)
+        # Real future timestamps still fail closed; never relax the guard.
+        self.f.db.execute("UPDATE uai_persistence.execution_claims SET claimed_at=? WHERE task_id=?",
+                          ((self.clock+timedelta(seconds=1)).isoformat(),other))
+        with self.assertRaisesRegex(IntegrityError,"ahead of database clock"):
+            self.attempts.get(self.r,"p",other)
+
     def test_opt_in_direct_claim_fence(self):
         guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
         other=self.task("direct-other")
