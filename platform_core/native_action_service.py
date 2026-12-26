@@ -141,7 +141,7 @@ def prepare(config,broker,*,worker):
     audit=_registered_store(config.audit_path) if worker else ContextStore(config.audit_path)
     registry=WorkloadRegistry(audit) if worker else None
     app=create_postgres_action_app(database,broker.handlers,broker.providers,config.bindings,config.verifier,
-                                   audit_store=audit,workloads=registry)
+                                   audit_store=audit,workloads=registry,browser_port=None if worker else config.port)
     # Include pinned connector drift in the periodic fail-closed check.
     original=deployment.verify_runtime
     def verify_runtime():

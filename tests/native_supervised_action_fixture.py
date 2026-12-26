@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from vault_live_fixture import temporary_vault
+from native_browser_fixture import enabled as browser_enabled, verify_action_review_browser
 from platform_core.context_store import ContextStore, Conflict
 from platform_core.postgres_persistence import PersistenceError
 from platform_core.native_action_service import load_config, load_broker_config, prepare
@@ -134,7 +135,12 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
                         test.assertIsNone(wbroker.providers["vault"]._session._grant)
                         await call(w,"POST",item+"/decision","worker",404,decision)
                         await call(h,"POST",item+"/decision","writer",404,decision)
-                        await call(h,"POST",item+"/decision","reviewer",200,decision)
+                        test.assertEqual((await w.get("/action-review",headers={"Authorization":"Bearer worker"})).status_code,404)
+                        if browser_enabled():
+                            await verify_action_review_browser(root,str(h.base_url).rstrip("/"),project,
+                                action["action_id"],worker.user_id,preview["approval_binding"])
+                        else:
+                            await call(h,"POST",item+"/decision","reviewer",200,decision)
                         await call(h,"POST",item+"/run","reviewer",404,run)
                         await call(w,"POST",item+"/run","reviewer",403,run)
                         result=await call(w,"POST",item+"/run","worker",200,run)
