@@ -211,6 +211,15 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
         async def recover(project_id:str,task_id:str,body:Recovery,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.execution.recover","task.read"),PostgresExecutionAttempts,
                               attempt_database,"recover_expired",project_id,task_id,claim_id=body.claim_id,consent=body.consent)
+        if browser_port is not None:
+            from .native_task_review import install_task_review
+
+            async def review_decision(project_id,task_id,body,authorization):
+                return await decision(project_id,task_id,Decision(approved=body.approved,
+                    expected_revision=body.expected_revision,binding=body.binding),authorization)
+
+            install_task_review(app,browser_port,list_tasks=list_tasks,get_task=get_task,
+                read_events=events,read_execution=execution,decide=review_decision)
     else:
         @app.post(task+"/admission/claim")
         async def claim(project_id:str,task_id:str,body:Claim,authorization:list[str]|None=Header(default=None)):
@@ -236,3 +245,4 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
                 except (ValueError,TypeError):
                     raise HTTPException(422,"Invalid task request") from None
     return app
+
