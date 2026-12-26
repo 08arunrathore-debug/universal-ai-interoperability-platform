@@ -494,7 +494,10 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"invalid journal failure blocker"):
             self.review_ack(run,"a"*64)
         self.verify.assert_not_called()
-        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+        with self.assertRaisesRegex(RuntimeError,"invalid journal failure blocker"):
+            self.journal.snapshot()
+        with sqlite3.connect(self.journal.path) as conn:
+            self.assertIsNone(conn.execute("SELECT acknowledged_at FROM workflow_runs WHERE run_id=?",(run,)).fetchone()[0])
 
     def test_guarded_generic_failure_requires_current_project_evidence(self):
         other=self.task("guarded-generic-failure")
@@ -567,5 +570,19 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
             self.review_ack(run,"a"*64)
         with self.assertRaisesRegex(RuntimeError,"invalid journal review receipt"):
             self.preflight()
+        self.verify.assert_not_called()
+        self.assertEqual(self.journal.path.read_bytes(),before)
+
+    def test_corrupt_terminal_counters_block_preflight_before_native_access(self):
+        run=self.record("completed")
+        with sqlite3.connect(self.journal.path) as conn:
+            counters=json.loads(conn.execute("SELECT counters FROM workflow_runs WHERE run_id=?",(run,)).fetchone()[0])
+            counters["steps_finished"]=0
+            conn.execute("UPDATE workflow_runs SET counters=? WHERE run_id=?",(json.dumps(counters),run))
+        before=self.journal.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,"invalid journal counters"):
+            self.preflight()
+        with self.assertRaisesRegex(RuntimeError,"invalid journal counters"):
+            self.reconcile(run)
         self.verify.assert_not_called()
         self.assertEqual(self.journal.path.read_bytes(),before)
