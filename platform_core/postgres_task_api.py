@@ -168,7 +168,7 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
                           "get",project_id,task_id)
 
     if browser_port is not None and service:
-        raise ValueError("FinOps dashboard requires the human listener")
+        raise ValueError("Task dashboards require the human listener")
 
     if not service:
         @app.get("/v1/projects/{project_id}/execution-usage")
@@ -220,6 +220,10 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
 
             install_task_review(app,browser_port,list_tasks=list_tasks,get_task=get_task,
                 read_events=events,read_execution=execution,decide=review_decision)
+            from .native_execution_review import install_execution_review
+            install_execution_review(app,browser_port,get_task=get_task,execution=execution,
+                admission_preview=admission_preview,admission_approve=admission_approve,
+                dispatch_preview=dispatch_preview,dispatch_approve=dispatch_approve)
     else:
         @app.post(task+"/admission/claim")
         async def claim(project_id:str,task_id:str,body:Claim,authorization:list[str]|None=Header(default=None)):

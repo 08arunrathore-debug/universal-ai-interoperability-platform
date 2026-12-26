@@ -475,3 +475,58 @@ async def verify_knowledge_workspace_browser(root, origin, project, namespace, p
         await ui.wait("!document.getElementById('token').value&&document.getElementById('detail').textContent===''&&"
                       "document.getElementById('review').textContent===''&&localStorage.length===0&&sessionStorage.length===0&&document.cookie===''",
                       "disconnect clears private review and credentials")
+
+
+async def verify_execution_review_browser(root, origin, project, task, worker, binding,
+                                          claim_after_admission, before_dispatch):
+    """Use one browser across both consents; only the separate worker callback claims."""
+    async with browser(root, origin, "/execution-review") as ui:
+        await ui.fill("project",project)
+        await ui.fill("task",task)
+        await ui.fill("worker",worker)
+        await ui.fill("token","reviewer")
+        await ui.click("inspect")
+        await ui.wait("!document.getElementById('admission-preview').disabled","approved intent inspection")
+        path="/v1/execution-review/projects/"+project+"/tasks/"+task
+        record=(await ui.response(path,200)).json()
+        if record["status"]!="approved" or record["task_id"]!=task:
+            raise AssertionError("Invalid execution review intent")
+        await ui.click("admission-preview")
+        await ui.wait("!document.getElementById('admission-consent').disabled&&document.getElementById('admission-approve').disabled",
+                      "exact admission preview")
+        data=(await ui.response(path+"/admission/preview",200)).json()
+        if data["binding"]!=binding or data["worker"]!=worker or data["remaining_tokens"]!="128":
+            raise AssertionError("Wrong admission binding or budget")
+        await ui.wait("document.getElementById('admission').textContent.includes("+json.dumps(binding)+")&&"
+                      "document.getElementById('admission').textContent.includes('<b>literal</b>')&&"
+                      "!document.querySelector('#admission b')","literal bound intent")
+        await ui.click("admission-consent")
+        await ui.click("admission-approve")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Admission recorded.')",
+                      "confirmed admission")
+        admitted=(await ui.response(path+"/admission/approve",200)).json()
+        if admitted["binding"]!=binding or admitted["dispatch_enabled"] is not False:
+            raise AssertionError("Admission improperly enabled dispatch")
+        claim=await claim_after_admission()
+        await ui.fill("claim",claim["claim_id"])
+        await ui.click("dispatch-preview")
+        await ui.wait("!document.getElementById('dispatch-consent').disabled&&document.getElementById('dispatch-approve').disabled",
+                      "exact dispatch review")
+        data=(await ui.response(path+"/dispatch/preview",200)).json()
+        if data["claim_id"]!=claim["claim_id"] or data["worker"]!=worker or "messages" in data:
+            raise AssertionError("Wrong dispatch claim or leaked prompt")
+        body=await before_dispatch(claim)
+        if body["dispatch_binding"]!=data["dispatch_binding"]:
+            raise AssertionError("Browser reviewed a different dispatch binding")
+        await ui.click("dispatch-consent")
+        await ui.click("dispatch-approve")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Dispatch consent recorded.')",
+                      "confirmed dispatch consent")
+        decision=(await ui.response(path+"/dispatch/approve",200)).json()
+        if decision["dispatch_binding"]!=body["dispatch_binding"] or decision["consented"] is not True:
+            raise AssertionError("Wrong dispatch consent")
+        await ui.click("disconnect")
+        await ui.wait("!document.getElementById('token').value&&document.getElementById('admission-result').textContent===''&&"
+                      "document.getElementById('dispatch-result').textContent===''&&localStorage.length===0&&sessionStorage.length===0&&document.cookie===''",
+                      "disconnect clears approval data")
+        return body
