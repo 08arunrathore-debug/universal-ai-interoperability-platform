@@ -176,7 +176,52 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
             test.assertNotIn("objective",listing["items"][0])
             await call(h,"GET",path+"/events",200)
             await call(h,"POST",path+"/execution/recover",409,{"claim_id":claim["claim_id"],"consent":True})
+            # Private A2A uses the same real runtime roles but cannot approve or dispatch.
+            from platform_core.postgres_a2a import create_postgres_a2a_app
+            a2a=create_postgres_a2a_app(targets[0],targets[2],NativeServiceBindings(mappings),
+                verifier,audit_store=audit,workloads=registry,project_id=project,agent_id="agent",
+                capabilities=["text.generate"],public_url="https://a2a.example/a2a",max_tokens=32)
+            async def a2a_tls(scope,receive,send):
+                await a2a({**scope,"uaip.verified_peer":peer},receive,send)
             claims["sub"]="worker"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=a2a_tls),
+                    base_url="https://a2a.example") as a, httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=a2a),base_url="https://a2a.example") as raw:
+                async def rpc(method,params,expected=200,client=a):
+                    reply=await client.post("/a2a",headers=headers,json={
+                        "jsonrpc":"2.0","id":1,"method":method,"params":params})
+                    test.assertEqual(reply.status_code,expected,reply.text)
+                    test.assertEqual(reply.headers.get("cache-control"),"no-store")
+                    return reply.json()
+                card=await a.get("/.well-known/agent-card.json")
+                test.assertEqual(card.status_code,200)
+                test.assertEqual(card.json()["protocolVersion"],"0.3.0")
+                test.assertFalse(card.json()["capabilities"]["streaming"])
+                known={"id":task["task_id"]}
+                await rpc("tasks/get",known,401,raw)
+                claims["sub"]="reviewer"
+                await rpc("tasks/get",known,403)
+                claims["sub"]="worker"
+                completed=(await rpc("tasks/get",known))["result"]
+                test.assertEqual(completed["status"]["state"],"completed")
+                test.assertEqual(completed["artifacts"][0]["parts"][0]["text"],"Synthetic task result")
+                test.assertEqual((await rpc("tasks/cancel",known))["error"]["code"],-32002)
+                sent={"message":{"kind":"message","role":"user","messageId":"native-a2a-fixture",
+                       "parts":[{"kind":"text","text":"A2A pending approval"}]}}
+                claims["scope"]="platform.access task.read"
+                await rpc("message/send",sent,403)
+                claims["scope"]=scopes
+                pending=(await rpc("message/send",sent))["result"]
+                test.assertEqual(pending["status"]["state"],"input-required")
+                test.assertEqual((await rpc("message/send",sent))["result"],pending)
+                changed={**sent["message"],"parts":[{"kind":"text","text":"Different objective"}]}
+                test.assertEqual((await rpc("message/send",{"message":changed}))["error"]["code"],-32602)
+                test.assertEqual((await rpc("tasks/get",{"id":"unknown-task"}))["error"]["code"],-32001)
+                test.assertEqual((await rpc("message/stream",sent))["error"]["code"],-32601)
+                cancelled=(await rpc("tasks/cancel",{"id":pending["id"]}))["result"]
+                test.assertEqual(cancelled["status"]["state"],"canceled")
+                test.assertEqual((await rpc("message/send",sent))["result"],cancelled)
+                test.assertEqual(local.calls,1)
             registry.set_enabled("e"*64,False)
             await call(w,"GET",path,401)
     # Add the first native dependency acceptance only on the disposable v18

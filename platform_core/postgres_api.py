@@ -76,11 +76,11 @@ class _HumanDatabase(PostgresDatabase):
             yield conn
 
 
-def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=None):
+def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=None,max_body_bytes=2*1024*1024):
     """Internal shared HTTP controls; factories choose the fixed subject type."""
     app=FastAPI(title="Native PostgreSQL context API prototype",docs_url=None,redoc_url=None,openapi_url=None)
     app.add_middleware(TelemetryMiddleware)
-    app.add_middleware(BodyLimitMiddleware,max_body_bytes=2*1024*1024)
+    app.add_middleware(BodyLimitMiddleware,max_body_bytes=max_body_bytes)
     if workloads is not None:
         from .workload_identity import WorkloadMiddleware
         app.add_middleware(WorkloadMiddleware,registry=workloads)
