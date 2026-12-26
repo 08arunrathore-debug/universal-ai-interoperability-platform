@@ -15,6 +15,7 @@ from platform_core.postgres_deployment_registry import DeploymentAdmin
 from platform_core.postgres_execution_admission import (
     ExecutionBudgetAdmin, PostgresExecutionAdmission, ProjectClaimFenceConflict, project_claim_pending)
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
+from platform_core.postgres_worker_recovery import PostgresWorkerRecovery
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
@@ -412,9 +413,60 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertEqual(snapshot(),direct_before)
     before=direct_before
 
-    quarantine(third_id,independent["claim"]["claim_id"])
+    # Recover claims across both independently assigned workers in one
+    # reviewed native transaction. Race two cooperating operator processes
+    # after their genuine serializable inventory reads; only one may commit.
+    recovery=PostgresWorkerRecovery(roles["attempt"])
+    workers=[worker.user_id,other.user_id]
+    deadline=time.monotonic()+15
+    while True:
+        recovery_preview=recovery.preview(reviewer,project,workers)
+        if recovery_preview["expired_count"]==2:
+            break
+        test.assertLess(time.monotonic(),deadline,"fixture claims did not expire")
+        time.sleep(0.05)
+    test.assertCountEqual([(row["task_id"],row["claim_id"]) for row in recovery_preview["claims"]],
+        [(winner,claim["claim_id"]),(third_id,independent["claim"]["claim_id"])])
+    with test.assertRaises(ProjectClaimFenceConflict):
+        scheduler().worker_step(worker,project,pins[loser]["workflow_id"],
+            expected_digest=pins[loser]["content_hash"])
+    recovery_gate=Barrier(2,timeout=20)
 
-    quarantine(winner,claim["claim_id"])
+    class RacingRecovery(PostgresWorkerRecovery):
+        def _observe(self,conn,*args):
+            result=super()._observe(conn,*args)
+            test.assertEqual(conn.execute("SELECT pg_catalog.current_setting('transaction_isolation')").fetchone(),
+                             ("serializable",))
+            recovery_gate.wait()
+            return result
+
+    def recover_batch():
+        try:
+            result=RacingRecovery(roles["attempt"]).quarantine(reviewer,project,workers,
+                expected_review_digest=recovery_preview["review_digest"],consent=True)
+        except Conflict:
+            return "conflict",None
+        return "committed",result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures=[pool.submit(recover_batch) for _ in range(2)]
+        recovered=[future.result(timeout=60) for future in futures]
+    test.assertCountEqual([state for state,_ in recovered],["committed","conflict"])
+    report=next(result for state,result in recovered if state=="committed")
+    test.assertEqual((report["quarantined_count"],report["remaining_count"]),(2,0))
+    test.assertFalse(report["dispatch_enabled"])
+    recovered_state=snapshot()
+    test.assertCountEqual(recovered_state["outcomes"],[(winner,"unknown"),(third_id,"unknown")])
+    test.assertEqual(recovered_state["claims"],direct_before["claims"])
+    test.assertEqual(recovered_state["admissions"],direct_before["admissions"])
+    test.assertCountEqual(recovered_state["audit"],direct_before["audit"]+[
+        ("execution.attempt.unknown",winner,reviewer.user_id),
+        ("execution.attempt.unknown",third_id,reviewer.user_id)])
+    assert_no_dispatch(recovered_state)
+    with test.assertRaises(Conflict):
+        recovery.quarantine(reviewer,project,workers,
+            expected_review_digest=recovery_preview["review_digest"],consent=True)
+    test.assertEqual(snapshot(),recovered_state)
     inspected=scheduler().worker_step(worker,project,pins[winner]["workflow_id"],
         expected_digest=pins[winner]["content_hash"])
     test.assertEqual(inspected["state"],"inspection_required")
