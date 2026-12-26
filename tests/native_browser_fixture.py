@@ -374,3 +374,46 @@ async def verify_task_review_browser(root, origin, project, task, objective, con
         await ui.click("load")
         await ui.wait("document.getElementById('message').textContent.includes('Supply a token')",
                       "disconnect clears task token")
+
+
+async def verify_action_review_browser(root, origin, project, action, worker, binding):
+    """Confirm one bound action via real browser before the separate worker runs."""
+    async with browser(root, origin, "/action-review") as ui:
+        await ui.fill("project", project)
+        await ui.fill("action", action)
+        await ui.fill("worker", worker)
+        await ui.fill("token", "reviewer")
+        await ui.click("inspect")
+        await ui.wait("!document.getElementById('preview').disabled", "action inspected")
+        path = "/v1/action-review/projects/"+project+"/actions/"+action
+        record = (await ui.response(path, 200)).json()
+        if record["status"] != "approval" or record["action_id"] != action:
+            raise AssertionError("Wrong action inspected")
+        await ui.click("preview")
+        await ui.wait("!document.getElementById('choice').disabled", "exact action assignment")
+        preview = (await ui.response(path+"/preview", 200)).json()
+        if preview["approval_binding"] != binding or preview["worker"] != worker:
+            raise AssertionError("Wrong action approval binding")
+        await ui.wait("document.getElementById('review').textContent.includes("+json.dumps(binding)+")&&"
+                      "document.getElementById('review').textContent.includes('Synthetic fixture')&&"
+                      "document.getElementById('apply').disabled", "displayed bound payload")
+        await ui.fill("choice", "reject")
+        await ui.click("consent")
+        await ui.fill("choice", "approve")
+        await ui.wait("document.getElementById('apply').disabled&&!document.getElementById('consent').checked",
+                      "decision change clears consent")
+        await ui.click("consent")
+        await ui.click("apply")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Decision recorded: approved')",
+                      "confirmed action decision")
+        result = (await ui.response(path+"/decision", 200)).json()
+        if result != {"approval_binding": binding, "approved": True}:
+            raise AssertionError("Wrong action decision")
+        await ui.wait("document.getElementById('review').textContent===''&&"
+                      "document.getElementById('apply').disabled&&!document.getElementById('token').value&&"
+                      "localStorage.length===0&&sessionStorage.length===0&&document.cookie===''",
+                      "review cleared and token in memory only")
+        await ui.click("disconnect")
+        await ui.click("inspect")
+        await ui.wait("document.getElementById('message').textContent.includes('Supply a human')",
+                      "disconnect clears token")

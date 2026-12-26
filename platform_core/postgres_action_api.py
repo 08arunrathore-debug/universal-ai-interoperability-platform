@@ -50,7 +50,7 @@ class Reconcile(Recovery):
     evidence:str
 
 
-def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,audit_store,workloads=None):
+def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,audit_store,workloads=None,browser_port=None):
     """Operator-only configuration; use a verified CredentialActionRuntimeRole.
 
     Both listeners can read and submit, only humans review and reconcile, and
@@ -67,6 +67,8 @@ def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,a
     # PostgreSQL or fetching credentials. Each request gets its own actor guard.
     configured=PostgresBrokeredActions(database,handlers,providers)
     service=workloads is not None
+    if service and browser_port is not None:
+        raise ValueError("action review is human-only")
     guard=_ServiceDatabase if service else _HumanDatabase
     app,principal_for,invoke=_native_http_base(bindings,verifier,audit_store,
                                                database_type=guard,workloads=workloads)
@@ -125,6 +127,9 @@ def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,a
         async def reconcile(project_id:str,action_id:str,body:Reconcile,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("action.manage","action.read"),"reconcile",
                 project_id,action_id,finding=body.finding,evidence=body.evidence,consent=body.consent)
+        if browser_port is not None:
+            from .native_action_review import install_action_review
+            install_action_review(app,browser_port,get_action=get_action,preview=preview,decide=decide)
     else:
         @app.post(action+"/run")
         async def run(project_id:str,action_id:str,body:Run,authorization:list[str]|None=Header(default=None)):
