@@ -147,7 +147,7 @@ def _native_http_base(bindings,verifier,audit_store,*,database_type,workloads=No
 
 
 def create_postgres_app(context_database,document_database,bindings,verifier,*,audit_store,knowledge_database=None,promotion_database=None,
-                        semantic_database=None,embedder=None,organization_database=None):
+                        semantic_database=None,embedder=None,organization_database=None,browser_port=None):
     """Opt-in HTTP subset; explicit SQLite store is security-event metadata only.
 
     The operator must verify both native targets/role profiles and use the
@@ -161,6 +161,8 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
             or type(bindings) is not NativeHumanBindings or not isinstance(verifier,TokenVerifier)
             or not isinstance(audit_store,ContextStore)):
         raise ValueError("explicit native role targets, bindings, verifier and security audit store required")
+    if browser_port is not None and (knowledge_database is None or promotion_database is None):
+        raise ValueError("knowledge workspace requires both native knowledge roles")
     # Enable the knowledge slice only with both dedicated roles. No implicit fallback.
     if knowledge_database is not None or promotion_database is not None:
         targets=(context_database,document_database,knowledge_database,promotion_database)
@@ -306,6 +308,6 @@ def create_postgres_app(context_database,document_database,bindings,verifier,*,a
         register_organization_routes(app,principal_for,invoke,organization_database)
     if knowledge_database is not None:
         from .postgres_knowledge_api import register_native_knowledge_routes
-        register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database)
+        register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,browser_port=browser_port)
 
     return app

@@ -48,6 +48,20 @@ class ContentServiceTests(unittest.TestCase):
             with self.assertRaises(DeploymentError):
                 build_deployment(config)
 
+    def test_explicit_knowledge_workspace_role_pair(self):
+        for name in ("knowledge","promotion"):
+            self.obj["roles"][name]={"role":name+"_role","password_file":str(self.file(name+"-pass","fixture"))}
+            if name=="knowledge":
+                with self.assertRaises(DeploymentError):
+                    self.load()
+        config=self.load()
+        with patch.dict(os.environ,{},clear=True):
+            deployment=build_deployment(config)
+        self.assertEqual(set(deployment.databases),{"context","document","knowledge","promotion"})
+        self.obj["roles"]["promotion"]["role"]="knowledge_role"
+        with self.assertRaises(DeploymentError):
+            self.load()
+
     def test_invalid_configuration_and_paths(self):
         for key,value in (("port",80),("monitor_interval",True),("host","a,b"),
                 ("issuer","http://issuer.example"),("audit_path",str(self.root/"key"))):
@@ -100,3 +114,4 @@ class ContentServiceTests(unittest.TestCase):
             self.obj["recovery_activation"]=invalid
             with self.assertRaises(DeploymentError):
                 self.load()
+

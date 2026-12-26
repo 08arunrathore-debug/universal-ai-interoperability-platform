@@ -1724,6 +1724,9 @@ class RealPostgresTests(unittest.TestCase):
         import time
         from pathlib import Path
         import httpx
+        import uvicorn
+        from native_mcp_tls_fixture import _certificates, _listener, _serve
+        from native_browser_fixture import enabled as browser_enabled, verify_knowledge_workspace_browser
         from platform_core.context_store import ContextStore, Principal
         from platform_core.postgres_api import NativeHumanBindings, create_postgres_app
         from platform_core.postgres_knowledge_authorization import KnowledgeNamespaceAdmin
@@ -1757,10 +1760,11 @@ class RealPostgresTests(unittest.TestCase):
             transport=httpx.MockTransport(lambda request:httpx.Response(200,stream=Stream())))
         bindings=NativeHumanBindings({(issuer,"writer-sub"):writer,(issuer,"reviewer-sub"):reviewer,
             (issuer,"service-sub"):service,(issuer,"worker-sub"):worker,(issuer,"other-sub"):other})
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _listener() as listener:
             audit=ContextStore(Path(tmp)/"audit.sqlite")
             app=create_postgres_app(roles["context"],roles["document"],bindings,verifier,audit_store=audit,
-                                    knowledge_database=roles["knowledge"],promotion_database=roles["promotion"])
+                                    knowledge_database=roles["knowledge"],promotion_database=roles["promotion"],
+                                    browser_port=listener.getsockname()[1])
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                          base_url="https://native.example") as client:
                 root="/v1/projects/p/knowledge"
@@ -1802,7 +1806,17 @@ class RealPostgresTests(unittest.TestCase):
                 review=await call("GET","/shared/promotions/"+pid,200)
                 self.assertEqual(review["content"],"Reviewed private source")
                 decision={"approved":True,"expected_revision":1,"binding_hash":review["binding_hash"]}
-                await call("POST","/shared/promotions/"+pid+"/decision",200,decision)
+                if browser_enabled():
+                    _certificates(Path(tmp))
+                    origin=f"https://127.0.0.1:{listener.getsockname()[1]}"
+                    config=uvicorn.Config(app,host="127.0.0.1",port=listener.getsockname()[1],
+                        http="h11",proxy_headers=False,access_log=False,log_level="warning",
+                        ssl_certfile=str(Path(tmp)/"server.pem"),ssl_keyfile=str(Path(tmp)/"server.key"))
+                    async with _serve(config,listener):
+                        await verify_knowledge_workspace_browser(Path(tmp),origin,"p","shared",pid,
+                            review["binding_hash"],kid)
+                else:
+                    await call("POST","/shared/promotions/"+pid+"/decision",200,decision)
                 claims["sub"]="writer-sub"
                 self.assertEqual((await call("GET","/shared/items/"+pid,200))["content"],"Reviewed private source")
                 browse=await call("GET","/shared/items",200)

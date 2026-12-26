@@ -155,7 +155,9 @@ def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,out
         else:
             profiles=("outbox",) if outbox else (("broker",) if action else (
                 ("intent","execution","attempt","dispatch") if task else (
-                ("knowledge","promotion","ingest") if workload else ("context","document"))))
+                ("knowledge","promotion","ingest") if workload else (("context","document","knowledge","promotion")
+                        if type(roles) is dict and set(roles)=={"context","document","knowledge","promotion"}
+                        else ("context","document")))))
         if type(roles) is not dict or set(roles)!=set(profiles):
             raise ValueError("fixed service role inventory required")
         specs=[]
@@ -235,14 +237,18 @@ def prepare(config):
     """Construct only the fixed native human content API with guarded roles."""
     if (type(config) is not ServiceConfig or config.client_ca is not None
             or type(config.bindings) is not NativeHumanBindings
-            or {item[0] for item in config.roles}!={"context","document"}):
+            or {item[0] for item in config.roles} not in ({"context","document"},{"context","document","knowledge","promotion"})):
         raise DeploymentError("fixed human content configuration required")
     deployment=build_deployment(config)
     deployment.verify_runtime()
     _check_server_certificate(config)
     audit=ContextStore(config.audit_path)
+    knowledge = {item[0] for item in config.roles} == {"context","document","knowledge","promotion"}
+    options = ({"knowledge_database":deployment.runtime_database("knowledge"),
+                "promotion_database":deployment.runtime_database("promotion"),"browser_port":config.port}
+               if knowledge else {})
     app=create_postgres_app(deployment.runtime_database("context"),deployment.runtime_database("document"),
-        config.bindings,config.verifier,audit_store=audit)
+        config.bindings,config.verifier,audit_store=audit,**options)
     guard_native_listener(app,deployment,monitor_interval=config.monitor_interval)
     server=uvicorn.Config(app,host="127.0.0.1",port=config.port,http="h11",lifespan="on",
         proxy_headers=False,access_log=False,log_level="warning",workers=1,
