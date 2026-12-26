@@ -195,7 +195,6 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     if workflow_fixture is not None:
                         from native_v19_workflow_service_fixture import (
                             create_v19_workflow_service,run_v19_workflow_service,verify_recovered_workflow_denials,
-                            verify_recovered_workflow_launcher,
                         )
                         raw_roles,deployment=workflow_fixture
                         workflow_service,pin=create_v19_workflow_service(test,database,raw_roles,deployment,
@@ -242,6 +241,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     await call(w,"POST",item+"/dispatch/run","worker",409,body)
                     test.assertEqual(local.calls,1)
                 if workflow_service is not None:
+                    from native_v19_workflow_service_fixture import verify_recovered_workflow_launcher
                     await verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,recovery_activation)
                     test.assertEqual(local.calls,1)
                 usage=await call(h,"GET",usage_path,"reviewer",200)
