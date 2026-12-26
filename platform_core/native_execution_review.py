@@ -47,7 +47,8 @@ _HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Execution review</title>
 <link rel="stylesheet" href="/execution-review-assets/review.css"><script src="/execution-review-assets/review.js" defer></script>
 </head><body><main><header><h1>Execution admission and dispatch review</h1>
-<p>Review a known task after intent approval. Neither consent starts inference; the assigned workload must claim and run separately.</p></header>
+<p>Review a known task after intent approval. Neither consent starts inference; the assigned workload must claim and run separately.</p>
+<p><a href="/worker-recovery">Separate worker recovery console</a></p></header>
 <section><form id="inspect-form"><label for="token">Human task-service token</label><input id="token" type="password" autocomplete="off" maxlength="4096">
 <label for="project">Project ID</label><input id="project" required maxlength="128" autocomplete="off">
 <label for="task">Task ID</label><input id="task" required maxlength="128" autocomplete="off">

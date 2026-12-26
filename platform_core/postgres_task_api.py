@@ -224,6 +224,18 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
             install_execution_review(app,browser_port,get_task=get_task,execution=execution,
                 admission_preview=admission_preview,admission_approve=admission_approve,
                 dispatch_preview=dispatch_preview,dispatch_approve=dispatch_approve)
+            from .native_worker_recovery_console import install_worker_recovery_console
+            from .postgres_worker_recovery import PostgresWorkerRecovery
+
+            async def recovery_preview(authorization,project,workers):
+                return await call(authorization,("task.execution.recover","task.read"),PostgresWorkerRecovery,
+                                  attempt_database,"preview",project,workers)
+
+            async def recovery_quarantine(authorization,project,workers,**kwargs):
+                return await call(authorization,("task.execution.recover","task.read"),PostgresWorkerRecovery,
+                                  attempt_database,"quarantine",project,workers,**kwargs)
+
+            install_worker_recovery_console(app,browser_port,preview=recovery_preview,quarantine=recovery_quarantine)
     else:
         @app.post(task+"/admission/claim")
         async def claim(project_id:str,task_id:str,body:Claim,authorization:list[str]|None=Header(default=None)):

@@ -125,3 +125,68 @@ class ExecutionReviewTests(AttemptFixture, unittest.IsolatedAsyncioTestCase):
         await self.call("POST",self.root+pending+"/admission/preview",409,{"worker":"worker"})
         self.claims["scope"]="platform.access task.read"
         await self.call("POST",path+"/admission/preview",403,{"worker":"worker"})
+
+    async def test_worker_recovery_review_and_atomic_quarantine(self):
+        from datetime import timedelta
+        self.claims["scope"]=self.scopes+" task.execution.recover"
+        other=self.task("recovery-other")
+        preview=self.service.preview(self.r,"p",other,"worker2")
+        admitted=self.service.approve(self.r,"p",other,"worker2",binding=preview["binding"],consent=True)
+        other_claim=self.service.claim(self.w2,"p",other,binding=admitted["binding"])
+        root="/v1/worker-recovery/"
+        cohort={"project":"p","workers":["worker","worker2"]}
+        for asset in ("/worker-recovery","/worker-recovery-assets/console.js","/worker-recovery-assets/console.css"):
+            response=await self.call("GET",asset,200,headers={})
+            self.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+        await self.call("POST",root+"preview",403,cohort,self.auth)
+        await self.call("POST",root+"preview",403,cohort,self.origin|{"Host":"evil.example"})
+        await self.call("POST",root+"preview",403,cohort,self.origin|{"Sec-Fetch-Site":"cross-site"})
+        await self.call("POST",root+"preview",401,cohort,{"Origin":"https://127.0.0.1:8770"})
+        await self.call("POST",root+"preview",404,cohort|{"project":"absent"})
+        for change in ({"workers":[]},{"workers":["worker"]*33},{"workers":["worker","worker"]},
+                       {"workers":[3]},{"workers":["a\n"]},{"extra":True}):
+            await self.call("POST",root+"preview",422,cohort|change)
+        self.claims["scope"]=self.scopes
+        await self.call("POST",root+"preview",403,cohort)
+        self.claims["scope"]=self.scopes+" task.execution.recover"
+        fresh=(await self.call("POST",root+"preview",200,cohort)).json()
+        self.assertEqual(fresh["project"],"p")
+        self.assertEqual(fresh["expired_count"],0)
+        self.assertCountEqual([x["claim_id"] for x in fresh["claims"]],
+                              [self.claim["claim_id"],other_claim["claim_id"]])
+        self.assertFalse(fresh["dispatch_enabled"])
+        self.assertNotIn("action_binding",str(fresh))
+        self.assertNotIn("objective",str(fresh))
+        body=cohort|{"expected_review_digest":fresh["review_digest"],"consent":True}
+        await self.call("POST",root+"quarantine",409,body)
+        self.clock+=timedelta(seconds=90)
+        await self.call("POST",root+"quarantine",409,body)
+        expired=(await self.call("POST",root+"preview",200,cohort)).json()
+        self.assertEqual(expired["expired_count"],2)
+        body=cohort|{"expected_review_digest":expired["review_digest"],"consent":True}
+        for change in ({"consent":False},{"consent":"true"},{"expected_review_digest":"bad"},{"extra":1}):
+            await self.call("POST",root+"quarantine",422,body|change)
+        await self.call("POST",root+"quarantine",409,body|{"workers":["worker"]})
+        self.claims["sub"]="writer"
+        await self.call("POST",root+"quarantine",409,body)
+        self.claims["sub"]="reviewer"
+        self.f.db.execute("INSERT INTO uai_persistence.principal_suspensions VALUES (?,?)",
+                          (self.r.tenant_id,self.r.user_id))
+        await self.call("POST",root+"preview",404,cohort)
+        await self.call("POST",root+"quarantine",404,body)
+        self.f.db.execute("DELETE FROM uai_persistence.principal_suspensions")
+        self.f.db.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','task',?,3)",(other,))
+        await self.call("POST",root+"preview",404,cohort)
+        await self.call("POST",root+"quarantine",404,body)
+        self.f.db.execute("DELETE FROM uai_persistence.document_labels WHERE resource_id=?",(other,))
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_outcomes").fetchone()[0],0)
+        result=(await self.call("POST",root+"quarantine",200,body)).json()
+        self.assertEqual(result["quarantined_count"],2)
+        self.assertFalse(result["dispatch_enabled"])
+        await self.call("POST",root+"quarantine",409,body)
+        self.assertEqual((await self.call("POST",root+"preview",200,cohort)).json()["claims"],[])
+        self.assertCountEqual(self.f.db.execute("SELECT status FROM uai_persistence.execution_outcomes").fetchall(),
+                              [("unknown",),("unknown",)])
+        self.assertEqual(self.f.db.execute("SELECT SUM(tokens) FROM uai_persistence.execution_admissions").fetchone()[0],512)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)
+        await self.call("POST",root+"dispatch",404,cohort)
