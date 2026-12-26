@@ -115,3 +115,30 @@ class ContentServiceTests(unittest.TestCase):
             with self.assertRaises(DeploymentError):
                 self.load()
 
+
+    def test_operations_opt_in_is_management_only(self):
+        from platform_core.native_management_dashboard_service import load_config as management_config
+        from platform_core.context_store import Principal
+        self.obj["roles"]={"management-dashboard":{"role":"dashboard_role",
+            "password_file":str(self.root/"context-pass")}}
+        path=self.file("snapshot","{}")
+        self.obj["monitor_snapshot"]=str(path)
+        self.obj["monitor_operators"]=["subject"]
+        def load():
+            return management_config(self.file("config",json.dumps(self.obj)))
+        config=load()
+        self.assertEqual(config.monitor_snapshot,path)
+        self.assertEqual(config.monitor_operators,frozenset((Principal("tenant","user"),)))
+        for invalid in ([],["unmapped"],["subject","subject"],"subject"):
+            self.obj["monitor_operators"]=invalid
+            with self.assertRaises(DeploymentError):
+                load()
+        self.obj["monitor_operators"]=["subject"]
+        self.obj["monitor_snapshot"]=str(self.root/"audit")
+        with self.assertRaises(DeploymentError):
+            load()
+        self.obj["monitor_snapshot"]=str(path)
+        self.obj["roles"]={"context":{"role":"context_role","password_file":str(self.root/"context-pass")},
+                           "document":{"role":"document_role","password_file":str(self.root/"document-pass")}}
+        with self.assertRaises(DeploymentError):
+            self.load()
