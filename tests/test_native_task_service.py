@@ -134,3 +134,37 @@ class TaskServiceTests(unittest.TestCase):
                 for name in ("knowledge","promotion","ingest")}
         with self.assertRaises(DeploymentError):
             workload_config(self.config())
+
+
+    def test_a2a_fixed_two_roles_and_tls_listener(self):
+        import ssl
+        from platform_core.native_a2a_service import load_config as a2a_config, prepare as a2a_prepare
+        self.obj["client_ca"]=self.file("client-ca")
+        self.obj["audience"]="https://127.0.0.1:8770/a2a"
+        with self.assertRaises(DeploymentError):
+            a2a_config(self.config())
+        self.obj["roles"]={name:self.obj["roles"][name] for name in ("intent","attempt")}
+        config=a2a_config(self.config())
+        self.assertIs(type(config.bindings),NativeServiceBindings)
+        self.assertEqual({row[0] for row in config.roles},{"intent","attempt"})
+        with self.assertRaises(DeploymentError):
+            load_config(self.config(),worker=True)
+        self.obj["audience"]="incorrect"
+        with self.assertRaises(DeploymentError):
+            a2a_config(self.config())
+        with patch("platform_core.native_a2a_service.uvicorn.__version__","0.55.0"), \
+                patch("platform_core.native_a2a_service.build_deployment") as deployment, \
+                patch("platform_core.native_a2a_service._check_server_certificate"), \
+                patch("platform_core.native_a2a_service._registered_store"), \
+                patch("platform_core.native_a2a_service.WorkloadRegistry"), \
+                patch("platform_core.native_a2a_service.create_postgres_a2a_app") as factory, \
+                patch("platform_core.native_a2a_service.guard_native_listener") as guard, \
+                patch("platform_core.native_a2a_service.uvicorn.Config") as server:
+            server.return_value.ssl=MagicMock()
+            a2a_prepare(config,project_id="p",agent_id="agent",capabilities=["text.generate"])
+            self.assertEqual(factory.call_args.kwargs["public_url"],"https://127.0.0.1:8770/a2a")
+            self.assertEqual(server.call_args.kwargs["ssl_cert_reqs"],ssl.CERT_REQUIRED)
+            self.assertFalse(server.call_args.kwargs["proxy_headers"])
+            self.assertEqual(server.return_value.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
+            deployment.return_value.verify_runtime.assert_called_once()
+            guard.assert_called_once()

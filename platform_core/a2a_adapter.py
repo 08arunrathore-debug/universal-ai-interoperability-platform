@@ -42,12 +42,7 @@ def _task(record):
     return result
 
 
-def create_a2a_app(resource_app, *, project_id, agent_id, capabilities, public_url):
-    """Trusted operator configuration; mount separately at its canonical origin.
-
-    The URL must end in /a2a. Loopback HTTP is accepted only for local tests.
-    It is advertised, never fetched. Clients cannot choose an upstream URL.
-    """
+def _endpoint(project_id, agent_id, capabilities, public_url):
     _identifier(project_id, 'project_id'); _identifier(agent_id, 'agent_id')
     capabilities = _capabilities(capabilities)
     if not isinstance(public_url,str) or len(public_url)>2048 or any(ord(c)<33 or ord(c)>126 for c in public_url):
@@ -63,6 +58,16 @@ def create_a2a_app(resource_app, *, project_id, agent_id, capabilities, public_u
             or parsed.query or parsed.fragment or parsed.path != '/a2a'
             or (parsed.scheme == 'http' and parsed.hostname not in ('127.0.0.1','::1'))):
         raise ValueError('canonical HTTPS /a2a URL or literal loopback test URL required')
+    return capabilities
+
+
+def create_a2a_app(resource_app, *, project_id, agent_id, capabilities, public_url):
+    """Trusted operator configuration; mount separately at its canonical origin.
+
+    The URL must end in /a2a. Loopback HTTP is accepted only for local tests.
+    It is advertised, never fetched. Clients cannot choose an upstream URL.
+    """
+    capabilities = _endpoint(project_id, agent_id, capabilities, public_url)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimitMiddleware, max_body_bytes=65536)
     prefix = '/v1/projects/' + quote(project_id, safe='') + '/tasks'
