@@ -417,3 +417,61 @@ async def verify_action_review_browser(root, origin, project, action, worker, bi
         await ui.click("inspect")
         await ui.wait("document.getElementById('message').textContent.includes('Supply a human')",
                       "disconnect clears token")
+
+
+async def verify_knowledge_workspace_browser(root, origin, project, namespace, promotion, binding, knowledge):
+    """Inspect a pinned item and approve a promotion through the actual DOM."""
+    async with browser(root, origin, "/knowledge-workspace") as ui:
+        await ui.fill("project", project)
+        await ui.fill("token", "fixture-access")
+        await ui.click("load")
+        await ui.wait("!document.getElementById('namespace').disabled&&document.getElementById('namespace').options.length===2",
+                      "authorized namespace inventory")
+        path="/v1/knowledge-workspace/projects/"+project+"/knowledge"
+        namespaces=(await ui.response(path,200)).json()
+        if [x["namespace_id"] for x in namespaces["items"]]!=[namespace]:
+            raise AssertionError("Unexpected visible namespaces")
+        await ui.fill("namespace", namespace)
+        await ui.fill("query", "HTTP knowledge fixture")
+        await ui.click("browse")
+        await ui.wait("document.querySelector('#items button')!==null&&!document.getElementById('browse').disabled",
+                      "knowledge search")
+        ns=path+"/"+namespace
+        page=(await ui.response(ns+"/search",200)).json()
+        if knowledge not in [x["knowledge_id"] for x in page["items"]]:
+            raise AssertionError("Missing knowledge item")
+        await ui.evaluate("Array.from(document.querySelectorAll('#items button')).find(b=>b.textContent.includes('HTTP knowledge fixture')).click()")
+        await ui.wait("document.getElementById('detail').textContent.includes('second revision')&&!document.getElementById('history').disabled",
+                      "exact knowledge revision")
+        await ui.response(ns+"/items/"+knowledge+"?version=2",200)
+        await ui.click("history")
+        await ui.wait("document.querySelectorAll('#versions button').length===2", "revision history")
+        await ui.response(ns+"/items/"+knowledge+"/history?limit=20&after=0",200)
+        await ui.click("queue")
+        await ui.wait("document.querySelector('#promotions button')!==null&&!document.getElementById('queue').disabled",
+                      "pending promotion queue")
+        listing=(await ui.response(ns+"/promotions?limit=20",200)).json()
+        if promotion not in [x["promotion_id"] for x in listing["items"]] or any("content" in x for x in listing["items"]):
+            raise AssertionError("Invalid promotion metadata queue")
+        await ui.evaluate("Array.from(document.querySelectorAll('#promotions button')).find(b=>b.textContent.includes("+json.dumps(promotion)+")).click()")
+        await ui.wait("!document.getElementById('decision').disabled&&document.getElementById('review').textContent.includes('Reviewed private source')",
+                      "exact private source review")
+        review=(await ui.response(ns+"/promotions/"+promotion,200)).json()
+        if review["binding_hash"]!=binding:
+            raise AssertionError("Wrong promotion binding")
+        await ui.fill("decision","reject")
+        await ui.click("decision-consent")
+        await ui.fill("decision","approve")
+        await ui.wait("document.getElementById('confirm').disabled&&!document.getElementById('decision-consent').checked",
+                      "decision change clears consent")
+        await ui.click("decision-consent")
+        await ui.click("confirm")
+        await ui.wait("document.getElementById('message').textContent.startsWith('Decision recorded: approved')",
+                      "promotion confirmed")
+        result=(await ui.response(ns+"/promotions/"+promotion+"/decision",200)).json()
+        if result["status"]!="approved" or result["revision"]!=2:
+            raise AssertionError("Wrong promotion decision")
+        await ui.click("disconnect")
+        await ui.wait("!document.getElementById('token').value&&document.getElementById('detail').textContent===''&&"
+                      "document.getElementById('review').textContent===''&&localStorage.length===0&&sessionStorage.length===0&&document.cookie===''",
+                      "disconnect clears private review and credentials")

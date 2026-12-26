@@ -14,7 +14,9 @@ from .postgres_knowledge_store import PostgresKnowledgeStore
 from .postgres_knowledge_promotion import PostgresKnowledgePromotion
 
 
-def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,*,service=False,ingestion_database=None):
+def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database,promotion_database,*,service=False,ingestion_database=None,browser_port=None):
+    if service and browser_port is not None:
+        raise ValueError("knowledge workspace is human-only")
     root="/v1/projects/{project_id}/knowledge"
     ns=root+"/{namespace_id}"
     async def call(authorization,scope,method,project,*args,**kwargs):
@@ -141,3 +143,11 @@ def register_native_knowledge_routes(app,principal_for,invoke,knowledge_database
         return await call(authorization,"knowledge.share","revoke_promotion",project_id,namespace_id,
                           promotion_id,expected_revision=body.expected_revision)
 
+
+    if browser_port is not None:
+        from .native_knowledge_workspace import install_knowledge_workspace
+        install_knowledge_workspace(app,browser_port,handlers={
+            "namespaces":knowledge_namespaces,"search":knowledge_search,"browse":knowledge_browse,
+            "get":knowledge_get,"history":knowledge_history,"publish":knowledge_publish,
+            "update":knowledge_update,"pending":knowledge_pending_promotions,
+            "review":knowledge_promote_review,"decide":knowledge_promote_approve})
