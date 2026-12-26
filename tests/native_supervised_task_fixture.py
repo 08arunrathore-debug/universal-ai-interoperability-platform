@@ -271,6 +271,14 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 test.assertEqual(review_result["trust_level"],"untrusted")
                 test.assertNotIn("binding",str(review_result))
                 await call(h,"GET",item,"worker",403)
+                # All supported task deployment profiles expose the human-only
+                # review alias; completed claims are excluded from the cohort.
+                review_response=await h.post("/v1/worker-recovery/preview",
+                    json={"project":project,"workers":[worker.user_id]},
+                    headers={"Authorization":"Bearer reviewer","Origin":origin})
+                test.assertEqual(review_response.status_code,200,review_response.text)
+                test.assertEqual(review_response.json()["claims"],[])
+                test.assertFalse(review_response.json()["dispatch_enabled"])
                 # Exercise the actual launcher option on two distinct admissions
                 # without changing the primary FinOps/usage or v19 recovery fixture.
                 if schema_version==18:
@@ -357,8 +365,65 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     await expired(first)
                     await blocked(second)
                     test.assertEqual(inventory(),after)
-                    await quarantine(first,first_claim)
+                    # The cohort browser uses the same scoped attempt role as
+                    # the atomic recovery store; no dispatch or new permission.
+                    from native_browser_fixture import browser
+                    recovery_root="/v1/worker-recovery/"
+                    cohort={"project":fence_project,"workers":[worker.user_id]}
+                    auth={"Authorization":"Bearer reviewer","Origin":origin}
+                    for asset in ("/worker-recovery","/worker-recovery-assets/console.js",
+                                  "/worker-recovery-assets/console.css"):
+                        response=await h.get(asset)
+                        test.assertEqual(response.status_code,200)
+                        test.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+                        test.assertEqual((await w.get(asset,headers={"Authorization":"Bearer worker"})).status_code,404)
+                    await call(w,"POST",recovery_root+"preview","worker",404,cohort)
+                    test.assertEqual((await h.post(recovery_root+"preview",json=cohort,
+                        headers={"Authorization":"Bearer reviewer"})).status_code,403)
+                    reviewed=await h.post(recovery_root+"preview",json=cohort,headers=auth)
+                    test.assertEqual(reviewed.status_code,200,reviewed.text)
+                    snapshot=reviewed.json()
+                    test.assertEqual(snapshot["expired_count"],1)
+                    test.assertEqual(snapshot["claims"][0]["claim_id"],first_claim["claim_id"])
+                    test.assertEqual(snapshot["claims"][0]["task_id"],first[2])
+                    test.assertNotIn("objective",str(snapshot))
+                    confirmation={**cohort,"expected_review_digest":snapshot["review_digest"],"consent":True}
+                    no_consent=await h.post(recovery_root+"quarantine",
+                        json={**confirmation,"consent":False},headers=auth)
+                    test.assertEqual(no_consent.status_code,422)
+                    test.assertEqual(inventory(),after)
+                    if browser_enabled():
+                        async with browser(root,origin,"/worker-recovery") as ui:
+                            await ui.fill("token","reviewer")
+                            await ui.fill("project",fence_project)
+                            await ui.fill("workers",worker.user_id)
+                            await ui.click("review")
+                            await ui.wait("document.querySelectorAll('#claims tbody tr').length===1",
+                                "reviewed expired claim")
+                            await ui.wait("document.getElementById('claims').textContent.includes("+json.dumps(first_claim["claim_id"])+")",
+                                "exact expired claim identifier")
+                            await ui.wait("!document.getElementById('token').value&&localStorage.length===0&&sessionStorage.length===0",
+                                "recovery token stays in memory")
+                            await ui.wait("document.getElementById('apply').disabled","consent required")
+                            await ui.click("consent")
+                            await ui.click("apply")
+                            await ui.wait("document.getElementById('result').textContent.includes('1 claims quarantined as unknown')",
+                                "confirmed quarantine")
+                            await ui.click("disconnect")
+                            await ui.wait("document.getElementById('claims').textContent===''&&document.getElementById('result').textContent===''",
+                                "recovery disconnect clears metadata")
+                    else:
+                        changed=await h.post(recovery_root+"quarantine",json=confirmation,headers=auth)
+                        test.assertEqual(changed.status_code,200,changed.text)
+                        test.assertEqual(changed.json()["quarantined_count"],1)
+                        test.assertFalse(changed.json()["dispatch_enabled"])
+                    replay=await h.post(recovery_root+"quarantine",json=confirmation,headers=auth)
+                    test.assertEqual(replay.status_code,409)
                     cleared=inventory()
+                    test.assertCountEqual(cleared["outcomes"],[(first[2],"unknown")])
+                    test.assertEqual(cleared["admissions"],before["admissions"])
+                    test.assertEqual(cleared["attempts"],[])
+                    test.assertEqual(cleared["consents"],[])
                     second_claim=await acquire(second)
                     check_acquired(cleared,inventory(),second,second_claim)
                     await expired(second)
