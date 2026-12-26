@@ -168,3 +168,36 @@ class TaskServiceTests(unittest.TestCase):
             self.assertEqual(server.return_value.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
             deployment.return_value.verify_runtime.assert_called_once()
             guard.assert_called_once()
+
+    def test_n8n_fixed_intent_role_and_tls_listener(self):
+        import ssl
+        from platform_core.native_n8n_service import load_config as n8n_config, prepare as n8n_prepare
+        self.obj["client_ca"]=self.file("client-ca")
+        self.obj["audience"]="https://127.0.0.1:8770/n8n/events"
+        with self.assertRaises(DeploymentError):
+            n8n_config(self.config())
+        self.obj["roles"]={"intent":self.obj["roles"]["intent"]}
+        config=n8n_config(self.config())
+        self.assertIs(type(config.bindings),NativeServiceBindings)
+        self.assertEqual([row[0] for row in config.roles],["intent"])
+        with self.assertRaises(DeploymentError):
+            load_config(self.config(),worker=True)
+        self.obj["audience"]="incorrect"
+        with self.assertRaises(DeploymentError):
+            n8n_config(self.config())
+        with patch("platform_core.native_n8n_service.uvicorn.__version__","0.55.0"), \
+                patch("platform_core.native_n8n_service.build_deployment") as deployment, \
+                patch("platform_core.native_n8n_service._check_server_certificate"), \
+                patch("platform_core.native_n8n_service._registered_store"), \
+                patch("platform_core.native_n8n_service.WorkloadRegistry"), \
+                patch("platform_core.native_n8n_service.create_postgres_n8n_app") as factory, \
+                patch("platform_core.native_n8n_service.guard_native_listener") as guard, \
+                patch("platform_core.native_n8n_service.uvicorn.Config") as server:
+            server.return_value.ssl=MagicMock()
+            n8n_prepare(config,project_id="p",agent_id="agent",capabilities=["text.generate"],signing_key=b"a"*32)
+            self.assertEqual(factory.call_args.kwargs["signing_key"],b"a"*32)
+            self.assertEqual(server.call_args.kwargs["ssl_cert_reqs"],ssl.CERT_REQUIRED)
+            self.assertFalse(server.call_args.kwargs["proxy_headers"])
+            self.assertEqual(server.return_value.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
+            deployment.return_value.verify_runtime.assert_called_once()
+            guard.assert_called_once()

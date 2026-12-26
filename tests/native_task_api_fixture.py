@@ -222,6 +222,11 @@ async def verify_native_task_api(test,database,roles,writer,reviewer,worker,*,sc
                 test.assertEqual(cancelled["status"]["state"],"canceled")
                 test.assertEqual((await rpc("message/send",sent))["result"],cancelled)
                 test.assertEqual(local.calls,1)
+            if schema_version==18:
+                from native_n8n_fixture import verify_native_n8n
+                await verify_native_n8n(test,database,roles,writer,reviewer,worker,
+                                       project,issuer,verifier,audit,registry,peer)
+                test.assertEqual(local.calls,1)
             registry.set_enabled("e"*64,False)
             await call(w,"GET",path,401)
     # Add the first native dependency acceptance only on the disposable v18
