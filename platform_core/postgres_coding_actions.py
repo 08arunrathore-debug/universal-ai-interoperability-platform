@@ -12,12 +12,12 @@ from .coding_actions import CodingAction
 from .container_runtime import ContainerCodingRuntime
 from .context_store import AccessDenied, Conflict, _identifier
 from .postgres_approved_actions import HandlerBinding, PostgresApprovedActions
-from .provenance import descriptor_hash
+from .provenance import descriptor_hash, native_policy
 
 KIND = "coding.run"
 MAX_TIMEOUT = 15
 _SOURCE_FILES = ("postgres_coding_actions.py", "coding_actions.py", "coding_runtime.py",
-                 "container_runtime.py", "coding_worker.py")
+                 "container_runtime.py", "coding_worker.py", "provenance.py")
 
 
 def _source_hashes():
@@ -58,6 +58,14 @@ class _CodingHandler:
         return await CodingAction(ContainerCodingRuntime(self.image)).execute(payload)
 
 
+def coding_descriptor(image):
+    """Operator signing input for the exact native coding runtime."""
+    if not isinstance(image, str) or len(image) > 256:
+        raise ValueError("bounded immutable image required")
+    ContainerCodingRuntime(image)
+    return _CodingHandler(image).descriptor()
+
+
 class PostgresCodingActions(PostgresApprovedActions):
     """Native action service limited to explicitly configured coding projects.
 
@@ -66,24 +74,22 @@ class PostgresCodingActions(PostgresApprovedActions):
     claim work; neither instance accepts runtime configuration from requests.
     """
 
-    def __init__(self, database, images, *, execution_enabled=False):
+    def __init__(self, database, images, *, execution_enabled=False, provenance=None):
         if type(execution_enabled) is not bool:
             raise ValueError("explicit coding execution mode required")
         if type(images) is not dict or not 1 <= len(images) <= 128:
             raise ValueError("bounded explicit coding image inventory required")
+        self._provenance = native_policy(provenance)
         handlers = {}
         for scope, image in images.items():
             if type(scope) is not tuple or len(scope) != 2:
                 raise ValueError("tenant/project coding scope required")
             for part in scope:
                 _identifier(part, "coding scope")
-            # Bound the descriptor/destination before constructing the runtime.
-            if not isinstance(image, str) or len(image) > 256:
-                raise ValueError("bounded immutable image required")
-            ContainerCodingRuntime(image)
+            descriptor = coding_descriptor(image)
             handler = _CodingHandler(image)
             handlers[(*scope, KIND)] = HandlerBinding(
-                "local offline Docker: " + image, descriptor_hash(handler.descriptor()), handler)
+                "local offline Docker: " + image, self._config_digest(scope, descriptor), handler)
         super().__init__(database, handlers)
         self._execution_enabled = execution_enabled
 
@@ -94,9 +100,15 @@ class PostgresCodingActions(PostgresApprovedActions):
             raise AccessDenied("coding action required")
         return key, item
 
+    def _config_digest(self, scope, descriptor):
+        if self._provenance is None:
+            return descriptor_hash(descriptor)
+        receipt = self._provenance.receipt(*scope, "tool", KIND, descriptor)
+        return descriptor_hash({"descriptor": descriptor, "signed_release": receipt})
+
     def _check_handler(self, conn, key, kind, handler):
         if (kind != KIND or type(handler.handler) is not _CodingHandler
-                or descriptor_hash(handler.handler.descriptor()) != handler.config_digest):
+                or self._config_digest(key, handler.handler.descriptor()) != handler.config_digest):
             raise Conflict("coding runtime descriptor changed")
 
     async def run(self, worker, project, action, *, approval_binding):

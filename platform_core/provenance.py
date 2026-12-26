@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import re
+import sqlite3
 import time
 from urllib.parse import urlsplit
 
@@ -148,3 +149,31 @@ class AttestedHandler:
         self._check()
         authorized=getattr(self.handler,'execute_authorized',None)
         return await authorized(payload,context) if callable(authorized) else await self.handler.execute(payload)
+
+
+class NativeProvenancePolicy:
+    """Explicit native composition backed by the existing operator trust registry.
+
+    The registry is separate from the PostgreSQL action/task journal. Each
+    check opens a fresh read transaction; no cached grant or signing key is
+    accepted from a request. The receipt binds the exact verified statement.
+    """
+    def __init__(self, registry):
+        if type(registry) is not ProvenanceRegistry:
+            raise TypeError("explicit provenance registry required")
+        self._registry = registry
+
+    def receipt(self, tenant, project, kind, subject, descriptor):
+        try:
+            with self._registry._store._connect() as db:
+                db.execute("BEGIN")
+                statement = self._registry.require(db, tenant, project, kind, subject, descriptor)
+                return descriptor_hash(statement)
+        except (sqlite3.Error, OSError, ValueError, TypeError, RecursionError):
+            raise AccessDenied("native provenance unavailable") from None
+
+
+def native_policy(policy):
+    if policy is not None and type(policy) is not NativeProvenancePolicy:
+        raise TypeError("explicit native provenance policy required")
+    return policy

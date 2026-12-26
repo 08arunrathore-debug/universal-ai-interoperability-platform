@@ -14,6 +14,7 @@ from .postgres_authorization import authorize_project
 from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _digest, _now
 from .postgres_persistence import SchemaMigrator, PersistenceError
+from .provenance import native_policy
 
 _SCOPE="tenant_id=%s AND project_id=%s"
 _MODELS=("model_id","model","digest","max_tokens","enabled","revision")
@@ -164,8 +165,13 @@ class DeploymentAdmin:
         return self._set_enabled(tenant,project,agent_id,enabled,expected_revision,kind="agent")
 
 
+def native_agent_descriptor(agent,model):
+    """Exact scoped native deployment rows, including immutable revision state."""
+    return {"schema":"native-agent-deployment-v1","agent":dict(agent),"model":dict(model)}
+
+
 def resolve_deployment(conn,principal,project,agent_id,required_capabilities,*,max_tokens,
-                       execute=False,expected_binding=None):
+                       execute=False,expected_binding=None,provenance=None):
     """Use inside a trusted serializable transaction; repeat before claim/result.
 
     execute=True checks current execute policies, not a task approval or lease.
@@ -185,15 +191,25 @@ def resolve_deployment(conn,principal,project,agent_id,required_capabilities,*,m
         raise AccessDenied("agent lacks requested capability")
     if max_tokens>model["max_tokens"]:
         raise ValueError("requested output exceeds deployment limit")
-    binding=_digest(json.dumps([*key,agent,model,required,max_tokens],sort_keys=True,separators=(",",":")).encode())
+    provenance=native_policy(provenance)
+    payload=[*key,agent,model,required,max_tokens]
+    receipt=None
+    if provenance is not None:
+        receipt=provenance.receipt(*key,"agent",agent_id,native_agent_descriptor(agent,model))
+        payload.append({"signed_release":receipt})
+    binding=_digest(json.dumps(payload,sort_keys=True,separators=(",",":")).encode())
     if expected_binding is not None and binding!=expected_binding:
         raise Conflict("deployment configuration changed; new approval required")
-    return {"agent":agent,"model":model,"capabilities":required,"max_tokens":max_tokens,"binding":binding}
+    result={"agent":agent,"model":model,"capabilities":required,"max_tokens":max_tokens,"binding":binding}
+    if receipt is not None:
+        result["provenance_receipt"]=receipt
+    return result
 
 
 class PostgresDeploymentRegistry:
     """Read-only facade over current model and agent descriptors."""
-    def __init__(self,database):
+    def __init__(self,database,*,provenance=None):
+        self._provenance=native_policy(provenance)
         self._tx=PostgresContextStore(database)._transaction
 
     def get_model(self,principal,project,model_id):
@@ -205,7 +221,7 @@ class PostgresDeploymentRegistry:
     def resolve(self,principal,project,agent_id,capabilities,*,max_tokens=256,execute=False,expected_binding=None):
         with self._tx(read_only=True) as conn:
             result=resolve_deployment(conn,principal,project,agent_id,capabilities,max_tokens=max_tokens,
-                                      execute=execute,expected_binding=expected_binding)
+                                      execute=execute,expected_binding=expected_binding,provenance=self._provenance)
         return result
 
     def _list(self,principal,project,kind,limit,after):

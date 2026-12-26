@@ -116,8 +116,8 @@ def _outcome(conn,key,task,claim,attempt,deadline):
 
 class PostgresExecutionAttempts:
     """Immutable action intent + attempt + one terminal result; no dispatch."""
-    def __init__(self,database):
-        self._admission=PostgresExecutionAdmission(database)
+    def __init__(self,database,*,provenance=None):
+        self._admission=PostgresExecutionAdmission(database,provenance=provenance)
         self._tx=PostgresContextStore(database)._transaction
 
     def _worker(self,conn,principal,project,task,claim_id):
