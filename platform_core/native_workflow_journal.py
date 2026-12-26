@@ -13,6 +13,9 @@ from .identity_cli import _existing_private_path
 from .postgres_workflow_supervisor import _FAILURE_BLOCKERS, _STEPS
 
 _TERMINAL=("completed","claim_acquired","inspection_required","stopped","poll_limit","failed")
+_REVIEWABLE=("started","claim_acquired","inspection_required","failed")
+_COUNTER_NUMERIC=("workflow_count","rounds","steps_started","steps_finished","errors")
+_COUNTER_FIELDS=frozenset((*_COUNTER_NUMERIC,"outcomes"))
 _PENDING="acknowledged_at IS NULL AND (state IN ('started','claim_acquired','inspection_required','failed'))"
 _COLUMNS="run_id,scope_digest,started_at,finished_at,state,counters,acknowledged_at"
 _RECEIPT_COLUMNS="run_id,scope_digest,review_digest,execution_as_of,acknowledged_at"
@@ -161,6 +164,7 @@ class NativeWorkflowJournal:
                     OR typeof(p.scope_digest)!='text' OR length(p.scope_digest)!=64
                     OR p.scope_digest GLOB '*[^0-9a-f]*' LIMIT 1""").fetchone():
             raise RuntimeError("invalid journal project claim fence policy")
+        cls._verify_runs(conn)
         cls._verify_receipts(conn,version[0])
         return version[0]
 
@@ -179,6 +183,26 @@ class NativeWorkflowJournal:
         return type(value) is str and re.fullmatch(r"[a-f0-9]{"+str(length)+"}",value) is not None
 
     @classmethod
+    def _verify_runs(cls,conn):
+        # Validate the base observations as well as their dependent records:
+        # corrupt terminal state/counters must not become a clear restart gate.
+        for run,scope,started,finished,state,counters,ack in conn.execute(
+                "SELECT "+_COLUMNS+" FROM workflow_runs"):
+            if (not cls._valid_fingerprint(run,32) or not cls._valid_fingerprint(scope)
+                    or not cls._valid_timestamp(started)
+                    or (ack is not None and (state not in _REVIEWABLE or not cls._valid_timestamp(ack)))):
+                raise RuntimeError("invalid journal run record")
+            if state=="started":
+                if finished is not None or counters is not None:
+                    raise RuntimeError("invalid journal run record")
+            elif state in _TERMINAL:
+                if not cls._valid_timestamp(finished) or counters is None:
+                    raise RuntimeError("invalid journal run record")
+                cls._read_counters(state,counters)
+            else:
+                raise RuntimeError("invalid journal run record")
+
+    @classmethod
     def _verify_receipts(cls,conn,version):
         # Validate all stored receipts, not just the current history page.
         # A review receipt is meaningful only alongside its matching
@@ -190,7 +214,7 @@ class NativeWorkflowJournal:
                     FROM workflow_review_receipts e LEFT JOIN workflow_runs r ON r.run_id=e.run_id"""):
                 if (not cls._valid_fingerprint(run,32) or not cls._valid_fingerprint(scope)
                         or not cls._valid_fingerprint(digest) or scope!=linked_scope or ack!=linked_ack
-                        or state not in ("started","claim_acquired","inspection_required","failed")
+                        or state not in _REVIEWABLE
                         or not cls._valid_timestamp(observed) or not cls._valid_timestamp(ack)):
                     raise RuntimeError("invalid journal review receipt")
         if version>=3:
@@ -342,18 +366,22 @@ class NativeWorkflowJournal:
             raise
 
     @staticmethod
-    def _counters(status):
+    def _valid_counter_values(counters):
+        outcomes=counters.get("outcomes")
+        return (type(outcomes) is dict and set(outcomes)==set(_STEPS)
+                and all(type(counters.get(k)) is int and 0<=counters[k]<=1920 for k in _COUNTER_NUMERIC)
+                and all(type(v) is int and 0<=v<=1920 for v in outcomes.values())
+                and counters["steps_finished"]==sum(outcomes.values())
+                and counters["steps_started"]>=counters["steps_finished"])
+
+    @classmethod
+    def _counters(cls,status):
         # Persist only explicit aggregate keys, never attention, identifiers,
         # exception text or caller-provided extra fields.
-        numeric=("workflow_count","rounds","steps_started","steps_finished","errors")
         if (status["state"] not in _TERMINAL or status["dispatch_enabled"] is not False
-                or status["in_flight"] is not False or set(status["outcomes"])!=set(_STEPS)
-                or any(type(status[k]) is not int or not 0<=status[k]<=1920 for k in numeric)
-                or any(type(v) is not int or not 0<=v<=1920 for v in status["outcomes"].values())
-                or status["steps_finished"]!=sum(status["outcomes"].values())
-                or status["steps_started"]<status["steps_finished"]):
+                or status["in_flight"] is not False or not cls._valid_counter_values(status)):
             raise ValueError("invalid terminal supervisor counters")
-        counters=dict({k:status[k] for k in numeric},outcomes=dict(status["outcomes"]))
+        counters=dict({k:status[k] for k in _COUNTER_NUMERIC},outcomes=dict(status["outcomes"]))
         if "failure_blocker" in status:
             blocker=status["failure_blocker"]
             if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
@@ -390,7 +418,7 @@ class NativeWorkflowJournal:
             pending=conn.execute("SELECT count(*) FROM workflow_runs WHERE "+_PENDING).fetchone()[0]
             for row in rows:
                 record=dict(zip(_COLUMNS.split(","),row))
-                record["counters"]=json.loads(record["counters"]) if record["counters"] is not None else None
+                record["counters"]=self._read_counters(record["state"],record["counters"])
                 if version>=2:
                     receipt=conn.execute("SELECT "+_RECEIPT_COLUMNS+
                         " FROM workflow_review_receipts WHERE run_id=?",(record["run_id"],)).fetchone()
@@ -416,23 +444,39 @@ class NativeWorkflowJournal:
             os.close(fd)
 
     @staticmethod
-    def _recorded_failure_blocker(state,raw_counters):
+    def _unique_json_fields(pairs):
+        fields={}
+        for name,value in pairs:
+            if name in fields:
+                raise ValueError("duplicate journal counter field")
+            fields[name]=value
+        return fields
+
+    @classmethod
+    def _read_counters(cls,state,raw_counters):
         if raw_counters is None:
             return None
-        counters=json.loads(raw_counters)
+        if type(raw_counters) is not str or len(raw_counters)>4096:
+            raise RuntimeError("invalid journal counters")
+        try:
+            counters=json.loads(raw_counters,object_pairs_hook=cls._unique_json_fields)
+        except (ValueError,RecursionError):
+            raise RuntimeError("invalid journal counters") from None
         if type(counters) is not dict:
             raise RuntimeError("invalid journal counters")
-        if "failure_blocker" not in counters:
-            return None
-        blocker=counters["failure_blocker"]
-        if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
-                or state!="failed" or type(counters.get("errors")) is not int
-                or counters["errors"]!=1
-                or type(counters.get("steps_started")) is not int
-                or type(counters.get("steps_finished")) is not int
-                or counters["steps_started"]!=counters["steps_finished"]+1):
-            raise RuntimeError("invalid journal failure blocker")
-        return blocker
+        if "failure_blocker" in counters:
+            blocker=counters["failure_blocker"]
+            if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
+                    or state!="failed" or type(counters.get("errors")) is not int
+                    or counters["errors"]!=1
+                    or type(counters.get("steps_started")) is not int
+                    or type(counters.get("steps_finished")) is not int
+                    or counters["steps_started"]!=counters["steps_finished"]+1):
+                raise RuntimeError("invalid journal failure blocker")
+        if (set(counters)-{"failure_blocker"}!=_COUNTER_FIELDS
+                or not cls._valid_counter_values(counters)):
+            raise RuntimeError("invalid journal counters")
+        return counters
 
     @contextmanager
     def review(self,run_id,digest):
@@ -450,7 +494,7 @@ class NativeWorkflowJournal:
                 if row is None:
                     raise RuntimeError("matching journal observation unavailable")
                 recorded=dict(state=row[0],acknowledged=row[1] is not None,version=version)
-                blocker=self._recorded_failure_blocker(row[0],row[2])
+                blocker=(self._read_counters(row[0],row[2]) or {}).get("failure_blocker")
                 if blocker is not None:
                     recorded["failure_blocker"]=blocker
                 if self._read_policy(conn,version,run_id,digest):
@@ -498,7 +542,7 @@ class NativeWorkflowJournal:
                     raise RuntimeError("unreviewed run not found")
                 if self._read_policy(conn,version,run_id,row[2]):
                     raise RuntimeError("recorded project claim fence policy requires evidence-bound review")
-                if self._recorded_failure_blocker(row[0],row[1]) is not None:
+                if "failure_blocker" in (self._read_counters(row[0],row[1]) or {}):
                     raise RuntimeError("recorded claim conflict requires evidence-bound review")
                 result=conn.execute("UPDATE workflow_runs SET acknowledged_at=? WHERE run_id=? AND "+_PENDING,
                                     (_now(),run_id))
