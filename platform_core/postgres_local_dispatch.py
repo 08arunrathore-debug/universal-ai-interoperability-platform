@@ -55,11 +55,12 @@ def _response(result,limit):
 
 
 class PostgresLocalDispatch:
-    def __init__(self,database,*,client=None,accounting_version=18):
+    def __init__(self,database,*,client=None,accounting_version=18,provenance=None):
         if type(accounting_version) is not int or accounting_version not in (18,19):
             raise ValueError("explicit reviewed accounting version required")
         self._accounting_version=accounting_version
-        self._attempts=PostgresExecutionAttempts(database)
+        self._attempts=PostgresExecutionAttempts(database,provenance=provenance)
+        self._provenance=self._attempts._admission._provenance
         self._tx=self._attempts._tx
         self._client=client if client is not None else LiteLLMLocalClient()
         self._slot=asyncio.Semaphore(1)
@@ -84,7 +85,8 @@ class PostgresLocalDispatch:
         if _CAPABILITY not in item["capabilities"]:
             raise AccessDenied("local text generation not approved")
         deployment=resolve_deployment(conn,worker,project,item["target_agent"],item["capabilities"],
-            max_tokens=item["max_tokens"],execute=True,expected_binding=claim["deployment_binding"])
+            max_tokens=item["max_tokens"],execute=True,expected_binding=claim["deployment_binding"],
+            provenance=self._provenance)
         model=deployment["model"]
         target=LocalModelTarget(model["model"],model["digest"],model["max_tokens"])
         refs=[]

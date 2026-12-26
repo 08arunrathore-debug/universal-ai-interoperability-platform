@@ -15,6 +15,7 @@ from .postgres_document_store import _digest, _now
 from .postgres_knowledge_authorization import _subject
 from .postgres_persistence import SchemaMigrator, PersistenceError
 from .postgres_task_intents import PostgresTaskIntentStore
+from .provenance import native_policy
 
 _SCOPE="tenant_id=%s AND project_id=%s"
 _TASK=_SCOPE+" AND task_id=%s"
@@ -97,9 +98,10 @@ def project_claim_pending(conn,principal,project):
 
 class PostgresExecutionAdmission:
     """Trusted admission service; a claim is a durable fence, not dispatch."""
-    def __init__(self,database,*,require_project_claim_fence=False):
+    def __init__(self,database,*,require_project_claim_fence=False,provenance=None):
         if type(require_project_claim_fence) is not bool:
             raise ValueError("explicit project claim fence flag required")
+        self._provenance=native_policy(provenance)
         self._require_project_claim_fence=require_project_claim_fence
         self._intents=PostgresTaskIntentStore(database)
         self._tx=PostgresContextStore(database)._transaction
@@ -132,10 +134,11 @@ class PostgresExecutionAdmission:
         self._intents._load(conn,worker_principal,project,ident)
         def resolve(actor,execute):
             return resolve_deployment(conn,actor,project,item["target_agent"],item["capabilities"],
-                max_tokens=item["max_tokens"],execute=execute)
+                max_tokens=item["max_tokens"],execute=execute,provenance=self._provenance)
         deployment=resolve(requester,True)
-        resolve(reviewer,False)
-        resolve(worker_principal,True)
+        if (resolve(reviewer,False)["binding"]!=deployment["binding"]
+                or resolve(worker_principal,True)["binding"]!=deployment["binding"]):
+            raise Conflict("deployment provenance changed during admission")
         limit,used=_budget(conn,key)
         binding=_digest(json.dumps([*key,ident,item["revision"],item["binding"],reviewer.user_id,worker,
             deployment["binding"],item["max_tokens"],item["max_runtime_seconds"],limit],
