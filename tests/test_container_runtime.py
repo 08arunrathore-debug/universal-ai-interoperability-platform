@@ -191,3 +191,34 @@ print('READY')
             if not task.done(): task.cancel()
             with self.assertRaises(asyncio.CancelledError): await task
         await self.assert_no_jobs()
+
+    async def test_native_approved_coding_real_container(self):
+        """Exercise the native lifecycle against a SQL fixture and real Docker."""
+        from platform_core.context_store import AccessDenied, Conflict
+        from platform_core.postgres_coding_actions import PostgresCodingActions, KIND
+        from test_postgres_approved_actions import ExternalActionTests
+
+        fixture = ExternalActionTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        images = {("t", "p"): os.environ["UAIP_CONTAINER_IMAGE"]}
+        review = PostgresCodingActions(fixture.db, images)
+        worker = PostgresCodingActions(fixture.db, images, execution_enabled=True)
+        payload = {"files": {"job.py": "from pathlib import Path\nPath('result.txt').write_text('READY')\n"},
+                   "argv": ["/usr/local/bin/python3", "-I", "-B", "job.py"],
+                   "stdin": "", "timeout_seconds": 15}
+        ident = review.submit(fixture.a, "p", KIND, payload, "native-real")["action_id"]
+        binding = review.preview(fixture.r, "p", ident, "worker")["approval_binding"]
+        with self.assertRaises(AccessDenied):
+            await worker.run(fixture.w, "p", ident, approval_binding=binding)
+        await self.assert_no_jobs()
+        review.decide(fixture.r, "p", ident, "worker", approval_binding=binding, approved=True)
+        result = await worker.run(fixture.w, "p", ident, approval_binding=binding)
+        self.assertEqual(result["result"]["exit_code"], 0)
+        self.assertEqual(result["result"]["files"]["result.txt"], "READY")
+        self.assertEqual(result["result"]["network"], "disabled")
+        self.assertEqual(result["trust_level"], "untrusted")
+        self.assertEqual(review.get(fixture.a, "p", ident)["status"], "completed")
+        with self.assertRaises(Conflict):
+            await worker.run(fixture.w, "p", ident, approval_binding=binding)
+        await self.assert_no_jobs()
