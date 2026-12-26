@@ -2,7 +2,7 @@
 import asyncio
 from typing import Annotated
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Strict
 
 from .content_policy import ContentRejected
@@ -10,7 +10,7 @@ from .context_store import AccessDenied, Conflict, ContextStore, NotFound
 from .postgres_api import NativeHumanBindings, _HumanDatabase, _native_http_base
 from .postgres_workload_api import NativeServiceBindings, _ServiceDatabase
 from .postgres_persistence import PostgresDatabase
-from .postgres_approved_actions import ExternalActionUnavailable
+from .postgres_approved_actions import ExternalActionUnavailable, MAX_ACTION_PAGE
 from .postgres_credential_broker import PostgresBrokeredActions
 from .token_verifier import TokenVerifier
 from .workload_identity import WorkloadRegistry, workload_required
@@ -106,6 +106,11 @@ def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,a
         return await call(authorization,"action.read","get",project_id,action_id)
 
     if not service:
+        @app.get(root)
+        async def list_actions(project_id:str,limit:Annotated[int,Query(ge=1,le=MAX_ACTION_PAGE)]=25,
+                               after:str|None=None,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,"action.read","list",project_id,limit=limit,after=after)
+
         @app.post(action+"/preview")
         async def preview(project_id:str,action_id:str,body:Preview,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("action.approve","action.read"),"preview",
@@ -129,7 +134,8 @@ def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,a
                 project_id,action_id,finding=body.finding,evidence=body.evidence,consent=body.consent)
         if browser_port is not None:
             from .native_action_review import install_action_review
-            install_action_review(app,browser_port,get_action=get_action,preview=preview,decide=decide)
+            install_action_review(app,browser_port,get_action=get_action,preview=preview,decide=decide,
+                                  list_actions=list_actions)
     else:
         @app.post(action+"/run")
         async def run(project_id:str,action_id:str,body:Run,authorization:list[str]|None=Header(default=None)):

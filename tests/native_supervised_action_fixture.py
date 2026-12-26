@@ -126,6 +126,15 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
                     action=await call(h,"POST",path,"writer",201,{"kind":"github.create","request_key":"supervised-action",
                         "payload":{"operation":"create_issue","title":"Synthetic fixture","body":"No external effect"}})
                     item=path+"/"+action["action_id"]
+                    inventory="/v1/action-review/projects/"+project+"/actions"
+                    listed=await call(h,"GET",inventory+"?limit=1","reviewer",200)
+                    test.assertEqual(listed,{"items":[{"action_id":action["action_id"],
+                        "kind":action["kind"],"created_at":action["created_at"],"status":"approval"}],"next_cursor":None})
+                    test.assertEqual(await call(h,"GET",path,"reviewer",200),listed)
+                    await call(w,"GET",inventory,"worker",404)
+                    await call(w,"GET",path,"worker",405)
+                    test.assertEqual((await h.get(inventory,headers={"Origin":"https://untrusted.example"})).status_code,403)
+                    test.assertEqual((await h.get(inventory)).status_code,401)
                     preview=await call(h,"POST",item+"/preview","reviewer",200,{"worker":worker.user_id})
                     run={"approval_binding":preview["approval_binding"]}
                     decision={**run,"worker":worker.user_id,"approved":True}
@@ -151,6 +160,11 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
                         test.assertEqual(len(effects),1)
                     state=await call(h,"GET",item,"reviewer",200)
                     test.assertEqual(state["status"],"completed")
+                    finished=await call(h,"GET",inventory,"reviewer",200)
+                    test.assertEqual(finished["items"],[{**listed["items"][0],"status":"completed"}])
+                    test.assertNotIn("result",str(finished))
+                    test.assertEqual((await call(h,"GET",inventory+"?after="+action["action_id"],"reviewer",200)),
+                        {"items":[],"next_cursor":None})
                     registry.set_enabled(fingerprint,False)
                     test.assertEqual((await w.get("/readyz")).status_code,401)
                     await call(w,"GET",item,"worker",401)

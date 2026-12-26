@@ -12,6 +12,7 @@ import time
 from types import MappingProxyType
 from uuid import uuid4
 
+from .content_policy import ContentRejected
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier
 from .postgres_authorization import authorize_project
 from .postgres_context_store import PostgresContextStore, _pg_text
@@ -19,11 +20,14 @@ from .postgres_document_store import _dlp, _digest, _label, _now
 from .postgres_execution_admission import _audit
 from .postgres_execution_attempts import _clock
 from .postgres_knowledge_authorization import _subject
+from .postgres_persistence import PersistenceError
 
 _SCOPE="tenant_id=%s AND project_id=%s"
 _ACTION=_SCOPE+" AND action_id=%s"
 _FIELDS=("action_id","requester","request_key","kind","destination","config_digest","payload","binding","created_at")
 _db_call=asyncio.to_thread
+MAX_ACTION_PAGE = 50
+MAX_ACTION_SCAN = 256
 
 
 def _json(value,limit=65536):
@@ -374,25 +378,66 @@ class PostgresApprovedActions:
             _audit(conn,key,principal.user_id,"external_action.reconciled",action)
         return {"status":"unknown","finding":finding,"provider_verified":False}
 
+    def _inspect(self,conn,principal,project,action,*,now=None):
+        key,item=self._load(conn,principal,project,action)
+        decision=self._decision(conn,key,action,item)
+        claim=self._claim(conn,key,action,decision)
+        outcome=self._outcome(conn,key,action,claim)
+        row=conn.execute("""SELECT actor,finding,evidence,recorded_at,binding
+            FROM uai_persistence.external_action_reconciliations WHERE """+_ACTION,(*key,action)).fetchone()
+        reconciliation=None
+        if row:
+            if (not outcome or outcome[1]!="unknown" or row[1] not in ("reported_applied","reported_not_applied")
+                    or _stamp(row[3])<outcome[4] or row[4]!=_hash([*key,action,outcome[5],*row[:4]])):
+                raise IntegrityError("invalid reconciliation")
+            _dlp(conn,key,row[2])
+            reconciliation=dict(actor=row[0],finding=row[1],evidence=row[2],provider_verified=False)
+        if now is None:
+            now=_time(conn)
+        status=(outcome[1] if outcome else ("expired" if now>=claim[4] else "running") if claim else
+            ("rejected" if decision[3]==0 else "expired" if now>=decision[5] else "approved") if decision else "approval")
+        item.pop("request_key")
+        return dict(item,status=status,result=json.loads(outcome[3]) if outcome and outcome[3] is not None else None,
+            reconciliation=reconciliation,trust_level="untrusted")
+
     def get(self,principal,project,action):
         _identifier(action,"action_id")
         with self._tx(read_only=True) as conn:
-            key,item=self._load(conn,principal,project,action)
-            decision=self._decision(conn,key,action,item)
-            claim=self._claim(conn,key,action,decision)
-            outcome=self._outcome(conn,key,action,claim)
-            row=conn.execute("""SELECT actor,finding,evidence,recorded_at,binding
-                FROM uai_persistence.external_action_reconciliations WHERE """+_ACTION,(*key,action)).fetchone()
-            reconciliation=None
-            if row:
-                if (not outcome or outcome[1]!="unknown" or row[1] not in ("reported_applied","reported_not_applied")
-                        or _stamp(row[3])<outcome[4] or row[4]!=_hash([*key,action,outcome[5],*row[:4]])):
-                    raise IntegrityError("invalid reconciliation")
-                _dlp(conn,key,row[2])
-                reconciliation=dict(actor=row[0],finding=row[1],evidence=row[2],provider_verified=False)
+            return self._inspect(conn,principal,project,action)
+
+    def list(self,principal,project,*,limit=25,after=None):
+        """Bounded, metadata-only page with the same current checks as get."""
+        if type(limit) is not int or not 1<=limit<=MAX_ACTION_PAGE:
+            raise ValueError("invalid action page size")
+        if after is not None:
+            _identifier(after,"cursor")
+        with self._tx(read_only=True) as conn:
+            authorize_project(conn,principal,project,operation="action.read")
+            key=(principal.tenant_id,project)
+            cursor=after or ""
+            items=[]
+            scanned=0
             now=_time(conn)
-            status=(outcome[1] if outcome else ("expired" if now>=claim[4] else "running") if claim else
-                ("rejected" if decision[3]==0 else "expired" if now>=decision[5] else "approved") if decision else "approval")
-            item.pop("request_key")
-            return dict(item,status=status,result=json.loads(outcome[3]) if outcome and outcome[3] is not None else None,
-                reconciliation=reconciliation,trust_level="untrusted")
+            while len(items)<=limit:
+                # One extra candidate detects overflow without returning a
+                # cursor derived from an inaccessible record.
+                count=min(32,MAX_ACTION_SCAN+1-scanned)
+                rows=conn.execute("SELECT action_id FROM uai_persistence.external_action_requests WHERE "+
+                    _SCOPE+" AND action_id>%s ORDER BY action_id LIMIT %s",(*key,cursor,count)).fetchall()
+                for (ident,) in rows:
+                    scanned+=1
+                    if scanned>MAX_ACTION_SCAN:
+                        raise PersistenceError("action discovery scan exceeds bound")
+                    _identifier(ident,"action_id")
+                    try:
+                        item=self._inspect(conn,principal,project,ident,now=now)
+                    except (AccessDenied,NotFound,ContentRejected):
+                        continue
+                    items.append({k:item[k] for k in ("action_id","kind","created_at","status")})
+                    if len(items)>limit:
+                        break
+                if len(items)>limit or len(rows)<count:
+                    break
+                cursor=rows[-1][0]
+            return {"items":items[:limit],
+                    "next_cursor":items[limit-1]["action_id"] if len(items)>limit else None}
