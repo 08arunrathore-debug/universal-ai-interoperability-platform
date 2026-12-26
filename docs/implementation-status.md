@@ -187,6 +187,8 @@ Native signed coding and agent provenance (partial): [opt-in native release poli
 
 Native Temporal/LangGraph claim supervision (partial): [guarded one-round integration](phase3-native-temporal-langgraph.md) invokes the existing journaled native supervisor through a deterministic one-attempt Temporal Activity and a LangGraph node. Fixed operator run identity, strict startup evidence, project claim fence, aggregate-only history and cancellation drain are required. No provider dispatch or automatic replay; combined live PostgreSQL/Temporal and distributed recovery remain pending.
 
+Native multi-worker recovery (partial): [bounded reviewed recovery inventory](phase3-native-worker-recovery.md) binds an explicit worker set and all pending claim observations to human consent, atomically quarantines only expired claims using existing attempt-role grants and retains reservations. Fixture tests and a real PostgreSQL competing-confirmation scenario exercise recovery across independent workers; distributed heartbeat leases, automatic failover and production pools remain outstanding.
+
 Native credential broker (partial): [version-17 connector credential authorization](phase3-postgresql-credential-broker.md) adds revision-bound credential references, fixed GitHub/n8n destinations, claim-bound expiring use records and current authorization checks. Combined Vault and real remote connector acceptance remain pending.
 
 Native derived knowledge (partial): [version-18 handoff and task-result ingestion](phase3-postgresql-derived-knowledge.md) adds private imports, immutable scoped provenance and source checks reused by retrieval and sharing. Production transport and external cross-tool acceptance remain pending.
