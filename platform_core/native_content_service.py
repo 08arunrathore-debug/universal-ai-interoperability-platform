@@ -81,7 +81,7 @@ def load_config(path):
     return _load_config(path,workload=False)
 
 
-def _load_config(path,*,workload,task=False,a2a=False,action=False,outbox=False,mcp=False,project_admin=False,membership_admin=False,application_admin=False,identity_admin=False,policy_admin=False,policy_expansion=False,document_governance=False,management_dashboard=False):
+def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,outbox=False,mcp=False,project_admin=False,membership_admin=False,application_admin=False,identity_admin=False,policy_admin=False,policy_expansion=False,document_governance=False,management_dashboard=False):
     try:
         source=_private(str(path))
         obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
@@ -113,7 +113,7 @@ def _load_config(path,*,workload,task=False,a2a=False,action=False,outbox=False,
             raise ValueError("bounded health interval required")
         endpoint=NativeEndpoint(obj["host"],obj["db_port"])
         roles=obj["roles"]
-        if sum((task,a2a,action,outbox,mcp,project_admin,membership_admin,application_admin,identity_admin,policy_admin,policy_expansion,document_governance,management_dashboard))>1 or ((outbox or a2a) and not workload) or ((project_admin or membership_admin or application_admin or identity_admin or policy_admin or policy_expansion or document_governance or management_dashboard) and workload):
+        if sum((task,a2a,n8n,action,outbox,mcp,project_admin,membership_admin,application_admin,identity_admin,policy_admin,policy_expansion,document_governance,management_dashboard))>1 or ((outbox or a2a or n8n) and not workload) or ((project_admin or membership_admin or application_admin or identity_admin or policy_admin or policy_expansion or document_governance or management_dashboard) and workload):
             raise ValueError("one fixed service profile required")
         embedding=None
         if management_dashboard:
@@ -132,6 +132,10 @@ def _load_config(path,*,workload,task=False,a2a=False,action=False,outbox=False,
             profiles=("membership-admin",)
         elif project_admin:
             profiles=("project-admin",)
+        elif n8n:
+            profiles=("intent",)
+            if obj["audience"]!=f'https://127.0.0.1:{obj["port"]}/n8n/events':
+                raise ValueError("exact loopback n8n resource audience required")
         elif a2a:
             profiles=("intent","attempt")
             if obj["audience"]!=f'https://127.0.0.1:{obj["port"]}/a2a':
