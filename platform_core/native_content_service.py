@@ -75,6 +75,8 @@ class ServiceConfig:
     schema_version:int=18
     recovery_activation:str | None=None
     require_project_claim_fence:bool=False
+    monitor_snapshot:Path | None=None
+    monitor_operators:frozenset=frozenset()
 
 
 def load_config(path):
@@ -94,6 +96,8 @@ def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,out
         # Only the private mTLS task-worker profile may opt into the fence.
         if task and workload and type(obj) is dict and "require_project_claim_fence" in obj:
             fields=fields|{"require_project_claim_fence"}
+        if management_dashboard and type(obj) is dict and ("monitor_snapshot" in obj or "monitor_operators" in obj):
+            fields=fields|{"monitor_snapshot","monitor_operators"}
         if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
             raise ValueError("unsupported configuration")
         require_project_claim_fence=obj.get("require_project_claim_fence",False)
@@ -191,13 +195,25 @@ def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,out
             if ident in bindings:
                 raise ValueError("duplicate identity")
             bindings[ident]=Principal(row["tenant"],row["user"])
+        snapshot=None
+        operators=frozenset()
+        if "monitor_snapshot" in obj:
+            snapshot=_private(obj["monitor_snapshot"])
+            if snapshot in {source,*paths,*(item[2] for item in specs)}:
+                raise ValueError("distinct operations snapshot required")
+            subjects=obj["monitor_operators"]
+            if (type(subjects) is not list or not 1<=len(subjects)<=1000
+                    or any(type(subject) is not str or (obj["issuer"],subject) not in bindings for subject in subjects)
+                    or len(set(subjects))!=len(subjects)):
+                raise ValueError("explicit mapped host operators required")
+            operators=frozenset(bindings[(obj["issuer"],subject)] for subject in subjects)
         binding_type=NativeHumanBindings
         if workload:
             from .postgres_workload_api import NativeServiceBindings
             binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
             binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
-            paths[5] if workload else None,embedding,schema_version,recovery_activation,require_project_claim_fence)
+            paths[5] if workload else None,embedding,schema_version,recovery_activation,require_project_claim_fence,snapshot,operators)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 

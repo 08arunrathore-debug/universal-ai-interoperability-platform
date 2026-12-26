@@ -120,8 +120,69 @@ class NativeMonitorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({t["service"] for t in result["transitions"] if t["transition"]=="recovery"},set(ADMIN_SERVICES))
             self.assertTrue(all(result["services"][n]["samples"]==2 for n in ADMIN_SERVICES))
 
+    async def test_snapshot_export_and_freshness(self):
+        from platform_core.native_monitor_snapshot import export_snapshot, MonitorSnapshot
+        import subprocess
+        import sys
+        config=self.config()
+        with self.assertRaises(MonitorError):
+            export_snapshot(config)
+        async def fake(target):
+            return Sample("denied" if target.name=="outbox" else "ready",12)
+        with patch("platform_core.native_health_monitor.probe",side_effect=fake):
+            await run_cycle(config)
+            await run_cycle(config)
+        before=config.state.read_bytes()
+        snapshot=export_snapshot(config)
+        self.assertEqual(config.state.read_bytes(),before)
+        result=subprocess.run([sys.executable,"-m","platform_core.native_health_monitor","snapshot",
+            "--config",str(self.root/"monitor.json")],capture_output=True,text=True,check=True)
+        self.assertEqual(json.loads(result.stdout),snapshot)
+        source=MonitorSnapshot(self.file("snapshot.json",json.dumps(snapshot)))
+        report=source.read(now=snapshot["checked_at"])
+        self.assertEqual(report["ready_services"],16)
+        self.assertEqual(report["active_alerts"],1)
+        self.assertEqual(report["services"]["outbox"]["samples"],"2")
+        self.assertFalse(report["all_ready"])
+        self.assertTrue(report["complete_inventory"])
+        stale=source.read(now=snapshot["checked_at"]+181)
+        self.assertTrue(stale["stale"])
+        self.assertIsNone(stale["all_ready"])
+        self.obj["failure_threshold"]=3
+        with self.assertRaises(MonitorError):
+            export_snapshot(self.config())
+        snapshot["services"]["outbox"]["alert_active"]=False
+        self.file("snapshot.json",json.dumps(snapshot))
+        with self.assertRaises(MonitorError):
+            source.read()
+        snapshot["services"]["outbox"]["alert_active"]=True
+        self.file("snapshot.json",json.dumps(snapshot).replace('"inventory_version": 2','"inventory_version": 2,"inventory_version": 2'))
+        with self.assertRaises(MonitorError):
+            source.read()
+
+    async def test_legacy_snapshot_is_partial(self):
+        from platform_core.native_monitor_snapshot import export_snapshot, MonitorSnapshot
+        self.obj["version"]=1
+        self.obj["services"]={k:v for k,v in self.obj["services"].items() if k in LEGACY_SERVICES}
+        config=self.config()
+        async def fake(target):
+            return Sample("ready",1)
+        with patch("platform_core.native_health_monitor.probe",side_effect=fake):
+            await run_cycle(config)
+        snapshot=export_snapshot(config)
+        source=MonitorSnapshot(self.file("snapshot.json",json.dumps(snapshot)))
+        result=source.read()
+        self.assertFalse(result["complete_inventory"])
+        self.assertEqual(result["monitored_services"],9)
+        self.assertTrue(result["all_ready"])
+        snapshot["services"].pop("outbox")
+        self.file("snapshot.json",json.dumps(snapshot))
+        with self.assertRaises(MonitorError):
+            source.read()
+
     def test_invalid_inventory_version(self):
         for version in (True,0,3,"2"):
             self.obj["version"]=version
             with self.assertRaises(MonitorError):
                 self.config()
+
