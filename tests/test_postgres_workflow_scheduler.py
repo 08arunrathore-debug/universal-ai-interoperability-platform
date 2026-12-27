@@ -6,7 +6,8 @@ from platform_core.context_store import AccessDenied, Conflict, IntegrityError, 
 from platform_core.postgres_persistence import PersistenceError, PostgresDatabase, PostgresTarget
 from platform_core.postgres_execution_admission import ProjectPollLockConflict, _project_poll_lock_key
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
-from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+from platform_core.postgres_workflow_scheduler import (PostgresWorkflowScheduler, ProjectSupervisorContention,
+    ProjectSupervisorGuardLost, _supervision_lock_key)
 from test_postgres_execution_attempts import AttemptFixture
 
 
@@ -154,6 +155,37 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
     def notify_admission(self,tenant="t",kind="execution.admitted"):
         self.f.db.execute("INSERT INTO uai_persistence.execution_outbox VALUES (?,?,?,?,?,?)",
             (tenant,"p","event",self.child,kind,self.clock.timestamp()))
+
+    def test_supervision_guard_is_scoped_and_authorized_before_lock(self):
+        self.prepare_poll()
+        guarded=self.outbox_scheduler(project_fence=True)
+        pins=((self.workflow,self.digest),)
+        self.f.poll_lock_result=(False,)
+        self.f.calls.clear()
+        with self.assertRaises(IntegrityError):
+            with guarded.supervision_guard(self.w,"p",((self.workflow,"sha256:"+"0"*64),)):
+                self.fail("invalid graph")
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
+        with self.assertRaises(ProjectSupervisorContention):
+            with guarded.supervision_guard(self.w,"p",pins):
+                self.fail("contended guard")
+        self.assertTrue(any("pg_try_advisory_xact_lock" in sql and args==(_supervision_lock_key(self.w,"p"),)
+            for sql,args in self.f.calls))
+        self.assertNotEqual(_supervision_lock_key(self.w,"p"),_project_poll_lock_key(self.w,"p"))
+        for result in (None,(1,)):
+            self.f.poll_lock_result=result
+            with self.assertRaises(ProjectSupervisorGuardLost):
+                with guarded.supervision_guard(self.w,"p",pins):
+                    self.fail("invalid lock result")
+        self.f.poll_lock_result=(True,)
+        with guarded.supervision_guard(self.w,"p",pins) as check:
+            check()
+            self.f.fail=("SELECT 1","XX000")
+            try:
+                with self.assertRaises(ProjectSupervisorGuardLost):
+                    check()
+            finally:
+                self.f.fail=None
 
     def test_poll_requires_durable_event_and_assigned_worker(self):
         scheduler=self.prepare_poll()

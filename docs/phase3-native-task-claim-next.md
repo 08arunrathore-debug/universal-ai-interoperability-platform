@@ -380,3 +380,5 @@ one commit and one advisory contention or SSI conflict are acceptable.
 The TLS fixture checks the direct HTTP 409 during contention and verifies
 the admitted state is unchanged. No persistent supervisor lease, migration,
 automatic retry or dispatch is introduced.
+
+The trusted workflow supervisor has an optional [bounded-run cross-host guard](phase3-native-workflow-controlled-service.md#optional-cross-host-bounded-supervision-guard) using a distinct advisory lock. This task polling client does not participate in that guard; it retains local journal and native claim transaction protection.

@@ -4,6 +4,8 @@ No provider invocation, new schema, or automatic execution. The
 existing execution role performs graph validation and reservation in the
 same serializable transaction. A workflow identity never grants task access.
 """
+from contextlib import contextmanager
+import hashlib
 import json
 import re
 
@@ -32,6 +34,24 @@ class PinnedClaimFenceConflict(Conflict):
         super().__init__("workflow worker has an unresolved claim in pinned scope; inspect current state")
 
 
+class ProjectSupervisorContention(Conflict):
+    """Another cooperating bounded supervisor holds this project/worker guard."""
+    def __init__(self):
+        super().__init__("project worker supervision already active; inspect current state")
+
+
+class ProjectSupervisorGuardLost(Conflict):
+    """The dedicated guard connection could no longer be verified."""
+    def __init__(self):
+        super().__init__("project worker supervision guard unavailable; inspect current state")
+
+
+def _supervision_lock_key(worker,project):
+    payload=json.dumps(["native-workflow-supervision-lock-v1",worker.tenant_id,project,
+                        worker.user_id],separators=(",",":"),ensure_ascii=True).encode("ascii")
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8],"big",signed=True)
+
+
 class PostgresWorkflowScheduler:
     """Select and reserve one ready task, then claim via the native task fence."""
 
@@ -48,6 +68,35 @@ class PostgresWorkflowScheduler:
         self._require_project_claim_fence = require_project_claim_fence
         self._admission = PostgresExecutionAdmission(database)
         self._tx = PostgresContextStore(database)._transaction
+
+    @contextmanager
+    def supervision_guard(self,worker,project,pins):
+        """Hold a distinct read-only transaction lock for a bounded supervisor.
+
+        Current graph authorization precedes acquisition. The guard is not
+        a claim token: every actual worker step uses fresh native transactions.
+        """
+        if not self._require_project_claim_fence or self._outbox is None:
+            raise ValueError("guarded native workflow scheduler required")
+        if type(pins) is not tuple or not pins:
+            raise ValueError("explicit workflow pins required")
+        cohort=self._validate_cohort(pins[0][0],pins[0][1],pins)
+        with self._tx(read_only=True) as conn:
+            self._cohort_graphs(conn,worker,project,cohort)
+            authorize_project(conn,worker,project,operation="task.outbox.deliver")
+            row=conn.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)",
+                (_supervision_lock_key(worker,project),)).fetchone()
+            if row is None or len(row)!=1 or type(row[0]) is not bool:
+                raise ProjectSupervisorGuardLost()
+            if not row[0]:
+                raise ProjectSupervisorContention()
+            def check():
+                try:
+                    if conn.execute("SELECT 1").fetchone()!=(1,):
+                        raise ProjectSupervisorGuardLost()
+                except Exception:
+                    raise ProjectSupervisorGuardLost() from None
+            yield check
 
     @staticmethod
     def _graph(conn, actor, project, workflow_id, digest, *, operation, subject, allow_closed=False):

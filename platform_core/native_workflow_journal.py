@@ -374,6 +374,17 @@ class NativeWorkflowJournal:
                 and counters["steps_finished"]==sum(outcomes.values())
                 and counters["steps_started"]>=counters["steps_finished"])
 
+    @staticmethod
+    def _blocker_counts(blocker,counters):
+        started,finished=counters.get("steps_started"),counters.get("steps_finished")
+        if type(started) is not int or type(finished) is not int:
+            return False
+        if blocker=="project_supervisor_contended":
+            return started==finished==0
+        if blocker=="project_supervisor_guard_lost":
+            return started in (finished,finished+1)
+        return started==finished+1
+
     @classmethod
     def _counters(cls,status):
         # Persist only explicit aggregate keys, never attention, identifiers,
@@ -386,7 +397,7 @@ class NativeWorkflowJournal:
             blocker=status["failure_blocker"]
             if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
                     or status["state"]!="failed" or status["errors"]!=1
-                    or status["steps_started"]!=status["steps_finished"]+1):
+                    or not cls._blocker_counts(blocker,status)):
                 raise ValueError("invalid terminal supervisor blocker")
             counters["failure_blocker"]=blocker
         return counters
@@ -469,9 +480,7 @@ class NativeWorkflowJournal:
             if (type(blocker) is not str or blocker not in _FAILURE_BLOCKERS.values()
                     or state!="failed" or type(counters.get("errors")) is not int
                     or counters["errors"]!=1
-                    or type(counters.get("steps_started")) is not int
-                    or type(counters.get("steps_finished")) is not int
-                    or counters["steps_started"]!=counters["steps_finished"]+1):
+                    or not cls._blocker_counts(blocker,counters)):
                 raise RuntimeError("invalid journal failure blocker")
         if (set(counters)-{"failure_blocker"}!=_COUNTER_FIELDS
                 or not cls._valid_counter_values(counters)):

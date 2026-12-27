@@ -487,6 +487,26 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         self.review_ack(run,cleared["review_digest"])
         self.assertEqual(self.journal.snapshot()["pending_review"],0)
 
+    def test_supervisor_guard_blocker_requires_project_evidence(self):
+        other=self.task("historical-supervisor-guard")
+        graph=self.registry.create(self.a,"p",{other:[]})
+        self.pins=[WorkflowWorkerPin(self.w,"p",graph["workflow_id"],graph["content_hash"])]
+        run=self.journal.start(scope_digest(self.deployment,self.pins))
+        self.journal.finish(run,dict(status("failed"),steps_started=0,failure_blocker="project_supervisor_contended"))
+        pending=self.reconcile(run)
+        self.assertTrue(pending["project_claim_pending"])
+        self.assertEqual(pending["failure_blocker"],"project_supervisor_contended")
+        self.assertEqual(pending["assigned_claim_states"],{})
+        with self.assertRaisesRegex(RuntimeError,"project worker has an unresolved claim"):
+            self.review_ack(run,pending["review_digest"])
+        self.clock+=timedelta(seconds=90)
+        self.recover()
+        cleared=self.reconcile(run)
+        self.assertFalse(cleared["project_claim_pending"])
+        with self.assertRaisesRegex(RuntimeError,"review evidence changed"):
+            self.review_ack(run,pending["review_digest"])
+        self.review_ack(run,cleared["review_digest"])
+
     def test_recorded_pinned_blocker_does_not_expand_legacy_review_scope(self):
         other=self.task("historical-pinned-blocker")
         graph=self.registry.create(self.a,"p",{other:[]})

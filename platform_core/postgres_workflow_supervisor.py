@@ -1,10 +1,12 @@
 """Bounded, opt-in supervision of independently pinned native workflows."""
+from contextlib import nullcontext
 import math
 from threading import Event, Lock
 
 from .context_store import _identifier
 from .postgres_execution_admission import ProjectClaimFenceConflict, ProjectPollLockConflict
-from .postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
+from .postgres_workflow_scheduler import (PinnedClaimFenceConflict, PostgresWorkflowScheduler,
+    ProjectSupervisorContention, ProjectSupervisorGuardLost)
 from .postgres_workflow_worker import WorkflowWorkerPin
 
 _STEPS=("idle","completed","claim_acquired","inspection_required")
@@ -13,6 +15,8 @@ _FAILURE_BLOCKERS={
     ProjectClaimFenceConflict:"project_worker_claim_pending",
     ProjectPollLockConflict:"project_worker_claim_contended",
     PinnedClaimFenceConflict:"native_claim_inspection_required",
+    ProjectSupervisorContention:"project_supervisor_contended",
+    ProjectSupervisorGuardLost:"project_supervisor_guard_lost",
 }
 
 
@@ -25,7 +29,7 @@ class PostgresWorkflowSupervisor:
     across different pin sets or independent APIs.
     """
 
-    def __init__(self,scheduler,pins,*,max_rounds=60,interval_seconds=1.0):
+    def __init__(self,scheduler,pins,*,max_rounds=60,interval_seconds=1.0,require_cross_host_supervision=False):
         if (not isinstance(scheduler,PostgresWorkflowScheduler)
                 or type(pins) not in (tuple,list) or not 1<=len(pins)<=32
                 or any(type(pin) is not WorkflowWorkerPin for pin in pins)):
@@ -38,6 +42,10 @@ class PostgresWorkflowSupervisor:
                 or type(interval_seconds) not in (int,float)
                 or not math.isfinite(interval_seconds) or not 0.1<=interval_seconds<=60):
             raise ValueError("bounded supervision configuration required")
+        if (type(require_cross_host_supervision) is not bool or
+                (require_cross_host_supervision and getattr(scheduler,"_require_project_claim_fence",False) is not True)):
+            raise ValueError("cross-host supervision requires the project claim fence")
+        self._require_cross_host_supervision=require_cross_host_supervision
         self.scheduler,self.pins=scheduler,tuple(pins)
         self._cohort=tuple((p.workflow_id,p.expected_digest) for p in self.pins)
         self.max_rounds,self.interval_seconds=max_rounds,interval_seconds
@@ -104,37 +112,14 @@ class PostgresWorkflowSupervisor:
             if self._state!="ready":
                 raise RuntimeError("supervisor is single-use")
             self._state="running"
-        active=list(self.pins)
         try:
-            for round_number in range(1,self.max_rounds+1):
-                if stop.is_set():
-                    return self._finish("stopped")
-                with self._lock:
-                    self._rounds=round_number
-                for pin in tuple(active):
-                    if stop.is_set():
-                        return self._finish("stopped")
-                    with self._lock:
-                        self._started+=1
-                        self._in_flight=True
-                    # Completed pins remain in the cohort because current native
-                    # state/authorization may have changed since an earlier step.
-                    options={"_cohort":self._cohort} if len(self._cohort)>1 else {}
-                    outcome=self._report_step(pin,self.scheduler.worker_step(
-                        pin.principal,pin.project,pin.workflow_id,expected_digest=pin.expected_digest,**options))
-                    state=outcome["state"]
-                    with self._lock:
-                        self._counts[state]+=1
-                        self._in_flight=False
-                    if state in ("claim_acquired","inspection_required"):
-                        return self._finish(state,outcome)
-                    if state=="completed":
-                        active.remove(pin)
-                if not active:
-                    return self._finish("completed")
-                if stop.is_set() or (round_number<self.max_rounds and stop.wait(self.interval_seconds)):
-                    return self._finish("stopped")
-            return self._finish("poll_limit")
+            if stop.is_set():
+                return self._finish("stopped")
+            first=self.pins[0]
+            guard=(self.scheduler.supervision_guard(first.principal,first.project,self._cohort)
+                if self._require_cross_host_supervision else nullcontext(lambda: None))
+            with guard as check:
+                return self._poll(stop,check)
         except BaseException as exc:
             with self._lock:
                 self._failure_blocker=_FAILURE_BLOCKERS.get(type(exc))
@@ -143,3 +128,37 @@ class PostgresWorkflowSupervisor:
                 self._state="failed"
             raise
 
+
+    def _poll(self,stop,check):
+        active=list(self.pins)
+        for round_number in range(1,self.max_rounds+1):
+            if stop.is_set():
+                return self._finish("stopped")
+            with self._lock:
+                self._rounds=round_number
+            for pin in tuple(active):
+                if stop.is_set():
+                    return self._finish("stopped")
+                check()
+                with self._lock:
+                    self._started+=1
+                    self._in_flight=True
+                # Completed pins remain in the cohort because current native
+                # state/authorization may have changed since an earlier step.
+                options={"_cohort":self._cohort} if len(self._cohort)>1 else {}
+                outcome=self._report_step(pin,self.scheduler.worker_step(
+                    pin.principal,pin.project,pin.workflow_id,expected_digest=pin.expected_digest,**options))
+                check()
+                state=outcome["state"]
+                with self._lock:
+                    self._counts[state]+=1
+                    self._in_flight=False
+                if state in ("claim_acquired","inspection_required"):
+                    return self._finish(state,outcome)
+                if state=="completed":
+                    active.remove(pin)
+            if not active:
+                return self._finish("completed")
+            if stop.is_set() or (round_number<self.max_rounds and stop.wait(self.interval_seconds)):
+                return self._finish("stopped")
+        return self._finish("poll_limit")

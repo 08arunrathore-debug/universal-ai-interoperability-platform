@@ -329,3 +329,53 @@ The v19 race fixtures additionally verify TLS on the competing connections;
 the recovered fixture retains the signed activation requirement and uses fresh,
 nonhistorical project scopes. Successful hosted CI is required before treating
 the acceptance as observed evidence.
+
+### Optional cross-host bounded supervision guard
+
+An operator may add `"require_cross_host_supervision": true` to the private
+workflow launcher configuration. This requires `"require_project_claim_fence":
+true`, an initialized local journal explicitly upgraded to v4, and the existing
+restricted execution/outbox roles. The default remains false; there is no new
+HTTP activation or authorization field. The local configuration check does not
+take a live guard or start a run. Only a bounded supervisor invocation uses it.
+
+Before the first step, the supervisor validates the complete ordered graph
+cohort and current workload claim/read/outbox authorization in a separate
+read-only serializable execution-role transaction. It then tries a nonblocking
+advisory transaction lock scoped to the authorized tenant/project/worker,
+independent of pin set, in a distinct namespace from the existing per-claim
+lock. This transaction stays open across the bounded invocation, including
+between-round waits. Its retained connection is probed immediately before
+and after each native worker step. The lock is released on commit, rollback or
+connection closure; the guarded invocation never waits for another holder or
+retries automatically. No owner credentials, new grant, migration or table is
+needed.
+
+Contention before any step records `project_supervisor_contended`; an invalid
+lock response or failed connection probe records `project_supervisor_guard_lost`.
+Both are historical identifier-free blockers, not evidence of a current lock
+or durable claim. The local journal refuses manual acknowledgement and requires
+fresh project-wide native evidence even when the current strict flag is omitted.
+An uncertain in-flight step is not reported as a clean acquisition or idle;
+inspect native records and the journal. A connection/transaction failure during
+guard setup or teardown also fails closed. No execution or dispatch is enabled.
+
+This is a cooperative, database-connected **bounded-run guard**, not a persistent
+lease, TTL renewal/fencing token, or guarantee of uninterrupted exclusivity
+under network loss. A lost guard can release while a separate claim transaction
+is in flight; the existing per-claim lock and serializable native predicate
+remain authoritative. Every step still reauthorizes against a fresh snapshot.
+The dedicated read-only transaction retains a connection and snapshot for the
+run, so deployment connection and idle-transaction limits must be reviewed;
+a timeout stops the run rather than silently acquiring another guard. Keep
+bounds conservative. The operator must enable this option consistently on
+participating workflow supervisors; unguarded workflow APIs, task polling
+clients and other databases do not participate.
+
+Required disposable PostgreSQL acceptance holds a real restricted-role guard
+over one graph, verifies a disjoint-pinned supervisor fails before its first
+step, confirms claim-next remains independent, and verifies release and unchanged
+native records. Unit tests cover guard lifetime across waits, connection probe
+loss, startup config, journal blocker counters and native review. Durable
+cross-host leases, task-poller integration, indefinitely running daemons and
+production activation remain outstanding.
