@@ -1,6 +1,7 @@
 """SQL-shaped fixture coverage for native context store; no live PG claims."""
 from contextlib import contextmanager
 import sqlite3
+from types import SimpleNamespace
 import unittest
 
 from platform_core.content_policy import ContentRejected
@@ -23,6 +24,7 @@ class Fixture:
         self.flags = []
         self.fail = None
         self.commit_failure = None
+        self.poll_lock_result = (True,)
         self.db.executescript("""
             ATTACH DATABASE ':memory:' AS uai_persistence;
             CREATE TABLE uai_persistence.projects(tenant_id,project_id,PRIMARY KEY(tenant_id,project_id));
@@ -64,6 +66,8 @@ class Fixture:
             raise SimulatedDriverError(self.fail[1])
         if sql == "SHOW transaction_isolation":
             return self.db.execute("SELECT 'serializable'")
+        if sql == "SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)":
+            return SimpleNamespace(fetchone=lambda: self.poll_lock_result)
         # Only syntax/placeholders differ; SQLite is not a PG isolation test.
         sql = (sql.replace("%s", "?").replace("pg_catalog.strpos", "instr")
                .replace("pg_catalog.lower", "lower").replace(' COLLATE "C"', ""))

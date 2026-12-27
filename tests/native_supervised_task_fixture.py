@@ -27,7 +27,7 @@ from platform_core.native_task_claim_reconciliation import TaskPollReviewScope, 
 from platform_core.native_content_service import build_deployment
 from platform_core.postgres_context_store import PostgresContextStore
 from platform_core.postgres_deployment_registry import DeploymentAdmin
-from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
+from platform_core.postgres_execution_admission import ExecutionBudgetAdmin, _acquire_project_poll_lock
 from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
@@ -223,6 +223,20 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 cohort_body={"task_ids":[task["task_id"]]}
                 test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
                     {"state":"idle","claim":None,"dispatch_enabled":False})
+                # A separate restricted-role connection holds the same lock.
+                # Rollback must release it without any native execution writes.
+                class RollbackPollLock(Exception):
+                    pass
+                try:
+                    with roles["execution"].transaction(read_only=False) as conn:
+                        _acquire_project_poll_lock(conn,worker,project)
+                        await call(w,"POST",claim_next_path,"worker",409,cohort_body)
+                        raise RollbackPollLock()
+                except RollbackPollLock:
+                    pass
+                test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
+                    {"state":"idle","claim":None,"dispatch_enabled":False})
+                await inventory_state("not_admitted",0)
                 await call(h,"POST",claim_next_path,"reviewer",404,cohort_body)
                 await call(w,"POST",claim_next_path,"reviewer",403,cohort_body)
                 await call(w,"POST",claim_next_path,"worker",422,{"task_ids":[]})

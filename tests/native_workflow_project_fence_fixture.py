@@ -5,7 +5,7 @@ The synchronization point observes the real predicate read; it does not replace
 the scheduler's database query, validation, claim, or transaction handling.
 """
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, local
+from threading import Barrier, Event, local
 import time
 from unittest.mock import patch
 
@@ -13,7 +13,8 @@ from platform_core.context_store import Conflict, Principal
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.postgres_deployment_registry import DeploymentAdmin
 from platform_core.postgres_execution_admission import (
-    ExecutionBudgetAdmin, PostgresExecutionAdmission, ProjectClaimFenceConflict, project_claim_pending)
+    ExecutionBudgetAdmin, PostgresExecutionAdmission, ProjectClaimFenceConflict,
+    ProjectPollLockConflict, _acquire_project_poll_lock, project_claim_pending)
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_worker_recovery import PostgresWorkerRecovery
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
@@ -100,6 +101,32 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertEqual(sum(row[3] for row in before["admissions"]),32)
     for name in ("claims","attempts","outcomes","consents","leases","receipts"):
         test.assertEqual(before[name],[])
+    # Two actual claim-next transactions on independent restricted-role
+    # connections contend even with disjoint cohorts. Hold the first just
+    # after the real PostgreSQL lock, without replacing any database query.
+    acquired,released=Event(),Event()
+    def hold_first(conn,principal,scope):
+        _acquire_project_poll_lock(conn,principal,scope)
+        acquired.set()
+        if not released.wait(20):
+            raise RuntimeError("poll lock test release timeout")
+    def poll(ident):
+        return PostgresExecutionAdmission(roles["execution"],
+            require_project_claim_fence=True).claim_next(worker,project,[ident])
+    with patch("platform_core.postgres_execution_admission._acquire_project_poll_lock",side_effect=hold_first):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first=pool.submit(poll,"missing-one")
+            try:
+                test.assertTrue(acquired.wait(10))
+                second=pool.submit(poll,"missing-two")
+                with test.assertRaises(ProjectPollLockConflict):
+                    second.result(timeout=10)
+            finally:
+                released.set()
+            test.assertEqual(first.result(timeout=20),
+                {"state":"idle","claim":None,"dispatch_enabled":False})
+    test.assertEqual(poll("missing-two"),{"state":"idle","claim":None,"dispatch_enabled":False})
+    test.assertEqual(snapshot(),before)
     gate=Barrier(2,timeout=20)
 
     def observe_empty_predicate(conn,pending,observations):
