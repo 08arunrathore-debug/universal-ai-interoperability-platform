@@ -4,6 +4,7 @@ This layer reserves output-token allowance, not money or provider usage.
 No model invocation or external action is implemented here. Unknown claim
 outcomes must be investigated, never retried as an executable task.
 """
+import hashlib
 import json
 from uuid import uuid4
 
@@ -83,6 +84,29 @@ class ProjectClaimFenceConflict(Conflict):
     """An authorized project/worker predicate actually found an unresolved claim."""
     def __init__(self):
         super().__init__("project worker has an unresolved claim; inspect current state")
+
+
+class ProjectPollLockConflict(Conflict):
+    """An authorized project/worker claim-next transaction is contended."""
+    def __init__(self):
+        super().__init__("project worker claim poll already active; inspect current state")
+
+
+def _project_poll_lock_key(principal,project):
+    # Domain-separated, unambiguous, stable across processes and hosts.
+    payload=json.dumps(["native-task-claim-next-lock-v1",principal.tenant_id,project,
+        principal.user_id],separators=(",",":"),ensure_ascii=True).encode("ascii")
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8],"big",signed=True)
+
+
+def _acquire_project_poll_lock(conn,principal,project):
+    """Authorized callers only; automatically released at transaction end."""
+    row=conn.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)",
+        (_project_poll_lock_key(principal,project),)).fetchone()
+    if row is None or len(row)!=1 or type(row[0]) is not bool:
+        raise IntegrityError("invalid project poll lock result")
+    if not row[0]:
+        raise ProjectPollLockConflict()
 
 
 def project_claim_pending(conn,principal,project):
@@ -219,6 +243,7 @@ class PostgresExecutionAdmission:
             key=(principal.tenant_id,project)
             if _subject(conn,*key,principal.user_id)[1]!="service":
                 raise AccessDenied("service worker required")
+            _acquire_project_poll_lock(conn,principal,project)
             if project_claim_pending(conn,principal,project):
                 raise ProjectClaimFenceConflict()
             selected=None

@@ -319,3 +319,34 @@ any new run. Native authorization, current assignment and project/worker
 claim fencing remain authoritative on every request. The journal is a
 single cooperative host-local fence, not a distributed queue,
 cross-host lease, permanent daemon or proof of production readiness.
+
+## Cross-host claim-next transaction contention guard
+
+After current claim/read authorization and service-worker validation, the
+claim-next transaction attempts a nonblocking PostgreSQL transaction advisory
+lock keyed by the tenant, project and worker (not the caller's cohort).
+Competing claim-next requests to the same database therefore cannot overlap
+inside this guarded section, even if they originate from different hosts or
+supply disjoint cohorts. Contention fails with the existing identifier-free
+HTTP 409 inspection response; it is not idle and is never automatically retried.
+The lock is released by commit, rollback or connection loss, including idle
+transactions; there are no new schema objects or persistent lease records.
+The stable, domain-separated SHA-256 key is truncated to a signed 64-bit
+integer, so a theoretical collision conservatively rejects unrelated requests.
+
+This is cooperative coordination inside PostgreSQL, not a cross-host process
+lease: it does not hold a lock during cooldown or between requests. A serializable
+snapshot can predate another transaction's commit; the durable project/worker
+predicate and same-transaction claim revalidation remain essential, including
+for known-ID or workflow claims that do not take this advisory lock. Neither
+the lock nor a successful claim authorizes dispatch. Independent databases,
+noncooperating clients and ambiguous results still require existing safeguards
+and operator inspection.
+
+The required disposable PostgreSQL acceptance fixture exercises overlapping
+claim-next transactions with independent restricted-role connections and
+disjoint cohorts, checks unchanged persisted evidence and release on commit,
+and retains the existing direct/workflow claim race. The supervised TLS fixture
+also checks HTTP 409 during a held lock and successful idle after rollback.
+SQL-shaped tests cover authorization ordering, key scope and malformed results;
+they do not establish real PostgreSQL behavior.

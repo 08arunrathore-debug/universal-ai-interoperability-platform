@@ -2,11 +2,12 @@
 import unittest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
-from platform_core.context_store import AccessDenied, Conflict, NotFound, IntegrityError
+from platform_core.context_store import AccessDenied, Conflict, NotFound, IntegrityError, Principal
 from platform_core.content_policy import ContentRejected
 from platform_core.postgres_persistence import PersistenceError
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
-from platform_core.postgres_execution_admission import PostgresExecutionAdmission
+from platform_core.postgres_execution_admission import (PostgresExecutionAdmission,
+    ProjectPollLockConflict, _project_poll_lock_key)
 from test_postgres_execution_admission import AdmissionFixture
 
 
@@ -122,6 +123,35 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         self.assertFalse(result["dispatch_enabled"])
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)
         self.assertEqual(self.f.db.execute("SELECT SUM(tokens) FROM uai_persistence.execution_admissions").fetchone()[0],512)
+
+    def test_claim_next_poll_lock_scope_and_fail_closed(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        key=_project_poll_lock_key(self.w,"p")
+        self.assertEqual(key,_project_poll_lock_key(Principal(self.w.tenant_id,self.w.user_id),"p"))
+        self.assertTrue(-(2**63)<=key<2**63)
+        self.assertEqual(len({key,_project_poll_lock_key(self.w,"q"),
+            _project_poll_lock_key(self.w2,"p"),_project_poll_lock_key(Principal("other",self.w.user_id),"p")}),4)
+        self.finish(self.start())
+        other=self.task("contended")
+        self.admit(other)
+        self.f.poll_lock_result=(False,)
+        self.f.calls.clear()
+        with self.assertRaises(ProjectPollLockConflict):
+            guarded.claim_next(self.w,"p",[other])
+        self.assertTrue(any("pg_try_advisory_xact_lock" in sql and args==(key,)
+            for sql,args in self.f.calls))
+        self.assertFalse(any("execution_admissions WHERE" in sql or "INSERT INTO" in sql
+            for sql,args in self.f.calls))
+        for malformed in (None,(),(1,),(True,True)):
+            self.f.poll_lock_result=malformed
+            with self.assertRaises(IntegrityError):
+                guarded.claim_next(self.w,"p",[other])
+        self.f.calls.clear()
+        with self.assertRaises(AccessDenied):
+            guarded.claim_next(self.r,"p",[other])
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,args in self.f.calls))
+        self.f.poll_lock_result=(True,)
+        self.assertEqual(guarded.claim_next(self.w,"p",[other])["claim"]["task_id"],other)
 
     def test_claim_next_completed_skip_and_atomic_failure(self):
         guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
