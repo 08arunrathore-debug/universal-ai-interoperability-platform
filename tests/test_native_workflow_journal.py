@@ -230,7 +230,7 @@ class JournalTests(unittest.TestCase):
             self.journal.finish(run,status())
 
     def test_fixed_blocker_is_durable_and_unknown_codes_cannot_be_persisted(self):
-        for code in ("project_worker_claim_pending","native_claim_inspection_required"):
+        for code in ("project_worker_claim_pending","project_worker_claim_contended","native_claim_inspection_required"):
             run=self.journal.start("a"*64)
             self.journal.finish(run,dict(status("failed"),failure_blocker=code))
             reopened=NativeWorkflowJournal(self.path)

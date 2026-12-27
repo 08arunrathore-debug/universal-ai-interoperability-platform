@@ -3,7 +3,7 @@ import math
 from threading import Event, Lock
 
 from .context_store import _identifier
-from .postgres_execution_admission import ProjectClaimFenceConflict
+from .postgres_execution_admission import ProjectClaimFenceConflict, ProjectPollLockConflict
 from .postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
 from .postgres_workflow_worker import WorkflowWorkerPin
 
@@ -11,6 +11,7 @@ _STEPS=("idle","completed","claim_acquired","inspection_required")
 # Only explicit native conflict types may produce these identifier-free codes.
 _FAILURE_BLOCKERS={
     ProjectClaimFenceConflict:"project_worker_claim_pending",
+    ProjectPollLockConflict:"project_worker_claim_contended",
     PinnedClaimFenceConflict:"native_claim_inspection_required",
 }
 
@@ -141,3 +142,4 @@ class PostgresWorkflowSupervisor:
                 self._in_flight=False
                 self._state="failed"
             raise
+

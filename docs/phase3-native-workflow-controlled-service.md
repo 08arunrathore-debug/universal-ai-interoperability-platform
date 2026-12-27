@@ -109,7 +109,7 @@ python -m platform_core.native_workflow_launcher acknowledge-reviewed --config /
 
 The command revalidates runtime authorization and scope, and re-observes evidence under the local journal lock. If the evidence changed, access fails, or an assigned claim is still claimed, started or expired, it refuses to acknowledge. An unknown terminal outcome still requires independent human assessment and is not permission to retry. A receipt and the acknowledgement timestamp commit together in SQLite; failure does not clear the pending review. The prior outcome is unchanged. History shows the receipt for evidence-bound review and null for legacy manual acknowledgements in version 2. Journal inventory validation first checks every run record across supported local versions, including identifiers, scope fingerprints, canonical timezone-aware timestamps, eligible acknowledgement states and bounded aggregate terminal counters. Unexpected or duplicate JSON fields, invalid counter types or totals, and inconsistent started/terminal records fail closed before history output, startup, preflight or review; started records can legitimately retain null counters, including after an external inspection. Clock ordering is not inferred across observation sources. Journal inventory validation also checks every stored review receipt, even outside the history page, for an existing eligible run, matching scope and acknowledgement timestamp, bounded digest and canonical timezone-aware timestamps. Version 3 and later also validate all startup receipt linkage, digests and observation timestamps before native inspection. Acknowledged v4 guarded runs must retain their evidence-bound review receipt; a missing receipt blocks subsequent starts, history and review. Legacy records without a guarded policy may legitimately have no receipt. These checks detect incomplete or inconsistent evidence, not coordinated local tampering or removal of optional evidence. No provider or execution dispatch is called.
 
-When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay. A recorded project-wide conflict requires fresh project/worker claim evidence in both reconciliation and evidence-bound acknowledgement, even when the current strict flag is omitted or false. A recorded pinned-cohort conflict alone does not expand legacy review scope. Both recorded conflict codes require evidence-bound acknowledgement; the manual command refuses them regardless of journal version, even after native resolution. For v1, explicitly upgrade before recording the receipt. Invalid blocker counters also prevent manual acknowledgement. Earlier acknowledgements are not retroactively changed.
+When a run records an allowlisted runtime `failure_blocker`, reconciliation includes that historical code and binds it into the review digest. A changed code invalidates an earlier review digest; malformed stored blocker evidence fails before native access. Legacy records without a blocker retain their digest contract. The historical code does not prove a current blocker or grant permission to replay. A recorded project-wide conflict or project claim contention requires fresh project/worker claim evidence in both reconciliation and evidence-bound acknowledgement, even when the current strict flag is omitted or false. A recorded pinned-cohort conflict alone does not expand legacy review scope. All recorded conflict codes require evidence-bound acknowledgement; the manual command refuses them regardless of journal version, even after native resolution. For v1, explicitly upgrade before recording the receipt. Invalid blocker counters also prevent manual acknowledgement. Earlier acknowledgements are not retroactively changed.
 
 The digest is a correlation fingerprint, not a signature, authenticated operator identity, historical attribution or global database fence. The execution and outbox snapshots remain separate; other authorized activity may change the database after inspection. A review receipt attests matching observed evidence and explicit operator consent, not proof of success or permission to replay. No new PostgreSQL grants, migrations, or production activation are required.
 
@@ -178,7 +178,9 @@ graph and service authorization, before outbox polling, and again inside the
 same serializable transaction as acquisition of a new claim. It returns only
 an identifier-free conflict for an unpinned claim; the worker/supervisor stops
 without retry, and the operator must inspect the existing native records.
-Between cooperating guarded claim transactions, PostgreSQL's serializable
+All guarded claim writes take the same nonblocking transaction advisory lock
+(see [unified contention](phase3-native-task-claim-next.md#unified-guarded-native-claim-contention))
+after validation and before insertion. Between cooperating guarded claim transactions, PostgreSQL's serializable
 predicate reads prevent both disjoint pins from observing an empty scope and
 committing a new claim. No process-local mutex, new table, owner credentials,
 or grants are required. A committed claim remains a barrier across restarts
@@ -273,7 +275,7 @@ PostgreSQL connections and admission notification reads. A bounded test-only
 barrier pauses both serializable write transactions after the genuine empty
 project/worker predicate read, before either can insert a claim. The test
 requires different PostgreSQL backend PIDs, the restricted execution role,
-exactly one committed claim and one transaction conflict, with no retry.
+exactly one committed claim and one advisory-contention or serialization conflict, with no retry.
 
 An owner read-only inventory verifies that the losing transaction leaves no
 claim, audit event or outbox event; both existing reservations are unchanged
@@ -303,7 +305,7 @@ uses the guarded direct admission service and the other uses the guarded
 workflow scheduler, including its separate immutable outbox notification
 read. Both real write transactions must observe the empty shared predicate
 on different serializable connections before proceeding. Exactly one commits;
-the other receives a serialization conflict without a claim, audit or outbox
+the other receives an advisory-contention or serialization conflict without a claim, audit or outbox
 write. The losing path remains fenced after expiry; explicit human quarantine
 permits its independently admitted claim, which is also quarantined. The
 fixture verifies exact claim, audit and event deltas and no dispatch or
@@ -315,7 +317,7 @@ independent guarded execution service instances and no workflow graph or
 notification access on either acquisition path. The same bounded barrier
 observes both genuine empty predicate reads on distinct serializable
 restricted-role connections (TLS in v19). Exactly one commits and one
-serialization conflict leaves no durable claim, audit or outbox write.
+advisory-contention or serialization conflict leaves no durable claim, audit or outbox write.
 A fresh direct service must reject the losing task before and after expiry
 until explicit human quarantine, then acquire and quarantine that task.
 Exact claim, audit, outbox and reservation inventories and zero dispatch

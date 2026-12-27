@@ -338,7 +338,9 @@ This is cooperative coordination inside PostgreSQL, not a cross-host process
 lease: it does not hold a lock during cooldown or between requests. A serializable
 snapshot can predate another transaction's commit; the durable project/worker
 predicate and same-transaction claim revalidation remain essential, including
-for known-ID or workflow claims that do not take this advisory lock. Neither
+for known-ID or workflow claims. All opt-in guarded claim writes now take
+the same advisory lock immediately before insertion; legacy factories with
+the project fence disabled do not participate. Neither
 the lock nor a successful claim authorizes dispatch. Independent databases,
 noncooperating clients and ambiguous results still require existing safeguards
 and operator inspection.
@@ -350,3 +352,31 @@ and retains the existing direct/workflow claim race. The supervised TLS fixture
 also checks HTTP 409 during a held lock and successful idle after rollback.
 SQL-shaped tests cover authorization ordering, key scope and malformed results;
 they do not establish real PostgreSQL behavior.
+
+
+## Unified guarded native claim contention
+
+Direct task claims and workflow claim writes with the trusted project claim
+fence enabled now take the same transaction advisory lock as guarded task
+claim-next, after current admission binding validation and the serializable
+project predicate, before any claim or audit insert. Workflow claim-next and
+worker-step use this shared final write path; their separate read-only outbox
+observations do not acquire a lock. Read-only handoff remains available under
+contention. All three write paths return the existing sanitized conflict, not
+idle or retry. Legacy callers with the fence disabled remain unchanged.
+
+A workflow supervisor records a separate fixed
+`project_worker_claim_contended` historical blocker; it is not proof of
+an unresolved durable claim. Evidence-bound acknowledgement must reobserve
+the whole project/worker predicate even when the current configuration omits
+the strict flag. No observation proves the lock is still held, authorizes a
+retry, or replaces the native claim/dispatch checks.
+
+Required live PostgreSQL acceptance holds the same key from an independent
+restricted-role connection and verifies direct and workflow acquisitions fail
+without writes while handoff succeeds. Existing real parallel workflow,
+mixed and direct races still observe both empty serializable predicates;
+one commit and one advisory contention or SSI conflict are acceptable.
+The TLS fixture checks the direct HTTP 409 during contention and verifies
+the admitted state is unchanged. No persistent supervisor lease, migration,
+automatic retry or dispatch is introduced.
