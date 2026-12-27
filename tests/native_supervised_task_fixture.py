@@ -223,6 +223,17 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 cohort_body={"task_ids":[task["task_id"]]}
                 test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
                     {"state":"idle","claim":None,"dispatch_enabled":False})
+                batch_path="/v1/projects/"+project+"/execution/claim-batch"
+                batch_body={**cohort_body,"max_rounds":2,"interval_ms":100}
+                test.assertEqual(await call(w,"POST",batch_path,"worker",200,batch_body),
+                    dict(state="poll_limit",claim=None,dispatch_enabled=False,rounds=2))
+                await call(h,"POST",batch_path,"reviewer",404,batch_body)
+                await call(w,"POST",batch_path,"reviewer",403,batch_body)
+                for invalid in ({"max_rounds":True},{"max_rounds":4},{"interval_ms":99},{"interval_ms":1001}):
+                    await call(w,"POST",batch_path,"worker",422,{**batch_body,**invalid})
+                with roles["execution"].transaction(read_only=True) as conn:
+                    _acquire_project_supervision_lock(conn,worker,project)
+                    await call(w,"POST",batch_path,"worker",409,batch_body)
                 # A separate restricted-role connection holds the same lock.
                 # Rollback must release it without any native execution writes.
                 class RollbackPollLock(Exception):
@@ -535,9 +546,14 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     first,second=admitted_pair
                     before=inventory()
                     cohort_path="/v1/projects/"+fence_project+"/execution/claim-next"
-                    async def acquire(candidate,ordered):
-                        selected=await call(w,"POST",cohort_path,"worker",200,
-                            {"task_ids":[item[2] for item in ordered]})
+                    async def acquire(candidate,ordered,*,batch=False):
+                        body={"task_ids":[item[2] for item in ordered]}
+                        if batch:
+                            selected=await call(w,"POST",cohort_path.replace("claim-next","claim-batch"),"worker",200,
+                                {**body,"max_rounds":2,"interval_ms":100})
+                            test.assertEqual(selected["rounds"],1)
+                        else:
+                            selected=await call(w,"POST",cohort_path,"worker",200,body)
                         test.assertEqual(selected["state"],"claim_acquired")
                         test.assertFalse(selected["dispatch_enabled"])
                         acquired=selected["claim"]
@@ -575,7 +591,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(result["status"],"unknown")
                         test.assertFalse(result["dispatch_enabled"])
 
-                    first_claim=await acquire(first,[first,second])
+                    first_claim=await acquire(first,[first,second],batch=True)
                     after=inventory()
                     check_acquired(before,after,first,first_claim)
                     await blocked(second)

@@ -164,6 +164,8 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         test.assertEqual(contender.status()["steps_started"],0)
         test.assertEqual(contender.status()["failure_blocker"],"project_supervisor_contended")
         with test.assertRaises(ProjectSupervisorContention):
+            guarded.claim_batch(worker,project,["missing-one"],max_rounds=2,interval_ms=100)
+        with test.assertRaises(ProjectSupervisorContention):
             poll("missing-one")
         with test.assertRaises(ProjectSupervisorContention):
             poll(ident)
@@ -174,6 +176,32 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertEqual(poll("missing-one")["state"],"idle")
     with scheduler().supervision_guard(worker,project,((second_pin["workflow_id"],second_pin["content_hash"]),)) as check:
         check()
+    # A batch keeps the shared key between fresh write transactions.
+    waiting,released=Event(),Event()
+    class ControlledStop(Event):
+        def wait(self,timeout=None):
+            waiting.set()
+            if not released.wait(10):
+                raise RuntimeError("batch wait test release timeout")
+            return self.is_set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending=pool.submit(guarded.claim_batch,worker,project,["missing-one"],
+            max_rounds=2,interval_ms=100,stop=ControlledStop())
+        try:
+            test.assertTrue(waiting.wait(10))
+            with test.assertRaises(ProjectSupervisorContention):
+                poll("missing-two")
+            with test.assertRaises(ProjectSupervisorContention):
+                guarded.claim(worker,project,ident,binding=binding)
+            with test.assertRaises(ProjectSupervisorContention):
+                with scheduler().supervision_guard(worker,project,scope):
+                    test.fail("batch holds the shared key during idle wait")
+        finally:
+            released.set()
+        test.assertEqual(pending.result(timeout=10),
+            dict(state="poll_limit",claim=None,dispatch_enabled=False,rounds=2))
+    test.assertEqual(snapshot(),before)
+    test.assertEqual(poll("missing-two")["state"],"idle")
     # Conversely a real task claim-next transaction holding the shared
     # key prevents even an independently pinned workflow run from starting.
     acquired,released=Event(),Event()
@@ -789,7 +817,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     assert_direct_pair_blocked()
     quarantine(pair_winner,pair_claim["claim_id"],before_recovery=assert_direct_pair_blocked)
     before_remaining=snapshot()
-    pair_remaining=claim_direct(pair_loser)
+    batch=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True).claim_batch(
+        worker,project,[pair_loser],max_rounds=2,interval_ms=100)
+    test.assertEqual(batch["state"],"claim_acquired")
+    test.assertEqual(batch["rounds"],1)
+    pair_remaining=batch["claim"]
     test.assertEqual(pair_remaining["task_id"],pair_loser)
     test.assertFalse(pair_remaining["dispatch_enabled"])
     assert_claim_delta(before_remaining,snapshot(),pair_remaining)

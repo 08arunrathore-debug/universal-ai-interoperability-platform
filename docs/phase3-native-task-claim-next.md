@@ -390,3 +390,35 @@ The shared key is retained until the task transaction ends. Thus a protected wor
 The task poller uses its existing mTLS request and evidence-required journal; it does not receive a lock token or database credentials. A 409 terminates the entire supervised polling invocation and records inspection_required. Evidence-bound review observes current durable native records, not ownership or historical attribution of the advisory lock. Explicit review does not authorize replay; another request still has to acquire the key and pass native checks.
 
 Required disposable PostgreSQL tests check both contention directions on independent connections, unchanged evidence, release and actual guarded workflow acquisition. The supervised TLS fixture checks HTTP 409, unchanged inventory, journal stop and evidence-bound acknowledgement only after current native inspection. This is task transaction participation, not a task-supervisor-wide lock held across cooldown, persistent lease, or deployment activation. Legacy unguarded direct callers and separately invoked workflow APIs do not participate.
+
+## Bounded server-side guarded task batch
+
+The existing explicit fenced workload listener additionally exposes
+`POST /v1/projects/{project_id}/execution/claim-batch`. Its JSON body contains
+the same ordered unique `task_ids` cohort (1–32), strict integer
+`max_rounds` (1–3), and strict integer `interval_ms` (100–1000). The response
+contains `state` (`poll_limit` or `claim_acquired`), `rounds`, `claim` and
+`dispatch_enabled: false`. The human and non-opted-in listeners do not expose
+the endpoint. No new capability, database grant, or client-supplied lock token
+is introduced.
+
+One dedicated read-only native transaction holds the shared supervision key
+across all idle waits and rounds. Every round reauthorizes the service
+principal and uses a separate serializable write transaction with the
+existing per-claim lock and binding checks. The guard connection is probed
+before rounds, before insertion and after each step. Only an idle result
+allows another round; any conflict, malformed guard, persistence failure or
+uncertain outcome terminates the batch. Claim acquisition returns immediately.
+A disconnect or cancellation signals a cooperative stop; the 12-second
+start window prevents starting later steps, but cannot forcibly cancel a
+database transaction or guarantee a 12-second HTTP response. A disconnected
+or failed caller must inspect native records; never infer absence or replay.
+
+Required real PostgreSQL acceptance verifies contention from direct claims,
+disjoint cohort polls and guarded workflow supervision during the batch's
+idle wait, release and genuine claim acquisition with unchanged dispatch
+state. The required TLS fixture exercises route visibility, identity,
+strict bounds, contention, idle and claim responses. The existing journaled
+client still issues individual claim-next requests; batch-mode client review
+pins, journal integration, cross-batch cooldown coordination, durable leases,
+indefinite operation and production activation remain follow-up work.

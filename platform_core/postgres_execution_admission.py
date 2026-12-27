@@ -6,6 +6,8 @@ outcomes must be investigated, never retried as an executable task.
 """
 import hashlib
 import json
+from threading import Event
+from time import monotonic
 from uuid import uuid4
 
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier
@@ -21,6 +23,9 @@ from .provenance import native_policy
 _SCOPE="tenant_id=%s AND project_id=%s"
 _TASK=_SCOPE+" AND task_id=%s"
 MAX_CLAIM_COHORT=32
+MAX_CLAIM_BATCH_ROUNDS=3
+MAX_CLAIM_BATCH_INTERVAL_MS=1000
+CLAIM_BATCH_START_WINDOW_SECONDS=12
 
 
 def _audit(conn,key,actor,operation,ident):
@@ -256,6 +261,9 @@ class PostgresExecutionAdmission:
         No global queue, new consent, inference, or retry. All reads and the
         claim insert share the same serializable transaction.
         """
+        return self._claim_next(principal,project,self._cohort_ids(task_ids))
+
+    def _cohort_ids(self,task_ids):
         if not self._require_project_claim_fence:
             raise ValueError("claim-next requires project claim fence")
         if type(task_ids) is not list or not 1<=len(task_ids)<=MAX_CLAIM_COHORT:
@@ -263,6 +271,56 @@ class PostgresExecutionAdmission:
         ids=tuple(_identifier(ident,"task_id") for ident in task_ids)
         if len(set(ids))!=len(ids):
             raise ValueError("duplicate task identifier")
+        return ids
+
+    def claim_batch(self,principal,project,task_ids,*,max_rounds,interval_ms,stop=None):
+        """Bounded idle-only polling under one server-owned supervision guard.
+
+        Every round is a fresh authorized write transaction. Never retry a
+        failure or an uncertain claim; a successful claim terminates the batch.
+        """
+        ids=self._cohort_ids(task_ids)
+        if (type(max_rounds) is not int or not 1<=max_rounds<=MAX_CLAIM_BATCH_ROUNDS
+                or type(interval_ms) is not int or not 100<=interval_ms<=MAX_CLAIM_BATCH_INTERVAL_MS
+                or (stop is not None and not isinstance(stop,Event))):
+            raise ValueError("invalid bounded claim batch")
+        stop=Event() if stop is None else stop
+        deadline=monotonic()+CLAIM_BATCH_START_WINDOW_SECONDS
+
+        def active():
+            if stop.is_set() or monotonic()>=deadline:
+                raise Conflict("claim batch stopped; inspect current state")
+
+        active()
+        with self._tx(read_only=True) as conn:
+            authorize_project(conn,principal,project,operation="task.execution.claim")
+            authorize_project(conn,principal,project,operation="task.read")
+            if _subject(conn,principal.tenant_id,project,principal.user_id)[1]!="service":
+                raise AccessDenied("service worker required")
+            _acquire_project_supervision_lock(conn,principal,project)
+            def check():
+                try:
+                    if conn.execute("SELECT 1").fetchone()!=(1,):
+                        raise ProjectSupervisorGuardLost()
+                except Exception:
+                    raise ProjectSupervisorGuardLost() from None
+            def before_write():
+                active()
+                check()
+            for rounds in range(1,max_rounds+1):
+                before_write()
+                result=self._claim_next(principal,project,ids,supervision_check=before_write)
+                check()
+                if result["state"]=="claim_acquired":
+                    return dict(result,rounds=rounds)
+                if result["state"]!="idle":
+                    raise IntegrityError("invalid claim batch state")
+                active()
+                if rounds<max_rounds:
+                    stop.wait(interval_ms/1000)
+            return dict(state="poll_limit",claim=None,dispatch_enabled=False,rounds=max_rounds)
+
+    def _claim_next(self,principal,project,ids,*,supervision_check=None):
         # Local import avoids the admission/attempt module dependency cycle.
         from .postgres_execution_attempts import PostgresExecutionAttempts, _claim, _clock
         with self._tx(read_only=False) as conn:
@@ -272,7 +330,10 @@ class PostgresExecutionAdmission:
             if _subject(conn,*key,principal.user_id)[1]!="service":
                 raise AccessDenied("service worker required")
             _acquire_project_poll_lock(conn,principal,project)
-            _acquire_project_supervision_lock(conn,principal,project)
+            if supervision_check is None:
+                _acquire_project_supervision_lock(conn,principal,project)
+            else:
+                supervision_check()
             if project_claim_pending(conn,principal,project):
                 raise ProjectClaimFenceConflict()
             selected=None
@@ -298,7 +359,8 @@ class PostgresExecutionAdmission:
             ident,binding=selected
             # Recompute exact current admission and repeat the fence in the
             # same write transaction, just like a known-ID claim.
-            claim=self._claim_in_transaction(conn,principal,project,ident,binding)
+            claim=self._claim_in_transaction(conn,principal,project,ident,binding,
+                supervision_check=supervision_check)
             return dict(state="claim_acquired",claim=claim,dispatch_enabled=False)
 
     def handoff(self,principal,project,task_id):
@@ -331,7 +393,7 @@ class PostgresExecutionAdmission:
             raise ProjectClaimFenceConflict()
         return key,stored,tokens
 
-    def _claim_in_transaction(self,conn,principal,project,task_id,binding,*,guard_project_claim=False):
+    def _claim_in_transaction(self,conn,principal,project,task_id,binding,*,guard_project_claim=False,supervision_check=None):
         """Reuse the native task fence from a caller-owned serializable transaction."""
         if not isinstance(binding,str):
             raise ValueError("execution binding required")
@@ -346,7 +408,10 @@ class PostgresExecutionAdmission:
             # guard. Workflow writes arrive through the scheduler's explicit
             # guard_project_claim flag, not this direct-store policy, so a
             # protected workflow run can still claim on its own fresh connection.
-            _acquire_project_supervision_lock(conn,principal,project)
+            if supervision_check is None:
+                _acquire_project_supervision_lock(conn,principal,project)
+            else:
+                supervision_check()
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
