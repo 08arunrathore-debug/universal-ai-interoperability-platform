@@ -14,7 +14,7 @@ from .postgres_workload_api import NativeServiceBindings, _ServiceDatabase
 from .postgres_persistence import PostgresDatabase
 from .postgres_task_intents import PostgresTaskIntentStore
 from .postgres_execution_admission import PostgresExecutionAdmission
-from .postgres_execution_attempts import PostgresExecutionAttempts
+from .postgres_execution_attempts import PostgresExecutionAttempts, MAX_EXECUTION_PAGE
 from .postgres_execution_usage import PostgresExecutionUsage
 from .postgres_local_dispatch import PostgresLocalDispatch
 from .token_verifier import TokenVerifier
@@ -171,6 +171,12 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
         raise ValueError("Task dashboards require the human listener")
 
     if not service:
+        @app.get("/v1/projects/{project_id}/execution-inventory")
+        async def execution_inventory(project_id:str,limit:Annotated[int,Query(ge=1,le=MAX_EXECUTION_PAGE)]=25,
+                                      after:str|None=None,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,"task.read",PostgresExecutionAttempts,attempt_database,
+                              "inventory",project_id,limit=limit,after=after)
+
         @app.get("/v1/projects/{project_id}/execution-usage")
         async def usage(project_id:str,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.read","task.usage.read"),usage_store,
@@ -221,7 +227,7 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
             install_task_review(app,browser_port,list_tasks=list_tasks,get_task=get_task,
                 read_events=events,read_execution=execution,decide=review_decision)
             from .native_execution_review import install_execution_review
-            install_execution_review(app,browser_port,get_task=get_task,execution=execution,
+            install_execution_review(app,browser_port,get_task=get_task,execution=execution,inventory=execution_inventory,
                 admission_preview=admission_preview,admission_approve=admission_approve,
                 dispatch_preview=dispatch_preview,dispatch_approve=dispatch_approve)
             from .native_worker_recovery_console import install_worker_recovery_console

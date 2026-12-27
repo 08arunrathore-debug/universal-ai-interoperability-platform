@@ -190,3 +190,88 @@ class ExecutionReviewTests(AttemptFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.db.execute("SELECT SUM(tokens) FROM uai_persistence.execution_admissions").fetchone()[0],512)
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)
         await self.call("POST",root+"dispatch",404,cohort)
+
+    async def test_execution_inventory_all_states_and_current_visibility(self):
+        from datetime import timedelta
+        root=self.root.rstrip("/")
+        native="/v1/projects/p/execution-inventory"
+        pending=self.task("pending-inventory",approved=False)
+        next_task=self.task("admitted-inventory")
+        hidden=self.intents.submit(self.a,"p","agent","4111 1111 1111 1111","dlp-inventory",
+            ["text.generate"],[],max_tokens=256)["task_id"]
+        self.claims["scope"]="platform.access task.read"
+
+        def row(page,ident):
+            return next(x for x in page["items"] if x["task_id"]==ident)
+
+        async def page():
+            return (await self.call("GET",root,200)).json()
+
+        initial=await page()
+        self.assertEqual(initial,(await self.call("GET",native,200)).json())
+        self.assertEqual(row(initial,pending)["intent_status"],"approval")
+        self.assertEqual(row(initial,next_task)["execution_status"],"not_admitted")
+        self.assertEqual(row(initial,self.ident)["execution_status"],"claimed")
+        self.assertEqual(row(initial,self.ident)["reserved_output_tokens"],256)
+        self.assertIsNotNone(row(initial,self.ident)["deadline"])
+        for item in initial["items"]:
+            self.assertEqual(set(item),{"task_id","intent_status","execution_status",
+                                       "reserved_output_tokens","deadline"})
+        order=sorted([pending,next_task,hidden,self.ident])
+        actual=[]
+        cursor=None
+        for expected in order:
+            data=(await self.call("GET",root+"?limit=1"+("&after="+cursor if cursor else ""),200)).json()
+            self.assertEqual(len(data["items"]),1)
+            self.assertEqual(data["items"][0]["task_id"],expected)
+            actual.append(expected)
+            cursor=data["next_cursor"]
+            self.assertEqual(cursor,expected if expected!=order[-1] else None)
+        self.assertEqual(actual,order)
+        for route in (root+"?limit=0",root+"?limit=51",root+"?after=",root+"?after="+"a"*129):
+            await self.call("GET",route,422)
+        await self.call("GET",root,401,headers={})
+        await self.call("GET",root,403,headers=self.auth|{"Origin":"https://evil.example"})
+        await self.call("GET",root,403,headers=self.auth|{"Host":"evil.example"})
+        await self.call("GET",root.replace("/p/","/other/"),404)
+        self.claims["scope"]="platform.access"
+        await self.call("GET",root,403)
+        self.claims["scope"]="platform.access task.read"
+        self.f.db.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','task',?,3)",(pending,))
+        self.f.db.execute("INSERT INTO uai_persistence.project_dlp_policies VALUES ('t','p',1)")
+        filtered=await page()
+        self.assertEqual([x["task_id"] for x in filtered["items"]],sorted([next_task,self.ident]))
+        self.assertNotIn(pending,str(filtered))
+        self.assertNotIn(hidden,str(filtered))
+        self.f.db.execute("DELETE FROM uai_persistence.document_labels")
+        self.f.db.execute("DELETE FROM uai_persistence.project_dlp_policies")
+        self.f.db.execute("INSERT INTO uai_persistence.principal_suspensions VALUES (?,?)",(self.r.tenant_id,self.r.user_id))
+        await self.call("GET",root,404)
+        self.f.db.execute("DELETE FROM uai_persistence.principal_suspensions")
+        with patch("platform_core.postgres_execution_attempts.MAX_EXECUTION_SCAN",1):
+            await self.call("GET",root,503)
+        admitted=self.admit(next_task)
+        self.assertEqual(row(await page(),next_task)["execution_status"],"admitted")
+        next_claim=self.service.claim(self.w,"p",next_task,binding=admitted["binding"])
+        self.assertEqual(row(await page(),next_task)["execution_status"],"claimed")
+        attempt=self.start()
+        self.assertEqual(row(await page(),self.ident)["execution_status"],"started")
+        self.finish(attempt,result="4111 1111 1111 1111")
+        completed=await page()
+        self.assertEqual(row(completed,self.ident)["execution_status"],"completed")
+        self.assertNotIn("4111",str(completed))
+        self.f.db.execute("INSERT INTO uai_persistence.project_dlp_policies VALUES ('t','p',1)")
+        self.assertNotIn(self.ident,[x["task_id"] for x in (await page())["items"]])
+        self.f.db.execute("DELETE FROM uai_persistence.project_dlp_policies")
+        self.intents.cancel(self.a,"p",next_task,expected_revision=2)
+        self.clock+=timedelta(seconds=90)
+        expired=row(await page(),next_task)
+        self.assertEqual(expired["execution_status"],"expired")
+        self.assertEqual(expired["intent_status"],"cancelled")
+        self.attempts.recover_expired(self.r,"p",next_task,claim_id=next_claim["claim_id"],consent=True)
+        self.admin.set_model_enabled("t","p","m",False,expected_revision=1)
+        unknown=row(await page(),next_task)
+        self.assertEqual(unknown["execution_status"],"unknown")
+        self.assertEqual(unknown["reserved_output_tokens"],256)
+        self.f.db.execute("UPDATE uai_persistence.execution_admissions SET binding='bad' WHERE task_id=?",(next_task,))
+        await self.call("GET",root,500)

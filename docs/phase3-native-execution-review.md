@@ -7,8 +7,9 @@ The existing workload listener never mounts this console.
 
 ## Workflow
 
-1. Enter a human task-service token, project ID and known task ID (the separate
-   task review console supplies task inventory and intent approval). Inspect
+1. Enter a human task-service token and project ID, then discover a visible task
+   through the [execution inventory](phase3-native-execution-inventory.md) or enter
+   a known task ID (intent approval remains in the separate task review console). Inspect
    the approved objective, capabilities, token/runtime limits, exact pinned
    context references and intent binding.
 2. Enter the assigned service worker ID. Review the native admission preview:
@@ -49,5 +50,6 @@ fixture uses one Chromium session for both approvals around the separate
 mTLS claim, verifies no inference before consent, then runs once with the
 existing mocked local client. The direct API fixture retains its v19 and
 recovery scenarios. Cross-browser, production and live provider acceptance,
-full execution inventory, operator recovery UI and automated handoff remain
-separate work.
+automated handoff remain separate work. The execution inventory and separate
+[worker recovery console](phase3-native-worker-recovery-console.md) provide
+recorded discovery and explicit quarantine.

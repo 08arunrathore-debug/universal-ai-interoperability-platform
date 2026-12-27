@@ -96,6 +96,12 @@ def project_claim_pending(conn,principal,project):
     return row is not None
 
 
+def _admission_binding(key,item,reviewer,worker,deployment_binding,limit,*,revision):
+    return _digest(json.dumps([*key,item["task_id"],revision,item["binding"],reviewer,worker,
+        deployment_binding,item["max_tokens"],item["max_runtime_seconds"],limit],
+        separators=(",",":")).encode())
+
+
 class PostgresExecutionAdmission:
     """Trusted admission service; a claim is a durable fence, not dispatch."""
     def __init__(self,database,*,require_project_claim_fence=False,provenance=None):
@@ -140,9 +146,8 @@ class PostgresExecutionAdmission:
                 or resolve(worker_principal,True)["binding"]!=deployment["binding"]):
             raise Conflict("deployment provenance changed during admission")
         limit,used=_budget(conn,key)
-        binding=_digest(json.dumps([*key,ident,item["revision"],item["binding"],reviewer.user_id,worker,
-            deployment["binding"],item["max_tokens"],item["max_runtime_seconds"],limit],
-            separators=(",",":")).encode())
+        binding=_admission_binding(key,item,reviewer.user_id,worker,deployment["binding"],limit,
+                                   revision=item["revision"])
         return item,deployment,binding,limit,used
 
     def preview(self,reviewer,project,task_id,worker):
