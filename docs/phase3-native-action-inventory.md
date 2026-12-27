@@ -61,5 +61,6 @@ by discovering and selecting the action instead of supplying its ID.
 Hosted integration CI must pass before this is accepted as real-service
 evidence. No new grants, schema, paid model usage or security gate changes.
 
-Full external-effect reconciliation UI, cross-browser/accessibility
+The separate [native external-effect recovery console](phase3-native-action-recovery.md)
+handles explicit quarantine and unverified findings. Cross-browser/accessibility
 acceptance and live production integrations remain separate.

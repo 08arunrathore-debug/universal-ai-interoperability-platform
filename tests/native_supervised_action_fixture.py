@@ -15,11 +15,12 @@ from psycopg.conninfo import conninfo_to_dict
 
 from native_mcp_tls_fixture import _certificates, _listener, _serve, _Stream
 from vault_live_fixture import temporary_vault
-from native_browser_fixture import enabled as browser_enabled, verify_action_review_browser
+from native_browser_fixture import enabled as browser_enabled, verify_action_review_browser, verify_action_recovery_browser
 from platform_core.context_store import ContextStore, Conflict
 from platform_core.postgres_persistence import PersistenceError
 from platform_core.native_action_service import load_config, load_broker_config, prepare
 from platform_core.postgres_credential_broker import ConnectorCredentialAdmin, _connector
+from platform_core.postgres_approved_actions import _time as action_time
 from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
@@ -165,6 +166,46 @@ async def verify_supervised_action(test,database,dsn,role_dsns,writer,reviewer,w
                     test.assertNotIn("result",str(finished))
                     test.assertEqual((await call(h,"GET",inventory+"?after="+action["action_id"],"reviewer",200)),
                         {"items":[],"next_cursor":None})
+                    # A second synthetic claim is interrupted before any provider use.
+                    # Move only the action clock in this fixture to avoid a real 60-second wait.
+                    uncertain=await call(h,"POST",path,"writer",201,{"kind":"github.create","request_key":"uncertain-action",
+                        "payload":{"operation":"create_issue","title":"Uncertain fixture","body":"Never dispatched"}})
+                    uncertain_item=path+"/"+uncertain["action_id"]
+                    binding=(await call(h,"POST",uncertain_item+"/preview","reviewer",200,{"worker":worker.user_id}))["approval_binding"]
+                    with patch("platform_core.postgres_approved_actions._time",side_effect=lambda conn:action_time(conn)-61):
+                        await call(h,"POST",uncertain_item+"/decision","reviewer",200,
+                                   {"worker":worker.user_id,"approval_binding":binding,"approved":True})
+                        with patch("platform_core.postgres_credential_broker.PostgresBrokeredActions._invoke",
+                                   side_effect=RuntimeError("synthetic interrupted effect")):
+                            await call(w,"POST",uncertain_item+"/run","worker",503,{"approval_binding":binding})
+                    recovery="/v1/action-recovery/projects/"+project+"/actions/"+uncertain["action_id"]
+                    origin=str(h.base_url).rstrip("/")
+                    test.assertEqual((await w.get("/action-recovery")).status_code,404)
+                    await call(w,"POST",recovery+"/preview","worker",404,{"operation":"recover"})
+                    test.assertEqual((await h.post(recovery+"/preview",headers={"Authorization":"Bearer reviewer"},
+                                                  json={"operation":"recover"})).status_code,403)
+                    async def recovery_call(suffix,body,status):
+                        response=await h.post(recovery+suffix,headers={"Authorization":"Bearer reviewer","Origin":origin},json=body)
+                        test.assertEqual(response.status_code,status,response.text)
+                        return response.json()
+                    if browser_enabled():
+                        await verify_action_recovery_browser(root,origin,project,uncertain["action_id"])
+                    else:
+                        for body in ({"operation":"recover"},{"operation":"reconcile","finding":"reported_not_applied",
+                                                               "evidence":"Synthetic operator observation"}):
+                            reviewed=await recovery_call("/preview",body,200)
+                            confirmation=body|{"review_digest":reviewed["review_digest"],"consent":True}
+                            result=await recovery_call("/confirm",confirmation,200)
+                            test.assertEqual(result["status"],"unknown")
+                            test.assertFalse(result["provider_verified"])
+                            test.assertFalse(result["dispatch_enabled"])
+                            await recovery_call("/confirm",confirmation,409)
+                    state=await call(h,"GET",uncertain_item,"reviewer",200)
+                    test.assertEqual(state["status"],"unknown")
+                    test.assertEqual(state["reconciliation"]["finding"],"reported_not_applied")
+                    test.assertFalse(state["reconciliation"]["provider_verified"])
+                    await call(w,"POST",uncertain_item+"/run","worker",409,{"approval_binding":binding})
+                    test.assertEqual(len(effects),1)
                     registry.set_enabled(fingerprint,False)
                     test.assertEqual((await w.get("/readyz")).status_code,401)
                     await call(w,"GET",item,"worker",401)

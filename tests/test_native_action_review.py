@@ -167,3 +167,64 @@ class ActionReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.request("GET",root,500)
         self.assertEqual(self.provider.calls,0)
         self.assertEqual(self.effects,[])
+
+    async def test_recovery_review_consent_and_no_replay(self):
+        path=self.path.replace("/action-review/","/action-recovery/")
+        self.claims["scope"]="platform.access action.read action.approve action.manage"
+        body={"operation":"recover"}
+        for asset in ("/action-recovery","/action-recovery-assets/recovery.js","/action-recovery-assets/recovery.css"):
+            response=await self.request("GET",asset,200,headers={})
+            self.assertIn("frame-ancestors 'none'",response.headers["content-security-policy"])
+        await self.request("POST",path+"/preview",403,body,self.auth)
+        await self.request("POST",path+"/preview",403,body,self.origin|{"Host":"bad.example"})
+        await self.request("POST",path+"/preview",401,body,{"Origin":self.origin["Origin"]})
+        await self.request("POST",path+"/preview",409,body,self.origin)
+        await self.request("POST",self.path+"/decision",200,self.body,self.origin)
+        await self.request("POST",path+"/preview",409,body,self.origin)
+        self.service._start(self.w,"p",self.aid,self.approval)
+        await self.request("POST",path+"/preview",409,body,self.origin)
+        self.now+=61
+        review=(await self.request("POST",path+"/preview",200,body,self.origin)).json()
+        self.assertEqual(review["status"],"expired")
+        self.assertFalse(review["provider_verified"])
+        self.assertFalse(review["dispatch_enabled"])
+        self.assertNotIn(self.approval,str(review))
+        confirm=body|{"review_digest":review["review_digest"],"consent":True}
+        for changes,code in (({"consent":False},422),({"consent":"true"},422),
+                             ({"review_digest":"invalid"},422),({"review_digest":"sha256:"+"0"*64},409),
+                             ({"finding":"reported_applied"},422),({"extra":1},422)):
+            await self.request("POST",path+"/confirm",code,confirm|changes,self.origin)
+        self.claims["scope"]="platform.access action.read"
+        await self.request("POST",path+"/confirm",403,confirm,self.origin)
+        self.claims["scope"]="platform.access action.read action.manage"
+        self.claims["sub"]="writer"
+        await self.request("POST",path+"/confirm",409,confirm,self.origin)
+        self.claims["sub"]="reviewer"
+        self.f.db.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','action',?,3)",(self.aid,))
+        await self.request("POST",path+"/confirm",404,confirm,self.origin)
+        self.f.db.execute("DELETE FROM uai_persistence.document_labels")
+        result=(await self.request("POST",path+"/confirm",200,confirm,self.origin)).json()
+        self.assertEqual(result["status"],"unknown")
+        self.assertFalse(result["provider_verified"])
+        await self.request("POST",path+"/confirm",409,confirm,self.origin)
+        reconciliation={"operation":"reconcile","finding":"reported_not_applied","evidence":"operator observation <script>"}
+        preview=(await self.request("POST",path+"/preview",200,reconciliation,self.origin)).json()
+        self.assertEqual(preview["evidence"],reconciliation["evidence"])
+        self.assertEqual(preview["status"],"unknown")
+        self.assertNotIn(self.approval,str(preview))
+        confirm=reconciliation|{"review_digest":preview["review_digest"],"consent":True}
+        await self.request("POST",path+"/confirm",409,confirm|{"evidence":"changed"},self.origin)
+        await self.request("POST",path+"/confirm",409,confirm|{"finding":"reported_applied"},self.origin)
+        await self.request("POST",path+"/preview",422,reconciliation|{"evidence":"é"*2049},self.origin)
+        self.f.db.execute("INSERT INTO uai_persistence.project_dlp_policies VALUES ('t','p',1)")
+        await self.request("POST",path+"/preview",404,reconciliation|{"evidence":"4111 1111 1111 1111"},self.origin)
+        result=(await self.request("POST",path+"/confirm",200,confirm,self.origin)).json()
+        self.assertEqual(result["finding"],reconciliation["finding"])
+        self.assertFalse(result["dispatch_enabled"])
+        await self.request("POST",path+"/confirm",409,confirm,self.origin)
+        state=(await self.request("GET",self.path,200)).json()
+        self.assertEqual(state["status"],"unknown")
+        self.assertEqual(state["reconciliation"]["evidence"],reconciliation["evidence"])
+        self.assertFalse(state["reconciliation"]["provider_verified"])
+        self.assertEqual(self.provider.calls,0)
+        self.assertEqual(self.effects,[])

@@ -136,6 +136,18 @@ def create_postgres_action_app(database,handlers,providers,bindings,verifier,*,a
             from .native_action_review import install_action_review
             install_action_review(app,browser_port,get_action=get_action,preview=preview,decide=decide,
                                   list_actions=list_actions)
+            from .native_action_recovery import install_action_recovery
+
+            async def recovery_preview(project_id,action_id,authorization,**kwargs):
+                return await call(authorization,("action.manage","action.read"),"preview_recovery",
+                                  project_id,action_id,**kwargs)
+
+            async def recovery_confirm(project_id,action_id,authorization,**kwargs):
+                return await call(authorization,("action.manage","action.read"),"confirm_recovery",
+                                  project_id,action_id,**kwargs)
+
+            install_action_recovery(app,browser_port,preview=recovery_preview,confirm=recovery_confirm)
+
     else:
         @app.post(action+"/run")
         async def run(project_id:str,action_id:str,body:Run,authorization:list[str]|None=Header(default=None)):
