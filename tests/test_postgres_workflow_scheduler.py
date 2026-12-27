@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from platform_core.context_store import AccessDenied, Conflict, IntegrityError, NotFound
 from platform_core.postgres_persistence import PersistenceError, PostgresDatabase, PostgresTarget
+from platform_core.postgres_execution_admission import ProjectPollLockConflict, _project_poll_lock_key
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
 from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
 from test_postgres_execution_attempts import AttemptFixture
@@ -373,6 +374,27 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(scheduler.worker_step(self.w,"p",other["workflow_id"],
             expected_digest=other["content_hash"])["state"],"inspection_required")
 
+    def test_guarded_workflow_claim_shares_project_lock_and_legacy_does_not(self):
+        self.finish(self.start())
+        admitted=self.reserve(self.candidate())
+        scheduler=PostgresWorkflowScheduler(self.database,require_project_claim_fence=True)
+        self.f.poll_lock_result=(False,)
+        self.f.calls.clear()
+        with self.assertRaises(Conflict):
+            scheduler.claim(self.w,"p",self.workflow,self.child,
+                expected_digest=self.digest,binding="stale")
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
+        with self.assertRaises(ProjectPollLockConflict):
+            scheduler.claim(self.w,"p",self.workflow,self.child,
+                expected_digest=self.digest,binding=admitted["binding"])
+        self.assertTrue(any("pg_try_advisory_xact_lock" in sql and args==(_project_poll_lock_key(self.w,"p"),)
+            for sql,args in self.f.calls))
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        # Legacy factories retain their existing explicit opt-out.
+        self.f.calls.clear()
+        self.assertEqual(self.claim_scheduled(admitted)["task_id"],self.child)
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
+
     def test_project_fence_rechecks_inside_claim_after_outbox_race(self):
         self.prepare_poll()
         self.notify_admission()
@@ -528,3 +550,4 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
             event.assert_not_called()
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims WHERE task_id=?",
             (self.child,)).fetchone()[0],0)
+

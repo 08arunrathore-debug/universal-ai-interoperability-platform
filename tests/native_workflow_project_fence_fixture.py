@@ -127,6 +127,29 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 {"state":"idle","claim":None,"dispatch_enabled":False})
     test.assertEqual(poll("missing-two"),{"state":"idle","claim":None,"dispatch_enabled":False})
     test.assertEqual(snapshot(),before)
+    # A held lock from a different restricted-role session blocks both
+    # valid known-ID and workflow claim writes while read-only handoff works.
+    ident=next(iter(pins))
+    pin=pins[ident]
+    binding=next(row[2] for row in before["admissions"] if row[0]==ident)
+    guarded=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True)
+    with roles["execution"].transaction(read_only=False) as conn:
+        _acquire_project_poll_lock(conn,worker,project)
+        test.assertEqual(guarded.handoff(worker,project,ident)["binding"],binding)
+        with test.assertRaises(ProjectPollLockConflict):
+            guarded.claim(worker,project,ident,binding=binding)
+        with test.assertRaises(ProjectPollLockConflict):
+            scheduler().claim(worker,project,pin["workflow_id"],ident,
+                expected_digest=pin["content_hash"],binding=binding)
+        with test.assertRaises(ProjectPollLockConflict):
+            scheduler().claim_next(worker,project,pin["workflow_id"],
+                expected_digest=pin["content_hash"])
+    test.assertEqual(snapshot(),before)
+    # Subsequent native races demonstrate release and retain the real two
+    # serializable predicate observations. The loser may encounter either
+    # the nonblocking lock or SSI if the winner already released its lock.
+    allowed_race_conflicts=("context transaction conflicted; re-read before retrying",
+        str(ProjectPollLockConflict()))
     gate=Barrier(2,timeout=20)
 
     def observe_empty_predicate(conn,pending,observations):
@@ -186,7 +209,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertCountEqual([status for status,_ in results],["committed","conflict"])
     assert_distinct_serializable_observations(*(racer.observations for racer in racers))
     conflict=next(value for status,value in results if status=="conflict")
-    test.assertEqual(conflict,"context transaction conflicted; re-read before retrying")
+    test.assertIn(conflict,allowed_race_conflicts)
     result=next(value for status,value in results if status=="committed")
     claim=result["claim"]
     winner=claim["task_id"]
@@ -584,8 +607,8 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             mixed_results=[future.result(timeout=60) for future in futures]
     assert_distinct_serializable_observations(direct_observations,mixed_scheduler.observations)
     test.assertCountEqual([status for status,_ in mixed_results],["committed","conflict"])
-    test.assertEqual(next(value for status,value in mixed_results if status=="conflict"),
-        "context transaction conflicted; re-read before retrying")
+    test.assertIn(next(value for status,value in mixed_results if status=="conflict"),
+        allowed_race_conflicts)
     mixed_result=next(value for status,value in mixed_results if status=="committed")
     mixed_claim=mixed_result["claim"]
     mixed_winner=mixed_claim["task_id"]
@@ -689,8 +712,8 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             direct_results=[future.result(timeout=60) for future in futures]
     assert_distinct_serializable_observations(*direct_records.values())
     test.assertCountEqual([status for status,_ in direct_results],["committed","conflict"])
-    test.assertEqual(next(value for status,value in direct_results if status=="conflict"),
-        "context transaction conflicted; re-read before retrying")
+    test.assertIn(next(value for status,value in direct_results if status=="conflict"),
+        allowed_race_conflicts)
     pair_claim=next(value for status,value in direct_results if status=="committed")
     pair_winner=pair_claim["task_id"]
     test.assertIn(pair_winner,direct_race)

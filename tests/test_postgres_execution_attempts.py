@@ -153,6 +153,36 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         self.f.poll_lock_result=(True,)
         self.assertEqual(guarded.claim_next(self.w,"p",[other])["claim"]["task_id"],other)
 
+    def test_guarded_direct_claim_uses_shared_lock_after_admission_checks(self):
+        self.finish(self.start())
+        ident=self.task("direct-contention")
+        admitted=self.admit(ident)
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        self.f.poll_lock_result=(False,)
+        self.f.calls.clear()
+        self.assertEqual(guarded.handoff(self.w,"p",ident)["binding"],admitted["binding"])
+        with self.assertRaises(Conflict):
+            guarded.claim(self.w,"p",ident,binding="stale")
+        with self.assertRaises(NotFound):
+            guarded.claim(self.w2,"p",ident,binding=admitted["binding"])
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
+        with self.assertRaises(ProjectPollLockConflict):
+            guarded.claim(self.w,"p",ident,binding=admitted["binding"])
+        self.assertTrue(any("pg_try_advisory_xact_lock" in sql and args==(_project_poll_lock_key(self.w,"p"),)
+            for sql,args in self.f.calls))
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        self.f.poll_lock_result=(True,)
+        self.assertEqual(guarded.claim(self.w,"p",ident,binding=admitted["binding"])["task_id"],ident)
+
+    def test_legacy_direct_claim_does_not_take_project_lock(self):
+        self.finish(self.start())
+        ident=self.task("legacy-claim")
+        admitted=self.admit(ident)
+        self.f.poll_lock_result=(False,)
+        self.f.calls.clear()
+        self.assertEqual(self.service.claim(self.w,"p",ident,binding=admitted["binding"])["task_id"],ident)
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
+
     def test_claim_next_completed_skip_and_atomic_failure(self):
         guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
         self.finish(self.start())

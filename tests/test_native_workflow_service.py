@@ -12,7 +12,7 @@ from platform_core.context_store import Principal
 from platform_core.native_deployment import NativeDeployment, NativeEndpoint, DeploymentError
 from platform_core.native_workflow_service import NativeWorkflowService
 from platform_core.native_workflow_journal import NativeWorkflowJournal
-from platform_core.postgres_execution_admission import ProjectClaimFenceConflict
+from platform_core.postgres_execution_admission import ProjectClaimFenceConflict, ProjectPollLockConflict
 from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
@@ -379,6 +379,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_runtime_claim_blockers_close_readiness_and_persist_fixed_code(self):
         for failure,code in ((ProjectClaimFenceConflict(),"project_worker_claim_pending"),
+                             (ProjectPollLockConflict(),"project_worker_claim_contended"),
                              (PinnedClaimFenceConflict(),"native_claim_inspection_required")):
             journal,service=self.journal_service()
             app=service.create_app()

@@ -87,9 +87,9 @@ class ProjectClaimFenceConflict(Conflict):
 
 
 class ProjectPollLockConflict(Conflict):
-    """An authorized project/worker claim-next transaction is contended."""
+    """An authorized project/worker claim transaction is contended."""
     def __init__(self):
-        super().__init__("project worker claim poll already active; inspect current state")
+        super().__init__("project worker claim transaction already active; inspect current state")
 
 
 def _project_poll_lock_key(principal,project):
@@ -302,11 +302,16 @@ class PostgresExecutionAdmission:
             raise ProjectClaimFenceConflict()
         return key,stored,tokens
 
-    def _claim_in_transaction(self,conn,principal,project,task_id,binding):
+    def _claim_in_transaction(self,conn,principal,project,task_id,binding,*,guard_project_claim=False):
         """Reuse the native task fence from a caller-owned serializable transaction."""
         if not isinstance(binding,str):
             raise ValueError("execution binding required")
         key,stored,tokens=self._claim_ready(conn,principal,project,task_id,expected_binding=binding)
+        # The workflow caller has already read its project-wide predicate.
+        # Its opt-in may strengthen this shared write path; it cannot disable
+        # the direct service's configured guard. Read-only handoff never locks.
+        if self._require_project_claim_fence or guard_project_claim:
+            _acquire_project_poll_lock(conn,principal,project)
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)

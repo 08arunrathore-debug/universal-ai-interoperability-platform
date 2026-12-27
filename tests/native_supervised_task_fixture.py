@@ -296,6 +296,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     await call(w,"GET",item+"/admission/handoff","reviewer",403)
                     await inventory_state("admitted",32)
                     await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
+                    with roles["execution"].transaction(read_only=False) as conn:
+                        _acquire_project_poll_lock(conn,worker,project)
+                        await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
+                        test.assertEqual(await call(w,"GET",item+"/admission/handoff","worker",200),handoff)
+                    await inventory_state("admitted",32)
+                    test.assertEqual(local.calls,0)
                     if workflow_fixture is not None:
                         from native_v19_workflow_service_fixture import (
                             create_v19_workflow_service,run_v19_workflow_service,verify_recovered_workflow_denials,

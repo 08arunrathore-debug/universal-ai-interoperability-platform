@@ -184,7 +184,8 @@ class PostgresWorkflowScheduler:
             authorize_context(conn,reviewer,project,workflow_id)
             for node in graph["tasks"]:
                 PostgresTaskIntentStore._load(conn,reviewer,project,node["task_id"])
-            result = self._admission._claim_in_transaction(conn,worker,project,task_id,binding)
+            result = self._admission._claim_in_transaction(conn,worker,project,task_id,binding,
+                guard_project_claim=self._require_project_claim_fence)
             _audit(conn,(worker.tenant_id,project),worker.user_id,"workflow.claim",workflow_id)
             result = dict(result,workflow_id=workflow_id,content_hash=expected_digest)
         return result
