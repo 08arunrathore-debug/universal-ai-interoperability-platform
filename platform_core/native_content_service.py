@@ -77,6 +77,7 @@ class ServiceConfig:
     require_project_claim_fence:bool=False
     monitor_snapshot:Path | None=None
     monitor_operators:frozenset=frozenset()
+    enable_task_claim_next:bool=False
 
 
 def load_config(path):
@@ -96,6 +97,8 @@ def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,out
         # Only the private mTLS task-worker profile may opt into the fence.
         if task and workload and type(obj) is dict and "require_project_claim_fence" in obj:
             fields=fields|{"require_project_claim_fence"}
+        if task and workload and type(obj) is dict and "enable_task_claim_next" in obj:
+            fields=fields|{"enable_task_claim_next"}
         if management_dashboard and type(obj) is dict and ("monitor_snapshot" in obj or "monitor_operators" in obj):
             fields=fields|{"monitor_snapshot","monitor_operators"}
         if type(obj) is not dict or set(obj)!=fields or type(obj["version"]) is not int or obj["version"]!=1:
@@ -103,6 +106,9 @@ def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,out
         require_project_claim_fence=obj.get("require_project_claim_fence",False)
         if type(require_project_claim_fence) is not bool:
             raise ValueError("explicit project claim fence flag required")
+        enable_task_claim_next=obj.get("enable_task_claim_next",False)
+        if type(enable_task_claim_next) is not bool or (enable_task_claim_next and not require_project_claim_fence):
+            raise ValueError("claim-next requires explicit project claim fence")
         schema_version=obj.get("schema_version",18)
         if type(schema_version) is not int or schema_version not in (18,19):
             raise ValueError("reviewed native schema version required")
@@ -213,7 +219,7 @@ def _load_config(path,*,workload,task=False,a2a=False,n8n=False,action=False,out
             binding_type=NativeServiceBindings
         return ServiceConfig(obj["port"],endpoint,obj["database"],paths[0],tuple(specs),verifier,
             binding_type(bindings),paths[2],paths[3],paths[4],obj["monitor_interval"],
-            paths[5] if workload else None,embedding,schema_version,recovery_activation,require_project_claim_fence,snapshot,operators)
+            paths[5] if workload else None,embedding,schema_version,recovery_activation,require_project_claim_fence,snapshot,operators,enable_task_claim_next)
     except Exception:
         raise DeploymentError("invalid or unavailable private content service configuration") from None
 

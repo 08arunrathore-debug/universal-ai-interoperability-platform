@@ -93,6 +93,60 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         admitted=self.admit(other)
         self.assertFalse(guarded.claim(self.w,"p",other,binding=admitted["binding"])["dispatch_enabled"])
 
+    def test_claim_next_requires_explicit_bounded_cohort_and_fence(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        for invalid in ([],[self.ident,self.ident],["x"+str(i) for i in range(33)],
+                        [True],[" x"],[self.ident+"\n"],(self.ident,)):
+            with self.assertRaises(ValueError):
+                guarded.claim_next(self.w,"p",invalid)
+        with self.assertRaises(ValueError):
+            self.service.claim_next(self.w,"p",[self.ident])
+        with self.assertRaises(AccessDenied):
+            guarded.claim_next(self.r,"p",[self.ident])
+        self.assertEqual(guarded.claim_next(self.w2,"p",[self.ident]),
+                         dict(state="idle",claim=None,dispatch_enabled=False))
+        with self.assertRaisesRegex(Conflict,"unresolved claim"):
+            guarded.claim_next(self.w,"p",["missing"])
+        self.clock+=timedelta(seconds=90)
+        with self.assertRaisesRegex(Conflict,"unresolved claim"):
+            guarded.claim_next(self.w,"p",["missing"])
+        self.assertEqual(self.recover()["status"],"unknown")
+        next_id=self.task("next")
+        self.admit(next_id)
+        with self.assertRaisesRegex(Conflict,"operator inspection"):
+            guarded.claim_next(self.w,"p",[next_id,self.ident])
+        pending=self.task("pending",approved=False)
+        result=guarded.claim_next(self.w,"p",[pending,"missing",next_id])
+        self.assertEqual(result["state"],"claim_acquired")
+        self.assertEqual(result["claim"]["task_id"],next_id)
+        self.assertFalse(result["dispatch_enabled"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT SUM(tokens) FROM uai_persistence.execution_admissions").fetchone()[0],512)
+
+    def test_claim_next_completed_skip_and_atomic_failure(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        self.finish(self.start())
+        self.assertEqual(guarded.claim_next(self.w,"p",[self.ident]),
+                         dict(state="idle",claim=None,dispatch_enabled=False))
+        other=self.task("next")
+        self.admit(other)
+        self.f.fail=("INSERT INTO uai_persistence.audit_events","XX000")
+        with self.assertRaises(PersistenceError):
+            guarded.claim_next(self.w,"p",[self.ident,other])
+        self.f.fail=None
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        self.assertEqual(guarded.claim_next(self.w,"p",[self.ident,other])["claim"]["task_id"],other)
+
+    def test_claim_next_stale_candidate_fails_closed(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        self.finish(self.start())
+        other=self.task("stale")
+        self.admit(other)
+        self.intents.cancel(self.a,"p",other,expected_revision=2)
+        with self.assertRaisesRegex(Conflict,"current intent approval"):
+            guarded.claim_next(self.w,"p",[other])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+
     def test_bound_action_and_single_terminal_result(self):
         with self.assertRaises(NotFound):
             self.start(self.w2)

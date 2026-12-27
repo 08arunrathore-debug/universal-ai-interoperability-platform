@@ -63,7 +63,9 @@ profile preserves its existing scheduler claim), checks unavailable stages,
 and exercises retrieval of the human claim in Chromium. Hosted CI must
 pass to establish real-service evidence.
 
-Task-ID discovery is provided by the existing task/inventory APIs; no
-new autonomous scheduler, push notification, cross-host queue, automatic
+Task-ID discovery is provided by the existing task/inventory APIs. The opt-in
+[bounded claim-next operation](phase3-native-task-claim-next.md) selects one
+existing admission from an explicit task cohort; no autonomous daemon, push
+notification, cross-host queue, automatic
 provider execution, generic external-action handoff, or production
 deployment is implied.

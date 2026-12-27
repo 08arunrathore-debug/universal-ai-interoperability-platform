@@ -76,8 +76,10 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
             if service:
                 obj["client_ca"]=str(root/"ca.pem")
                 obj["require_project_claim_fence"]=True
+                obj["enable_task_claim_next"]=True
             cfg=load_config(private(audience+".json",json.dumps(obj)),worker=service)
             test.assertIs(cfg.require_project_claim_fence,service)
+            test.assertIs(cfg.enable_task_claim_next,service)
             def introspect(request):
                 token=parse_qs(request.content.decode()).get("token",[""])[0]
                 return httpx.Response(200,stream=_Stream({"active":True,"iss":issuer,"sub":token,
@@ -208,6 +210,14 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 await call(h,"GET",item+"/admission/handoff","reviewer",404)
                 await call(h,"GET",item+"/dispatch/handoff","reviewer",404)
                 await call(w,"GET",item+"/claim/handoff","worker",404)
+                claim_next_path="/v1/projects/"+project+"/execution/claim-next"
+                cohort_body={"task_ids":[task["task_id"]]}
+                test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
+                    {"state":"idle","claim":None,"dispatch_enabled":False})
+                await call(h,"POST",claim_next_path,"reviewer",404,cohort_body)
+                await call(w,"POST",claim_next_path,"reviewer",403,cohort_body)
+                await call(w,"POST",claim_next_path,"worker",422,{"task_ids":[]})
+                await call(w,"POST",claim_next_path,"worker",422,{"task_ids":[task["task_id"]]*2})
                 workflow_service=None
                 pin=None
                 async def claim_after_admission():
@@ -236,7 +246,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(local.calls,0)
                         await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
                     else:
-                        claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":handoff["binding"]})
+                        selected=await call(w,"POST",claim_next_path,"worker",200,cohort_body)
+                        test.assertEqual(selected["state"],"claim_acquired")
+                        test.assertFalse(selected["dispatch_enabled"])
+                        claim=selected["claim"]
+                        test.assertEqual(claim["binding"],handoff["binding"])
+                    await call(w,"POST",claim_next_path,"worker",409,cohort_body)
                     await call(w,"GET",item+"/admission/handoff","worker",409)
                     claimed=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
@@ -294,6 +309,9 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 await call(w,"GET",item+"/dispatch/handoff","worker",409)
                 await call(h,"GET",item+"/claim/handoff","reviewer",409)
                 await inventory_state("completed",32)
+                test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
+                    {"state":"idle","claim":None,"dispatch_enabled":False})
+                test.assertEqual(local.calls,1)
                 usage=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(usage["states"]["completed"],{"count":1,"reserved_output_tokens":32})
                 test.assertEqual(usage["reported_completed_output_tokens"],4)
@@ -372,9 +390,14 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
 
                     first,second=admitted_pair
                     before=inventory()
-                    async def acquire(candidate):
-                        acquired=await call(w,"POST",candidate[0]+"/admission/claim","worker",200,
-                            {"binding":candidate[1]})
+                    cohort_path="/v1/projects/"+fence_project+"/execution/claim-next"
+                    async def acquire(candidate,ordered):
+                        selected=await call(w,"POST",cohort_path,"worker",200,
+                            {"task_ids":[item[2] for item in ordered]})
+                        test.assertEqual(selected["state"],"claim_acquired")
+                        test.assertFalse(selected["dispatch_enabled"])
+                        acquired=selected["claim"]
+                        test.assertEqual(acquired["binding"],candidate[1])
                         test.assertEqual(acquired["task_id"],candidate[2])
                         test.assertFalse(acquired["dispatch_enabled"])
                         return acquired
@@ -408,12 +431,14 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(result["status"],"unknown")
                         test.assertFalse(result["dispatch_enabled"])
 
-                    first_claim=await acquire(first)
+                    first_claim=await acquire(first,[first,second])
                     after=inventory()
                     check_acquired(before,after,first,first_claim)
                     await blocked(second)
+                    await call(w,"POST",cohort_path,"worker",409,{"task_ids":[second[2]]})
                     await expired(first)
                     await blocked(second)
+                    await call(w,"POST",cohort_path,"worker",409,{"task_ids":[second[2]]})
                     test.assertEqual(inventory(),after)
                     # The cohort browser uses the same scoped attempt role as
                     # the atomic recovery store; no dispatch or new permission.
@@ -474,7 +499,9 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     test.assertEqual(cleared["admissions"],before["admissions"])
                     test.assertEqual(cleared["attempts"],[])
                     test.assertEqual(cleared["consents"],[])
-                    second_claim=await acquire(second)
+                    await call(w,"POST",cohort_path,"worker",409,{"task_ids":[second[2],first[2]]})
+                    test.assertEqual(inventory(),cleared)
+                    second_claim=await acquire(second,[second])
                     check_acquired(cleared,inventory(),second,second_claim)
                     await expired(second)
                     await quarantine(second,second_claim)
