@@ -19,6 +19,7 @@ from .provenance import native_policy
 
 _SCOPE="tenant_id=%s AND project_id=%s"
 _TASK=_SCOPE+" AND task_id=%s"
+MAX_CLAIM_COHORT=32
 
 
 def _audit(conn,key,actor,operation,ident):
@@ -196,6 +197,55 @@ class PostgresExecutionAdmission:
         with self._tx(read_only=False) as conn:
             result=self._claim_in_transaction(conn,principal,project,task_id,binding)
         return result
+
+    def claim_next(self,principal,project,task_ids):
+        """Select at most one existing admission from an explicit ordered cohort.
+
+        No global queue, new consent, inference, or retry. All reads and the
+        claim insert share the same serializable transaction.
+        """
+        if not self._require_project_claim_fence:
+            raise ValueError("claim-next requires project claim fence")
+        if type(task_ids) is not list or not 1<=len(task_ids)<=MAX_CLAIM_COHORT:
+            raise ValueError("bounded ordered task cohort required")
+        ids=tuple(_identifier(ident,"task_id") for ident in task_ids)
+        if len(set(ids))!=len(ids):
+            raise ValueError("duplicate task identifier")
+        # Local import avoids the admission/attempt module dependency cycle.
+        from .postgres_execution_attempts import PostgresExecutionAttempts, _claim, _clock
+        with self._tx(read_only=False) as conn:
+            authorize_project(conn,principal,project,operation="task.execution.claim")
+            authorize_project(conn,principal,project,operation="task.read")
+            key=(principal.tenant_id,project)
+            if _subject(conn,*key,principal.user_id)[1]!="service":
+                raise AccessDenied("service worker required")
+            if project_claim_pending(conn,principal,project):
+                raise ProjectClaimFenceConflict()
+            selected=None
+            for ident in ids:
+                row=conn.execute("SELECT binding FROM uai_persistence.execution_admissions WHERE "+_TASK+
+                    " AND worker=%s",(*key,ident,principal.user_id)).fetchone()
+                if row is None:
+                    continue  # no assigned admission; no identifier is returned
+                item,_=self._intents._load(conn,principal,project,ident)
+                try:
+                    recorded=_claim(conn,key,ident)
+                except NotFound:
+                    if selected is None:
+                        selected=(ident,row[0])
+                    continue
+                if recorded["worker"]!=principal.user_id:
+                    raise IntegrityError("recorded claim assignment mismatch")
+                observed=PostgresExecutionAttempts._recorded_execution(conn,key,ident,item,recorded,_clock(conn))
+                if observed["status"]!="completed" or item["status"]!="approved":
+                    raise Conflict("cohort requires operator inspection")
+            if selected is None:
+                return dict(state="idle",claim=None,dispatch_enabled=False)
+            ident,binding=selected
+            # Recompute exact current admission and repeat the fence in the
+            # same write transaction, just like a known-ID claim.
+            claim=self._claim_in_transaction(conn,principal,project,ident,binding)
+            return dict(state="claim_acquired",claim=claim,dispatch_enabled=False)
 
     def handoff(self,principal,project,task_id):
         """Read an eligible admission as its assigned worker without claiming it."""

@@ -53,6 +53,8 @@ fixture uses one Chromium session for both approvals around the separate
 mTLS claim, verifies no inference before consent, then runs once with the
 existing mocked local client. The direct API fixture retains its v19 and
 recovery scenarios. Cross-browser, production and live provider acceptance,
-autonomous scheduling remain separate work. The execution inventory and separate
+and autonomous scheduling remain separate work. The opt-in [bounded claim-next
+operation](phase3-native-task-claim-next.md) supports an explicit assigned-worker
+cohort without starting dispatch. The execution inventory and separate
 [worker recovery console](phase3-native-worker-recovery-console.md) provide
 recorded discovery and explicit quarantine.

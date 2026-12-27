@@ -105,10 +105,33 @@ class TaskServiceTests(unittest.TestCase):
         del self.obj["require_project_claim_fence"]
         self.assertFalse(load_config(self.config(),worker=True).require_project_claim_fence)
 
+    def test_claim_next_requires_explicit_fenced_worker(self):
+        human=load_config(self.config(),worker=False)
+        self.assertFalse(human.enable_task_claim_next)
+        self.obj["enable_task_claim_next"]=True
+        with self.assertRaises(DeploymentError):
+            load_config(self.config(),worker=False)
+        self.obj["client_ca"]=self.file("client-ca")
+        with self.assertRaises(DeploymentError):
+            load_config(self.config(),worker=True)
+        self.obj["require_project_claim_fence"]=True
+        for invalid in (1,"true",None,[],{}):
+            self.obj["enable_task_claim_next"]=invalid
+            with self.assertRaises(DeploymentError):
+                load_config(self.config(),worker=True)
+        self.obj["enable_task_claim_next"]=True
+        worker=load_config(self.config(),worker=True)
+        self.assertTrue(worker.enable_task_claim_next)
+        with self.assertRaises(DeploymentError):
+            prepare(replace(worker,require_project_claim_fence=False),worker=True)
+        with self.assertRaises(DeploymentError):
+            prepare(replace(human,enable_task_claim_next=True),worker=False)
+
     def test_claim_fence_forwarded_to_worker_factory(self):
         self.obj["client_ca"]=self.file("client-ca")
         for enabled in (False,True):
             self.obj["require_project_claim_fence"]=enabled
+            self.obj["enable_task_claim_next"]=enabled
             config=load_config(self.config(),worker=True)
             with patch("platform_core.native_task_service.uvicorn.__version__","0.55.0"), \
                     patch("platform_core.native_task_service.build_deployment") as deployment, \
@@ -121,6 +144,7 @@ class TaskServiceTests(unittest.TestCase):
                 server.return_value.ssl=MagicMock()
                 prepare(config,worker=True)
                 self.assertIs(factory.call_args.kwargs["require_project_claim_fence"],enabled)
+                self.assertIs(factory.call_args.kwargs["enable_task_claim_next"],enabled)
                 deployment.return_value.verify_runtime.assert_called_once()
 
     def test_claim_fence_rejected_by_other_service_profiles(self):

@@ -3,7 +3,7 @@ import asyncio
 from typing import Annotated
 
 from fastapi import Header, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Strict
+from pydantic import BaseModel, ConfigDict, Field, Strict, StrictStr
 
 from .api import ContextReference
 from .content_policy import ContentRejected
@@ -13,7 +13,7 @@ from .postgres_api import NativeHumanBindings, _HumanDatabase, _native_http_base
 from .postgres_workload_api import NativeServiceBindings, _ServiceDatabase
 from .postgres_persistence import PostgresDatabase
 from .postgres_task_intents import PostgresTaskIntentStore
-from .postgres_execution_admission import PostgresExecutionAdmission
+from .postgres_execution_admission import PostgresExecutionAdmission, MAX_CLAIM_COHORT
 from .postgres_execution_attempts import PostgresExecutionAttempts, MAX_EXECUTION_PAGE
 from .postgres_execution_usage import PostgresExecutionUsage
 from .postgres_local_dispatch import PostgresLocalDispatch
@@ -60,6 +60,11 @@ class Claim(Body):
     binding:str
 
 
+class ClaimNext(Body):
+    task_ids:Annotated[list[Annotated[StrictStr,Field(min_length=1,max_length=128)]],
+                       Field(min_length=1,max_length=MAX_CLAIM_COHORT)]
+
+
 class ClaimRef(Body):
     claim_id:str
 
@@ -78,7 +83,7 @@ class Recovery(ClaimRef):
 
 def create_postgres_task_app(intent_database,admission_database,attempt_database,dispatch_database,
                              bindings,verifier,*,audit_store,workloads=None,local_client=None,browser_port=None,accounting_version=18,
-                             require_project_claim_fence=False):
+                             require_project_claim_fence=False,enable_task_claim_next=False):
     """Trusted operator supplies distinct verified roles and an optional local client.
 
     Human routes never run inference. Workload routes require actual verified
@@ -87,6 +92,9 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
     """
     if type(require_project_claim_fence) is not bool:
         raise ValueError("explicit project claim fence flag required")
+    if (type(enable_task_claim_next) is not bool
+            or (enable_task_claim_next and (workloads is None or not require_project_claim_fence))):
+        raise ValueError("claim-next requires explicit fenced workload listener")
     if type(accounting_version) is not int or accounting_version not in (18,19):
         raise ValueError("reviewed accounting version required")
     targets=(intent_database,admission_database,attempt_database,dispatch_database)
@@ -248,6 +256,12 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
 
             install_worker_recovery_console(app,browser_port,preview=recovery_preview,quarantine=recovery_quarantine)
     else:
+        if enable_task_claim_next:
+            @app.post("/v1/projects/{project_id}/execution/claim-next")
+            async def claim_next(project_id:str,body:ClaimNext,authorization:list[str]|None=Header(default=None)):
+                return await call(authorization,("task.execution.claim","task.read"),admission_store,
+                                  admission_database,"claim_next",project_id,body.task_ids)
+
         @app.get(task+"/admission/handoff")
         async def admission_handoff(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.execution.claim","task.read"),admission_store,
