@@ -52,6 +52,68 @@ SQL-shaped tests exercise validation, identity, expiry, completion, quarantine,
 stale approval and atomic rollback. The required disposable PostgreSQL/TLS
 supervised fixture exercises the route and ordered selection, unchanged
 reservation/attempt/consent inventories, listener separation, and explicit recovery.
-Hosted CI must pass before claiming real-service acceptance. Continuous polling,
+Hosted CI must pass before claiming real-service acceptance. Unattended continuous polling,
 cross-host queue coordination, automatic dispatch, production operation and
 live-provider acceptance remain separate work.
+
+## Bounded native workload polling client
+
+A trusted workload process can use the single-use
+`NativeTaskClaimPoller` without implementing its own request loop:
+
+```python
+import ssl
+from platform_core.native_task_claim_poller import NativeTaskClaimPoller
+
+tls = ssl.create_default_context(cafile="/private/native-ca.pem")
+tls.minimum_version = ssl.TLSVersion.TLSv1_3
+tls.load_cert_chain("/private/worker.pem", "/private/worker.key")
+poller = NativeTaskClaimPoller(
+    port=8777, tls=tls, project="project-id",
+    task_ids=["first-task-id", "second-task-id"],
+    max_rounds=10, interval_seconds=1.0,
+)
+# Inside an async workload process; supply its independently obtained token.
+report = await poller.run(worker_token)
+```
+
+The trusted caller chooses one private IPv4 loopback task worker port,
+one URL-safe project ID (letters/digits plus dot, hyphen or underscore;
+starts with a letter/digit), and a fixed ordered cohort of 1–32 task IDs.
+The TLS context must check hostnames, require a verified server certificate
+and have TLS 1.3 as its minimum; the operator must provision its trust
+roots and independently enrolled client certificate. The caller retains
+ownership of the context and must not modify it during a run. The existing
+listener verifies the actual certificate, bearer token, workload assignment
+and current database permissions on every request. No token refresh,
+credential enrollment, alternate endpoint, proxy, redirect or TLS bypass
+is provided by this helper.
+
+Each run makes at most 1–60 serial requests (default 10), spacing valid idle
+responses by an operator-selected 0.1–60 seconds. Each request has a 20-second
+wall-clock deadline and a 4096-byte JSON response bound; compressed responses
+and unexpected or duplicate response fields are rejected. It stops immediately
+on one verified claim or any unexpected HTTP response, transport failure,
+timeout or malformed payload. A valid idle is the only condition for another
+poll. A lost response may conceal a committed claim: no second attempt,
+automatic token refresh or retry is permitted. The instance is consumed and
+reports `inspection_required`; the operator must inspect durable native records
+before independently authorizing another run. The same rule applies to
+cancellation, including when no new claim is known.
+
+The optional `asyncio.Event` stop signal interrupts the wait between polls,
+but allows an in-flight request to finish. If a claim is received despite
+the stop signal, the claim is returned. Terminal results are
+`claim_acquired`, `poll_limit`, or `stopped`; the latter two contain no claim.
+`status()` contains only state, rounds and false dispatch status, never a
+token or task/claim ID. The private return value may contain exact claim
+metadata and must be protected. A successful claim still requires separately
+reviewed dispatch consent; the client never starts inference or attempts.
+
+Mock-transport tests cover bounded idle, claim termination, cooperative stop,
+cancellation, lost responses, conflicts, redirects and malformed replies.
+The supervised native acceptance fixture uses the real mTLS client against
+the disposable native listener, checking idle exhaustion, acquisition,
+conflict, and revocation with no additional attempts or inference. This is
+not a durable background daemon, persistent journal, credential refresh,
+cross-host queue, production deployment or autonomous graph scheduler.
