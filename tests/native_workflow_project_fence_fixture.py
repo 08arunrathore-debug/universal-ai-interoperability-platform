@@ -14,7 +14,7 @@ from platform_core.model_gateway import LocalModelTarget
 from platform_core.postgres_deployment_registry import DeploymentAdmin
 from platform_core.postgres_execution_admission import (
     ExecutionBudgetAdmin, PostgresExecutionAdmission, ProjectClaimFenceConflict,
-    ProjectPollLockConflict, _acquire_project_poll_lock, project_claim_pending)
+    ProjectPollLockConflict, _acquire_project_poll_lock, _acquire_project_supervision_lock, project_claim_pending)
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_worker_recovery import PostgresWorkerRecovery
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
@@ -163,10 +163,37 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             contender.run()
         test.assertEqual(contender.status()["steps_started"],0)
         test.assertEqual(contender.status()["failure_blocker"],"project_supervisor_contended")
-        test.assertEqual(poll("missing-one")["state"],"idle")
+        with test.assertRaises(ProjectSupervisorContention):
+            poll("missing-one")
+        with test.assertRaises(ProjectSupervisorContention):
+            poll(ident)
+        with test.assertRaises(ProjectSupervisorContention):
+            guarded.claim(worker,project,ident,binding=binding)
+        test.assertEqual(guarded.handoff(worker,project,ident)["binding"],binding)
         check()
+    test.assertEqual(poll("missing-one")["state"],"idle")
     with scheduler().supervision_guard(worker,project,((second_pin["workflow_id"],second_pin["content_hash"]),)) as check:
         check()
+    # Conversely a real task claim-next transaction holding the shared
+    # key prevents even an independently pinned workflow run from starting.
+    acquired,released=Event(),Event()
+    def hold_task_guard(conn,principal,scope):
+        _acquire_project_supervision_lock(conn,principal,scope)
+        acquired.set()
+        if not released.wait(20):
+            raise RuntimeError("task supervision contention test release timeout")
+    with patch("platform_core.postgres_execution_admission._acquire_project_supervision_lock",
+               side_effect=hold_task_guard):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first=pool.submit(poll,"missing-three")
+            try:
+                test.assertTrue(acquired.wait(10))
+                with test.assertRaises(ProjectSupervisorContention):
+                    with scheduler().supervision_guard(worker,project,scope):
+                        test.fail("task transaction already holds the shared key")
+            finally:
+                released.set()
+            test.assertEqual(first.result(timeout=20)["state"],"idle")
     class AbortGuard(Conflict):
         pass
     with test.assertRaises(AbortGuard):
@@ -566,7 +593,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     test.assertEqual(snapshot(),direct_after)
     quarantine(direct_id,direct_claim["claim_id"])
 
-    second=scheduler().worker_step(worker,project,pin["workflow_id"],expected_digest=pin["content_hash"])
+    report=PostgresWorkflowSupervisor(scheduler(),[
+        WorkflowWorkerPin(worker,project,pin["workflow_id"],pin["content_hash"])],
+        max_rounds=1,require_cross_host_supervision=True).run()
+    test.assertEqual(report["state"],"claim_acquired")
+    second=report["attention"]
     test.assertEqual(second["state"],"claim_acquired")
     test.assertEqual(second["claim"]["task_id"],loser)
     test.assertFalse(second["dispatch_enabled"])

@@ -381,4 +381,12 @@ The TLS fixture checks the direct HTTP 409 during contention and verifies
 the admitted state is unchanged. No persistent supervisor lease, migration,
 automatic retry or dispatch is introduced.
 
-The trusted workflow supervisor has an optional [bounded-run cross-host guard](phase3-native-workflow-controlled-service.md#optional-cross-host-bounded-supervision-guard) using a distinct advisory lock. This task polling client does not participate in that guard; it retains local journal and native claim transaction protection.
+## Task claim participation in the workflow supervisor guard
+
+The trusted workflow supervisor has an optional [bounded-run cross-host guard](phase3-native-workflow-controlled-service.md#optional-cross-host-bounded-supervision-guard) using a distinct advisory lock. All task claim-next transactions and opt-in guarded direct task claims now take that same supervisor key after the existing per-claim transaction lock. Claim-next does this before cohort lookup or idle reporting; direct claims do it after current assignment and binding validation, before insertion. Contention is a sanitized HTTP 409, not idle or permission to retry. Malformed lock responses also fail closed.
+
+The shared key is retained until the task transaction ends. Thus a protected workflow invocation blocks cooperating task claims across its entire bounded run, while an in-flight task claim prevents a protected workflow invocation from taking the key. The workflow's own final claim transaction takes only the per-claim key, so the supervisor does not deadlock itself. All existing authorization, serializable predicates, binding checks, read-only handoff, budget limits and dispatch boundaries remain unchanged.
+
+The task poller uses its existing mTLS request and evidence-required journal; it does not receive a lock token or database credentials. A 409 terminates the entire supervised polling invocation and records inspection_required. Evidence-bound review observes current durable native records, not ownership or historical attribution of the advisory lock. Explicit review does not authorize replay; another request still has to acquire the key and pass native checks.
+
+Required disposable PostgreSQL tests check both contention directions on independent connections, unchanged evidence, release and actual guarded workflow acquisition. The supervised TLS fixture checks HTTP 409, unchanged inventory, journal stop and evidence-bound acknowledgement only after current native inspection. This is task transaction participation, not a task-supervisor-wide lock held across cooldown, persistent lease, or deployment activation. Legacy unguarded direct callers and separately invoked workflow APIs do not participate.

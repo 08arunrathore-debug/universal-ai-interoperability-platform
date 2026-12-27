@@ -427,6 +427,18 @@ class WorkflowSchedulerTests(AttemptFixture, unittest.TestCase):
         self.assertEqual(self.claim_scheduled(admitted)["task_id"],self.child)
         self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
 
+    def test_guarded_workflow_claim_does_not_reacquire_supervisor_key(self):
+        self.finish(self.start())
+        admitted=self.reserve(self.candidate())
+        scheduler=PostgresWorkflowScheduler(self.database,require_project_claim_fence=True)
+        # The separate supervisor connection is already holding this key.
+        self.f.poll_lock_results[_supervision_lock_key(self.w,"p")]=(False,)
+        self.f.calls.clear()
+        self.assertEqual(scheduler.claim(self.w,"p",self.workflow,self.child,
+            expected_digest=self.digest,binding=admitted["binding"])["task_id"],self.child)
+        self.assertEqual([args for sql,args in self.f.calls if "pg_try_advisory_xact_lock" in sql],
+            [(_project_poll_lock_key(self.w,"p"),)])
+
     def test_project_fence_rechecks_inside_claim_after_outbox_race(self):
         self.prepare_poll()
         self.notify_admission()
