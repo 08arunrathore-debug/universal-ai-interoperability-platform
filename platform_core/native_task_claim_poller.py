@@ -1,0 +1,142 @@
+"""Single-use, bounded polling of the private native task claim-next route."""
+import asyncio
+import json
+import re
+import ssl
+
+import httpx
+
+from .context_store import _identifier
+from .postgres_execution_admission import MAX_CLAIM_COHORT
+
+
+class TaskClaimPollError(RuntimeError):
+    """The operator must inspect durable task state before another run."""
+
+
+def _pairs(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result:
+            raise ValueError("duplicate response key")
+        result[key]=value
+    return result
+
+
+def _verified_tls(tls):
+    return (isinstance(tls,ssl.SSLContext) and tls.check_hostname
+            and tls.verify_mode==ssl.CERT_REQUIRED
+            and tls.minimum_version==ssl.TLSVersion.TLSv1_3)
+
+
+class NativeTaskClaimPoller:
+    """Use only an independently configured local mTLS listener and cohort.
+
+    The operator supplies a verified TLS context with an enrolled workload
+    certificate. OAuth and task authorization are checked by the server on
+    every request. A poller never approves, starts, dispatches or retries a
+    possibly committed claim.
+    """
+    def __init__(self,*,port,tls,project,task_ids,max_rounds=10,interval_seconds=1.0):
+        if (type(port) is not int or not 1024<=port<=65535 or not _verified_tls(tls)
+                or type(project) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",project)
+                or type(task_ids) is not list or not 1<=len(task_ids)<=MAX_CLAIM_COHORT
+                or type(max_rounds) is not int or not 1<=max_rounds<=60
+                or type(interval_seconds) not in (int,float) or not 0.1<=interval_seconds<=60):
+            raise ValueError("explicit private TLS target and bounded poll configuration required")
+        ids=tuple(_identifier(value,"task_id") for value in task_ids)
+        if len(set(ids))!=len(ids):
+            raise ValueError("duplicate task identifier")
+        self._url=f"https://127.0.0.1:{port}/v1/projects/{project}/execution/claim-next"
+        self._tls=tls
+        self._ids=ids
+        self._max_rounds=max_rounds
+        self._interval=interval_seconds
+        self._state="ready"
+        self._rounds=0
+
+    def status(self):
+        """Aggregate in-process status, not independent native evidence."""
+        return dict(state=self._state,rounds=self._rounds,dispatch_enabled=False)
+
+    def _finish(self,state,claim=None):
+        self._state=state
+        return dict(self.status(),claim=claim)
+
+    def _validate(self,value):
+        if (type(value) is not dict or set(value)!={"state","claim","dispatch_enabled"}
+                or value["dispatch_enabled"] is not False):
+            raise ValueError("invalid claim response")
+        claim=value["claim"]
+        if value["state"]=="idle" and claim is None:
+            return None
+        if (value["state"]!="claim_acquired" or type(claim) is not dict
+                or set(claim)!={"task_id","claim_id","binding","reserved_tokens","dispatch_enabled"}
+                or claim["dispatch_enabled"] is not False
+                or type(claim["task_id"]) is not str or claim["task_id"] not in self._ids
+                or type(claim["binding"]) is not str or not re.fullmatch(r"sha256:[a-f0-9]{64}",claim["binding"])
+                or type(claim["reserved_tokens"]) is not int or not 1<=claim["reserved_tokens"]<=4096):
+            raise ValueError("invalid claim response")
+        _identifier(claim["claim_id"],"claim_id")
+        return claim
+
+    async def _request(self,client,token):
+        # A bounded wall-clock deadline includes the response body. No retry,
+        # redirect, compression or arbitrary URL supplied by the request.
+        async with asyncio.timeout(20):
+            async with client.stream("POST",self._url,
+                    headers={"Authorization":"Bearer "+token,"Accept":"application/json","Accept-Encoding":"identity"},
+                    json={"task_ids":list(self._ids)},follow_redirects=False) as response:
+                if (response.status_code!=200
+                        or response.headers.get("content-encoding","identity").lower()!="identity"
+                        or response.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/json"):
+                    raise ValueError("claim unavailable")
+                raw=bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(raw)+len(chunk)>4096:
+                        raise ValueError("oversized claim response")
+                    raw.extend(chunk)
+                return self._validate(json.loads(raw,object_pairs_hook=_pairs))
+
+    async def run(self,token,*,stop=None):
+        """Continue only after a valid idle observation; stop at one claim.
+
+        Cooperative stop does not interrupt an in-flight call. Cancellation,
+        errors and ambiguous responses permanently consume this instance.
+        """
+        if (type(token) is not str or not 1<=len(token)<=4096
+                or not re.fullmatch(r"[A-Za-z0-9._~+/\-]+=*",token)
+                or (stop is not None and not isinstance(stop,asyncio.Event))):
+            raise ValueError("explicit bearer token and optional asyncio stop event required")
+        if self._state!="ready":
+            raise RuntimeError("claim poller is single-use")
+        self._state="running"
+        stop=stop if stop is not None else asyncio.Event()
+        try:
+            if not _verified_tls(self._tls):
+                raise ValueError("TLS context changed")
+            if stop.is_set():
+                return self._finish("stopped")
+            async with httpx.AsyncClient(verify=self._tls,trust_env=False,follow_redirects=False,timeout=15) as client:
+                for index in range(self._max_rounds):
+                    if stop.is_set():
+                        return self._finish("stopped")
+                    self._rounds+=1
+                    claim=await self._request(client,token)
+                    if claim is not None:
+                        return self._finish("claim_acquired",claim)
+                    if stop.is_set():
+                        return self._finish("stopped")
+                    if index+1<self._max_rounds:
+                        try:
+                            await asyncio.wait_for(stop.wait(),timeout=self._interval)
+                        except TimeoutError:
+                            continue
+                        return self._finish("stopped")
+                return self._finish("poll_limit")
+        except asyncio.CancelledError:
+            self._state="inspection_required"
+            raise
+        except Exception:
+            self._state="inspection_required"
+            raise TaskClaimPollError("claim polling stopped; inspect durable task state before another run") from None
