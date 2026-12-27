@@ -244,3 +244,78 @@ local attestation of current observations, not a native recovery write,
 global database lock, authorization to dispatch, or proof that the recorded
 poll acquired a particular claim. Other authorized processes may change
 native state after the observation. Production operation remains pending.
+
+## Controlled background polling supervisor and private launcher
+
+The operator can launch a bounded series of idle-only poll batches without
+embedding the client in application code. An initialized, explicitly
+upgraded v2 journal and a matching credential-free review pin are mandatory.
+Create a trusted private mode-0700 directory and distinct existing
+mode-0600 files for the configuration, CA, enrolled client certificate/key,
+bearer token and journal. Obtain the pin from the independently configured
+review scope above. No PostgreSQL credentials are passed to the launcher.
+
+Example configuration (replace the example digests and paths with the
+actual independently prepared values):
+
+```json
+{
+  "version": 1,
+  "port": 8777,
+  "project": "project-id",
+  "task_ids": ["first-task-id", "second-task-id"],
+  "max_rounds": 10,
+  "interval_seconds": 1.0,
+  "max_batches": 3,
+  "batch_interval_seconds": 5.0,
+  "ca": "/private/worker-ca.pem",
+  "certificate": "/private/worker.pem",
+  "key": "/private/worker.key",
+  "token_file": "/private/worker-token",
+  "history_file": "/private/poll-history.sqlite",
+  "review_pin": {
+    "poll_digest": "REPLACE_WITH_SCOPE_POLL_DIGEST",
+    "digest": "REPLACE_WITH_SCOPE_DIGEST"
+  }
+}
+```
+
+```sh
+python -m platform_core.native_task_poll_launcher check --config /private/poll.json
+python -m platform_core.native_task_poll_launcher run --config /private/poll.json
+```
+
+The configuration rejects unknown or duplicate fields, public files,
+symlinks, shared secret/config paths, invalid TLS context and nonmatching
+pins. Both commands validate the local v2 journal under its cooperative
+lock. The check command does not contact the listener, create a run,
+consume an admission or assert native readiness or authorization. The
+run command repeats the startup gate and holds the same journal lock
+across every batch **including cooldown**, preventing other cooperating
+processes from claiming through that journal or acknowledging it mid-run.
+Each batch separately commits its start and terminal observation. A crash
+during a batch therefore leaves a pending start; a crash between clean
+idle batches leaves completed observations, not an uncertain claim.
+
+A supervisor is single-use with 1–10 batches of 1–60 rounds each; idle
+batches wait 0.1–60 seconds between batches. The existing per-request
+deadline and interval apply unchanged. Only a durably recorded
+`poll_limit` allows another batch. One received claim, uncertain response,
+journal failure, rejection or stop terminates the entire run; no retry,
+credential refresh, inference, dispatch or automatic acknowledgement.
+SIGTERM/SIGINT request cooperative stop and preserve an in-flight
+claim/response; allow sufficient shutdown grace for the existing
+20-second request deadline plus journal completion. Hard process death
+still requires native reconciliation if a pending start remains.
+
+The launcher emits only aggregate state, batch and round counts and
+false dispatch status. Exit 0 means clean stop or batch limit; exit 2
+means claim acquired, inspection required or invalid/unavailable startup.
+An operator may run it with a private host service manager **without
+automatic restart**. It does not install or activate a service, read
+credentials from the environment, or open a new listening socket.
+Inspect the native records and v2 journal before independently approving
+any new run. Native authorization, current assignment and project/worker
+claim fencing remain authoritative on every request. The journal is a
+single cooperative host-local fence, not a distributed queue,
+cross-host lease, permanent daemon or proof of production readiness.

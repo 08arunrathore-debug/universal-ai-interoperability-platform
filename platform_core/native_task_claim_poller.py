@@ -31,6 +31,13 @@ def _verified_tls(tls):
             and tls.minimum_version==ssl.TLSVersion.TLSv1_3)
 
 
+def _validate_run(token,stop):
+    if (type(token) is not str or not 1<=len(token)<=4096
+            or not re.fullmatch(r"[A-Za-z0-9._~+/\-]+=*",token)
+            or (stop is not None and not isinstance(stop,asyncio.Event))):
+        raise ValueError("explicit bearer token and optional asyncio stop event required")
+
+
 class NativeTaskClaimPoller:
     """Use only an independently configured local mTLS listener and cohort.
 
@@ -109,16 +116,15 @@ class NativeTaskClaimPoller:
                     raw.extend(chunk)
                 return self._validate(json.loads(raw,object_pairs_hook=_pairs))
 
-    async def run(self,token,*,stop=None):
+    async def run(self,token,*,stop=None,_session=None):
         """Continue only after a valid idle observation; stop at one claim.
 
         Cooperative stop does not interrupt an in-flight call. Cancellation,
         errors and ambiguous responses permanently consume this instance.
         """
-        if (type(token) is not str or not 1<=len(token)<=4096
-                or not re.fullmatch(r"[A-Za-z0-9._~+/\-]+=*",token)
-                or (stop is not None and not isinstance(stop,asyncio.Event))):
-            raise ValueError("explicit bearer token and optional asyncio stop event required")
+        _validate_run(token,stop)
+        if _session is not None and self._journal is None:
+            raise ValueError("journal supervision requires a journal")
         if self._state!="ready":
             raise RuntimeError("claim poller is single-use")
         self._state="running"
@@ -127,7 +133,7 @@ class NativeTaskClaimPoller:
         cancelled=False
         try:
             if self._journal is not None:
-                run_id=self._journal.start(self._scope_digest,self._max_rounds,evidence_required=self._evidence_required)
+                run_id=self._journal.start(self._scope_digest,self._max_rounds,evidence_required=self._evidence_required,_session=_session)
             return await self._poll(token,stop)
         except asyncio.CancelledError:
             cancelled=True

@@ -56,6 +56,8 @@ class NativeTaskClaimJournal:
         self.path=_existing_private_path(str(path))
         self._fd=None
         self._run_id=None
+        self._session_fd=None
+        self._session_token=None
         with self._connection(read_only=True) as conn:
             conn.execute("BEGIN")
             self._verify(conn)
@@ -168,13 +170,40 @@ class NativeTaskClaimJournal:
         finally:
             os.close(fd)
 
-    def start(self,digest,max_rounds,*,evidence_required=False):
+    @contextmanager
+    def supervision(self):
+        """Exclusive v2 startup gate retained across bounded polling batches."""
+        if self._fd is not None or self._session_fd is not None:
+            raise RuntimeError("task poll journal already active")
+        fd=self._lock(self.path)
+        try:
+            with self._connection(read_only=True) as conn:
+                conn.execute("BEGIN")
+                if self._verify(conn)!=2:
+                    raise RuntimeError("evidence-bound journal required")
+                if conn.execute("SELECT 1 FROM task_poll_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
+                    raise RuntimeError("unreviewed task poll run; inspect durable task state")
+            self._session_fd,self._session_token=fd,object()
+            yield self._session_token
+        finally:
+            # An abandoned started batch remains durable and pending. Never
+            # mark it clean or implicitly acknowledge it on supervisor exit.
+            if self._fd==fd:
+                self._fd,self._run_id=None,None
+            self._session_fd,self._session_token=None,None
+            os.close(fd)
+
+    def start(self,digest,max_rounds,*,evidence_required=False,_session=None):
         if (not _hex(digest,64) or type(max_rounds) is not int or not 1<=max_rounds<=60
                 or type(evidence_required) is not bool):
             raise ValueError("explicit scope fingerprint and poll limit required")
         if self._fd is not None:
             raise RuntimeError("task poll journal already active")
-        fd=self._lock(self.path)
+        if (self._session_fd is not None and _session is not self._session_token
+                or self._session_fd is None and _session is not None):
+            raise RuntimeError("matching journal supervision session required")
+        shared=self._session_fd is not None
+        fd=self._session_fd if shared else self._lock(self.path)
         try:
             run_id=uuid4().hex
             with self._connection() as conn:
@@ -192,7 +221,8 @@ class NativeTaskClaimJournal:
             self._fd,self._run_id=fd,run_id
             return run_id
         except BaseException:
-            os.close(fd)
+            if not shared:
+                os.close(fd)
             raise
 
     def finish(self,run_id,status):
@@ -215,7 +245,8 @@ class NativeTaskClaimJournal:
                 if changed.rowcount!=1:
                     raise RuntimeError("task poll journal run changed")
         finally:
-            os.close(self._fd)
+            if self._fd!=self._session_fd:
+                os.close(self._fd)
             self._fd,self._run_id=None,None
 
     def snapshot(self,limit=100):
