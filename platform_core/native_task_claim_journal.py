@@ -13,6 +13,13 @@ _COLUMNS=("run_id","scope_digest","max_rounds","started_at","finished_at","state
 _PENDING="acknowledged_at IS NULL AND state IN ('started','claim_acquired','inspection_required')"
 _REVIEWABLE=("started","claim_acquired","inspection_required")
 _TERMINAL=("poll_limit","stopped","claim_acquired","inspection_required")
+_COLUMNS_V2=(*_COLUMNS,"evidence_required")
+_RECEIPT_COLUMNS=("run_id","scope_digest","review_digest","execution_as_of","acknowledged_at")
+_RECEIPT_SQL="""CREATE TABLE task_poll_review_receipts (
+    run_id TEXT PRIMARY KEY REFERENCES task_poll_runs(run_id),
+    scope_digest TEXT NOT NULL, review_digest TEXT NOT NULL,
+    execution_as_of TEXT NOT NULL, acknowledged_at TEXT NOT NULL
+)"""
 
 
 def _hex(value,length):
@@ -108,23 +115,62 @@ class NativeTaskClaimJournal:
 
     @staticmethod
     def _verify(conn):
-        if (conn.execute("PRAGMA user_version").fetchone()!=(1,)
-                or conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
-                or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))!={("task_poll_runs","table")}
-                or tuple(row[1] for row in conn.execute("PRAGMA table_info(task_poll_runs)"))!=_COLUMNS):
+        version=conn.execute("PRAGMA user_version").fetchone()
+        if version not in ((1,),(2,)):
             raise RuntimeError("task poll journal inventory unavailable")
-        for run,digest,limit,start,finish,state,rounds,ack in conn.execute(
-                "SELECT "+",".join(_COLUMNS)+" FROM task_poll_runs"):
+        modern=version==(2,)
+        expected={("task_poll_runs","table")}
+        if modern:
+            expected.add(("task_poll_review_receipts","table"))
+        columns=_COLUMNS_V2 if modern else _COLUMNS
+        if (conn.execute("PRAGMA journal_mode").fetchone()!=("delete",)
+                or set(conn.execute("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))!=expected
+                or tuple(row[1] for row in conn.execute("PRAGMA table_info(task_poll_runs)"))!=columns
+                or (modern and tuple(row[1] for row in conn.execute(
+                    "PRAGMA table_info(task_poll_review_receipts)"))!=_RECEIPT_COLUMNS)):
+            raise RuntimeError("task poll journal inventory unavailable")
+        for row in conn.execute("SELECT "+",".join(columns)+" FROM task_poll_runs"):
+            run,digest,limit,start,finish,state,rounds,ack=row[:8]
+            required=row[8] if modern else 0
             if (not _hex(run,32) or not _hex(digest,64) or type(limit) is not int or not 1<=limit<=60
-                    or not _time(start)
+                    or not _time(start) or type(required) is not int or required not in (0,1)
                     or (ack is not None and (state not in _REVIEWABLE or not _time(ack)))
                     or (state=="started" and (finish is not None or rounds is not None))
                     or (state!="started" and (state not in _TERMINAL or not _time(finish)
                                               or not _valid_rounds(state,rounds,limit)))):
                 raise RuntimeError("invalid task poll journal record")
+        if modern:
+            for row in conn.execute("""SELECT r.run_id,r.scope_digest,r.review_digest,r.execution_as_of,
+                    r.acknowledged_at,p.scope_digest,p.acknowledged_at,p.evidence_required
+                    FROM task_poll_review_receipts r LEFT JOIN task_poll_runs p ON p.run_id=r.run_id"""):
+                run,digest,review,observed,ack,actual,actual_ack,required=row
+                if (not _hex(run,32) or not _hex(digest,64) or not _hex(review,64)
+                        or not _time(observed) or not _time(ack) or digest!=actual
+                        or ack!=actual_ack or required!=1):
+                    raise RuntimeError("invalid task poll review receipt")
+            if conn.execute("""SELECT 1 FROM task_poll_runs p WHERE p.evidence_required=1
+                    AND p.acknowledged_at IS NOT NULL AND NOT EXISTS
+                    (SELECT 1 FROM task_poll_review_receipts r WHERE r.run_id=p.run_id) LIMIT 1""").fetchone():
+                raise RuntimeError("missing task poll review receipt")
+        return version[0]
 
-    def start(self,digest,max_rounds):
-        if not _hex(digest,64) or type(max_rounds) is not int or not 1<=max_rounds<=60:
+    def upgrade(self):
+        """Explicit transactional v1 -> v2 upgrade; existing observations are legacy."""
+        fd=self._lock(self.path)
+        try:
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if self._verify(conn)!=1:
+                    raise RuntimeError("version-one task poll journal required")
+                conn.execute("ALTER TABLE task_poll_runs ADD COLUMN evidence_required INTEGER NOT NULL DEFAULT 0 CHECK(evidence_required IN (0,1))")
+                conn.execute(_RECEIPT_SQL)
+                conn.execute("PRAGMA user_version=2")
+        finally:
+            os.close(fd)
+
+    def start(self,digest,max_rounds,*,evidence_required=False):
+        if (not _hex(digest,64) or type(max_rounds) is not int or not 1<=max_rounds<=60
+                or type(evidence_required) is not bool):
             raise ValueError("explicit scope fingerprint and poll limit required")
         if self._fd is not None:
             raise RuntimeError("task poll journal already active")
@@ -133,12 +179,16 @@ class NativeTaskClaimJournal:
             run_id=uuid4().hex
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                self._verify(conn)
+                version=self._verify(conn)
+                if (version==2)!=evidence_required:
+                    raise RuntimeError("journal version requires matching evidence policy")
                 if conn.execute("SELECT 1 FROM task_poll_runs WHERE "+_PENDING+" LIMIT 1").fetchone():
                     raise RuntimeError("unreviewed task poll run; inspect durable task state")
                 conn.execute("""INSERT INTO task_poll_runs
                     (run_id,scope_digest,max_rounds,started_at,state) VALUES (?,?,?,?,'started')""",
                     (run_id,digest,max_rounds,_now()))
+                if evidence_required:
+                    conn.execute("UPDATE task_poll_runs SET evidence_required=1 WHERE run_id=?",(run_id,))
             self._fd,self._run_id=fd,run_id
             return run_id
         except BaseException:
@@ -173,10 +223,17 @@ class NativeTaskClaimJournal:
             raise ValueError("bounded task poll history required")
         with self._connection(read_only=True) as conn:
             conn.execute("BEGIN")
-            self._verify(conn)
-            rows=conn.execute("SELECT "+",".join(_COLUMNS)+" FROM task_poll_runs ORDER BY rowid DESC LIMIT ?",(limit,)).fetchall()
+            version=self._verify(conn)
+            columns=_COLUMNS_V2 if version==2 else _COLUMNS
+            rows=conn.execute("SELECT "+",".join(columns)+" FROM task_poll_runs ORDER BY rowid DESC LIMIT ?",(limit,)).fetchall()
             pending=conn.execute("SELECT count(*) FROM task_poll_runs WHERE "+_PENDING).fetchone()[0]
-        return dict(runs=[dict(zip(_COLUMNS,row)) for row in rows],pending_review=pending,
+            records=[dict(zip(columns,row)) for row in rows]
+            if version==2:
+                for record in records:
+                    receipt=conn.execute("SELECT "+",".join(_RECEIPT_COLUMNS)+" FROM task_poll_review_receipts WHERE run_id=?",
+                        (record["run_id"],)).fetchone()
+                    record["review_receipt"]=dict(zip(_RECEIPT_COLUMNS,receipt)) if receipt else None
+        return dict(runs=records,pending_review=pending,
                     authority="host_local_observation",dispatch_enabled=False)
 
     def acknowledge(self,run_id,scope_digest,*,confirmed=False):
@@ -187,10 +244,49 @@ class NativeTaskClaimJournal:
         try:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                self._verify(conn)
-                changed=conn.execute("UPDATE task_poll_runs SET acknowledged_at=? WHERE run_id=? AND scope_digest=? AND "+_PENDING,
+                version=self._verify(conn)
+                policy=" AND evidence_required=0" if version==2 else ""
+                changed=conn.execute("UPDATE task_poll_runs SET acknowledged_at=? WHERE run_id=? AND scope_digest=? AND "+_PENDING+policy,
                                      (_now(),run_id,scope_digest))
                 if changed.rowcount!=1:
                     raise RuntimeError("matching unreviewed task poll run unavailable")
         finally:
             os.close(fd)
+
+
+    @contextmanager
+    def review(self,run_id,digest):
+        """Hold the cooperative lock for exact v2 native observation and receipt."""
+        if not _hex(run_id,32) or not _hex(digest,64):
+            raise ValueError("exact run and scope fingerprint required")
+        fd=self._lock(self.path)
+        try:
+            with self._connection(read_only=True) as conn:
+                conn.execute("BEGIN")
+                if self._verify(conn)!=2:
+                    raise RuntimeError("evidence-bound journal required")
+                row=conn.execute("SELECT "+",".join(_COLUMNS_V2)+" FROM task_poll_runs WHERE run_id=? AND scope_digest=? AND evidence_required=1",
+                                 (run_id,digest)).fetchone()
+                if row is None:
+                    raise RuntimeError("matching evidence-bound poll run unavailable")
+            yield dict(zip(_COLUMNS_V2,row))
+        finally:
+            os.close(fd)
+
+    def _commit_review(self,record,review_digest,execution_as_of):
+        """Called only within review() after native re-observation."""
+        if not _hex(review_digest,64) or not _time(execution_as_of):
+            raise ValueError("exact current native observation required")
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._verify(conn)!=2:
+                raise RuntimeError("evidence-bound journal required")
+            row=conn.execute("SELECT "+",".join(_COLUMNS_V2)+" FROM task_poll_runs WHERE run_id=?",
+                             (record["run_id"],)).fetchone()
+            if row is None or dict(zip(_COLUMNS_V2,row))!=record or record["acknowledged_at"] is not None or record["state"] not in _REVIEWABLE:
+                raise RuntimeError("matching unreviewed poll run unavailable")
+            stamp=_now()
+            receipt=(record["run_id"],record["scope_digest"],review_digest,execution_as_of,stamp)
+            conn.execute("INSERT INTO task_poll_review_receipts VALUES (?,?,?,?,?)",receipt)
+            conn.execute("UPDATE task_poll_runs SET acknowledged_at=? WHERE run_id=?",(stamp,record["run_id"]))
+        return dict(zip(_RECEIPT_COLUMNS,receipt))

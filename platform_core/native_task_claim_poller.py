@@ -1,6 +1,5 @@
 """Single-use, bounded polling of the private native task claim-next route."""
 import asyncio
-import hashlib
 import json
 import re
 import ssl
@@ -9,6 +8,7 @@ import httpx
 
 from .context_store import _identifier
 from .native_task_claim_journal import NativeTaskClaimJournal
+from .native_task_claim_reconciliation import TaskPollReviewPin, poll_scope_digest
 from .postgres_execution_admission import MAX_CLAIM_COHORT
 
 
@@ -39,13 +39,14 @@ class NativeTaskClaimPoller:
     every request. A poller never approves, starts, dispatches or retries a
     possibly committed claim.
     """
-    def __init__(self,*,port,tls,project,task_ids,max_rounds=10,interval_seconds=1.0,journal=None):
+    def __init__(self,*,port,tls,project,task_ids,max_rounds=10,interval_seconds=1.0,journal=None,review_pin=None):
         if (type(port) is not int or not 1024<=port<=65535 or not _verified_tls(tls)
                 or type(project) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",project)
                 or type(task_ids) is not list or not 1<=len(task_ids)<=MAX_CLAIM_COHORT
                 or type(max_rounds) is not int or not 1<=max_rounds<=60
                 or type(interval_seconds) not in (int,float) or not 0.1<=interval_seconds<=60
-                or (journal is not None and type(journal) is not NativeTaskClaimJournal)):
+                or (journal is not None and type(journal) is not NativeTaskClaimJournal)
+                or (review_pin is not None and (type(review_pin) is not TaskPollReviewPin or journal is None))):
             raise ValueError("explicit private TLS target and bounded poll configuration required")
         ids=tuple(_identifier(value,"task_id") for value in task_ids)
         if len(set(ids))!=len(ids):
@@ -56,9 +57,12 @@ class NativeTaskClaimPoller:
         self._max_rounds=max_rounds
         self._interval=interval_seconds
         self._journal=journal
-        self._scope_digest=hashlib.sha256(json.dumps(
-            ["native-task-poll-v1",self._url,self._ids,max_rounds,float(interval_seconds)],
-            separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+        self._scope_digest=poll_scope_digest(self._url,self._ids,max_rounds,interval_seconds)
+        self._evidence_required=review_pin is not None
+        if review_pin is not None:
+            if review_pin.poll_digest!=self._scope_digest:
+                raise ValueError("review scope does not match poll configuration")
+            self._scope_digest=review_pin.digest
         self._state="ready"
         self._rounds=0
 
@@ -123,7 +127,7 @@ class NativeTaskClaimPoller:
         cancelled=False
         try:
             if self._journal is not None:
-                run_id=self._journal.start(self._scope_digest,self._max_rounds)
+                run_id=self._journal.start(self._scope_digest,self._max_rounds,evidence_required=self._evidence_required)
             return await self._poll(token,stop)
         except asyncio.CancelledError:
             cancelled=True

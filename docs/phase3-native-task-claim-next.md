@@ -183,3 +183,64 @@ idle/claim/conflict records and local restart blocking. Additional local
 tests exercise abrupt process exit, cancellation, journal failure, private
 file checks and history corruption. Evidence-bound native reconciliation,
 unattended scheduling and production deployment remain separate work.
+
+## Evidence-bound native poll-run reconciliation (journal v2)
+
+Stop the client, back up its existing private v1 journal, then explicitly
+call `journal.upgrade()`. This transaction preserves legacy observations
+and their original manual-review rules; it does not reconstruct missing
+worker or PostgreSQL pin evidence. Every **new v2 run** requires a matching credential-free
+`TaskPollReviewPin`. The operator independently pins the actual workload
+principal, listener, project and ordered task cohort, poll limits and the
+verified native attempt-only deployment:
+
+```python
+from platform_core.native_task_claim_reconciliation import (
+    TaskPollReviewScope, reconcile_task_poll, acknowledge_task_poll,
+)
+
+scope = TaskPollReviewScope(attempt_only_deployment, worker_principal,
+    8777, "project-id", ("first-task-id", "second-task-id"), 10, 1.0)
+# Supply only scope.pin to the workload process; keep the review deployment private.
+# Pass journal=journal and review_pin=scope.pin to the matching poller.
+# The scope is the operator's trusted configuration, not a token identity proof.
+```
+
+The review fingerprint binds the original poll configuration, worker tenant
+and identity, attempt role, verified PostgreSQL endpoint, schema version and
+recovery activation. The operator must establish that the HTTP listener is
+actually connected to this deployment and the supplied OAuth identity
+represents this worker. The fingerprint itself is not an authentication or
+remote attestation mechanism.
+
+A separately authenticated human reviewer in the same tenant, with current
+task read and recovery permissions, can inspect the exact local run:
+
+```python
+report = reconcile_task_poll(scope, journal, run_id, reviewer_principal)
+# After inspecting the report and independently resolving any unresolved claim:
+receipt = acknowledge_task_poll(scope, journal, run_id, reviewer_principal,
+    expected_review_digest=report["review_digest"], confirmed=True)
+```
+
+The read-only native attempt role verifies current runtime/activation,
+authorization, visibility, exact scope, admission binding, claim/attempt/
+outcome integrity and the project-wide worker pending-claim predicate in
+one serializable snapshot. Missing or inaccessible cohort tasks fail closed
+rather than treating missing evidence as success. Only counts, state and
+fingerprints leave the inspection function; results and claim identifiers
+are not returned or stored. The digest binds the local run and exact observed
+native records and reviewer, excluding volatile database clock time except
+when execution state changes. It is not historical attribution.
+
+The acknowledgement reobserves native evidence under the same cooperative
+journal lock, rejects changed digests and nonterminal claims (including
+outside the cohort), refuses a recorded acquisition with no assigned claim
+evidence, and commits a receipt and acknowledgement timestamp
+together in SQLite. V2 evidence-required records cannot be manually
+acknowledged; missing or inconsistent receipts block the journal. A
+quarantined unknown outcome can be reviewed but never replayed. This is a
+local attestation of current observations, not a native recovery write,
+global database lock, authorization to dispatch, or proof that the recorded
+poll acquired a particular claim. Other authorized processes may change
+native state after the observation. Production operation remains pending.
