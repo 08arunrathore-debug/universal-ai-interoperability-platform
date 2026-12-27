@@ -21,6 +21,8 @@ from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_task_service import load_config, prepare
 from platform_core.native_task_claim_poller import NativeTaskClaimPoller, TaskClaimPollError
 from platform_core.native_task_claim_journal import NativeTaskClaimJournal
+from platform_core.native_task_claim_reconciliation import TaskPollReviewScope, reconcile_task_poll, acknowledge_task_poll
+from platform_core.native_content_service import build_deployment
 from platform_core.postgres_context_store import PostgresContextStore
 from platform_core.postgres_deployment_registry import DeploymentAdmin
 from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
@@ -88,7 +90,10 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     "aud":audience,"scope":scopes.replace("task.usage.read ","") if token=="reviewer-limited" else scopes,"token_type":"Bearer","exp":time.time()+120}))
             return replace(cfg,verifier=TokenVerifier(cfg.verifier.config,transport=httpx.MockTransport(introspect)))
         with patch.dict(os.environ,{k:v for k,v in os.environ.items() if not k.startswith("PG")},clear=True):
-            human=prepare(config(human_socket,False),worker=False)
+            human_config=config(human_socket,False)
+            human=prepare(human_config,worker=False)
+            review_deployment=build_deployment(replace(human_config,roles=tuple(
+                row for row in human_config.roles if row[0]=="attempt")))
             service=prepare(config(worker_socket,True),worker=True)
         test.assertEqual(service.ssl.verify_mode,ssl.CERT_REQUIRED)
         test.assertEqual(human.ssl.minimum_version,ssl.TLSVersion.TLSv1_3)
@@ -222,12 +227,18 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 await call(w,"POST",claim_next_path,"worker",422,{"task_ids":[task["task_id"]]*2})
                 poll_journal=NativeTaskClaimJournal.initialize(private("poll-history.sqlite",""))
                 conflict_journal=NativeTaskClaimJournal.initialize(private("poll-conflict.sqlite",""))
+                poll_journal.upgrade()
+                conflict_journal.upgrade()
+                def review_scope(rounds=3):
+                    return TaskPollReviewScope(review_deployment,worker,worker_socket.getsockname()[1],
+                        project,tuple(cohort_body["task_ids"]),rounds,0.1)
                 def poller(rounds=3,journal=None):
                     tls=ssl.create_default_context(cafile=str(root/"ca.pem"))
                     tls.minimum_version=ssl.TLSVersion.TLSv1_3
                     tls.load_cert_chain(root/"client.pem",root/"client.key")
                     return NativeTaskClaimPoller(port=worker_socket.getsockname()[1],tls=tls,
-                        project=project,task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,journal=journal)
+                        project=project,task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,journal=journal,
+                        review_pin=review_scope(rounds).pin if journal is not None else None)
                 idle=await poller(2,journal=poll_journal).run("worker")
                 test.assertEqual(idle,{"state":"poll_limit","rounds":2,"claim":None,"dispatch_enabled":False})
                 test.assertEqual(poll_journal.snapshot()["pending_review"],0)
@@ -284,6 +295,13 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         {"state":"inspection_required","rounds":1,"dispatch_enabled":False})
                     test.assertEqual(conflict_journal.snapshot()["pending_review"],1)
                     test.assertEqual(conflict_journal.snapshot()["runs"][0]["state"],"inspection_required")
+                    row=conflict_journal.snapshot()["runs"][0]
+                    observed=await asyncio.to_thread(reconcile_task_poll,review_scope(),conflict_journal,row["run_id"],reviewer)
+                    test.assertTrue(observed["project_claim_pending"])
+                    test.assertEqual(observed["assigned_states"],{"claimed":1})
+                    with test.assertRaisesRegex(RuntimeError,"nonterminal"):
+                        await asyncio.to_thread(acknowledge_task_poll,review_scope(),conflict_journal,
+                            row["run_id"],reviewer,expected_review_digest=observed["review_digest"],confirmed=True)
                     await call(w,"GET",item+"/admission/handoff","worker",409)
                     claimed=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
@@ -347,7 +365,14 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     snapshot=journal.snapshot()
                     if snapshot["pending_review"]:
                         row=snapshot["runs"][0]
-                        journal.acknowledge(row["run_id"],row["scope_digest"],confirmed=True)
+                        observed=await asyncio.to_thread(reconcile_task_poll,review_scope(),journal,row["run_id"],reviewer)
+                        test.assertEqual(observed["assigned_states"],{"completed":1})
+                        test.assertFalse(observed["project_claim_pending"])
+                        with test.assertRaises(RuntimeError):
+                            journal.acknowledge(row["run_id"],row["scope_digest"],confirmed=True)
+                        receipt=await asyncio.to_thread(acknowledge_task_poll,review_scope(),journal,row["run_id"],
+                            reviewer,expected_review_digest=observed["review_digest"],confirmed=True)
+                        test.assertEqual(journal.snapshot()["runs"][0]["review_receipt"],receipt["receipt"])
                     test.assertEqual(journal.snapshot()["pending_review"],0)
                 test.assertEqual((await poller(1,journal=poll_journal).run("worker"))["state"],"poll_limit")
                 test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
