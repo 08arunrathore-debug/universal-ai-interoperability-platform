@@ -275,3 +275,26 @@ class ExecutionReviewTests(AttemptFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unknown["reserved_output_tokens"],256)
         self.f.db.execute("UPDATE uai_persistence.execution_admissions SET binding='bad' WHERE task_id=?",(next_task,))
         await self.call("GET",root,500)
+
+    async def test_claim_handoff_human_listener_boundary(self):
+        path=self.root+self.ident
+        alias=path+"/claim/handoff"
+        native="/v1/projects/p/tasks/"+self.ident+"/claim/handoff"
+        response=(await self.call("GET",alias,200)).json()
+        self.assertEqual(response,(await self.call("GET",native,200)).json())
+        self.assertEqual(response["claim_id"],self.claim["claim_id"])
+        self.assertEqual(set(response),{"task_id","claim_id","worker","deadline","dispatch_enabled"})
+        self.assertFalse(response["dispatch_enabled"])
+        await self.call("GET",alias,401,headers={})
+        await self.call("GET",alias,403,headers=self.auth|{"Origin":"https://evil.example"})
+        await self.call("GET",alias,403,headers=self.auth|{"Host":"evil.example"})
+        self.claims["scope"]="platform.access task.read"
+        await self.call("GET",alias,403)
+        self.claims["scope"]=self.scopes
+        self.claims["sub"]="writer"
+        await self.call("GET",alias,404)
+        self.claims["sub"]="reviewer"
+        for suffix in ("/admission/handoff","/dispatch/handoff"):
+            await self.call("GET",native.rsplit("/claim/handoff",1)[0]+suffix,404)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.local_dispatch_consents").fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)

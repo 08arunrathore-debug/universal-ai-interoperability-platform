@@ -138,3 +138,23 @@ class AdmissionTests(AdmissionFixture,unittest.TestCase):
         with self.assertRaises(PersistenceError):
             self.service.claim(self.w,"p",ident,binding=admitted["binding"])
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],0)
+
+    def test_admission_handoff_only_assigned_worker_and_no_claim(self):
+        ident=self.task("handoff")
+        with self.assertRaises(NotFound):
+            self.service.handoff(self.w,"p",ident)
+        admitted=self.admit(ident)
+        before=self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events").fetchone()[0]
+        expected={"task_id":ident,"binding":admitted["binding"],"reserved_tokens":256,"dispatch_enabled":False}
+        self.assertEqual(self.service.handoff(self.w,"p",ident),expected)
+        self.assertEqual(self.service.handoff(self.w,"p",ident),expected)
+        self.assertTrue(self.f.flags[-1])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],0)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events").fetchone()[0],before)
+        with self.assertRaises(NotFound):
+            self.service.handoff(self.w2,"p",ident)
+        with self.assertRaises(AccessDenied):
+            self.service.handoff(self.r,"p",ident)
+        self.service.claim(self.w,"p",ident,binding=expected["binding"])
+        with self.assertRaises(Conflict):
+            self.service.handoff(self.w,"p",ident)

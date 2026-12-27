@@ -202,6 +202,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 await call(w,"GET",inventory_alias,"worker",404)
                 test.assertEqual((await h.get(inventory_alias)).status_code,401)
                 test.assertEqual((await h.get(inventory_alias,headers={"Origin":"https://untrusted.example"})).status_code,403)
+                await call(w,"GET",item+"/admission/handoff","worker",404)
+                await call(w,"GET",item+"/dispatch/handoff","worker",404)
+                await call(h,"GET",item+"/claim/handoff","reviewer",404)
+                await call(h,"GET",item+"/admission/handoff","reviewer",404)
+                await call(h,"GET",item+"/dispatch/handoff","reviewer",404)
+                await call(w,"GET",item+"/claim/handoff","worker",404)
                 workflow_service=None
                 pin=None
                 async def claim_after_admission():
@@ -209,6 +215,11 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     admitted=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(admitted["states"]["admitted"],{"count":1,"reserved_output_tokens":32})
                     test.assertEqual(admitted["remaining_output_tokens"],96)
+                    await inventory_state("admitted",32)
+                    handoff=await call(w,"GET",item+"/admission/handoff","worker",200)
+                    test.assertEqual(handoff,{"task_id":task["task_id"],"binding":preview["binding"],
+                                               "reserved_tokens":32,"dispatch_enabled":False})
+                    await call(w,"GET",item+"/admission/handoff","reviewer",403)
                     await inventory_state("admitted",32)
                     await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
                     if workflow_fixture is not None:
@@ -225,14 +236,21 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(local.calls,0)
                         await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
                     else:
-                        claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
+                        claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":handoff["binding"]})
+                    await call(w,"GET",item+"/admission/handoff","worker",409)
                     claimed=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
                     await inventory_state("claimed",32)
                     return claim
 
                 async def before_dispatch(claim):
-                    dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":claim["claim_id"]})
+                    handoff=await call(h,"GET",item+"/claim/handoff","reviewer",200)
+                    test.assertEqual(set(handoff),{"task_id","claim_id","worker","deadline","dispatch_enabled"})
+                    test.assertEqual(handoff["claim_id"],claim["claim_id"])
+                    test.assertFalse(handoff["dispatch_enabled"])
+                    await call(h,"GET",item+"/claim/handoff","writer",404)
+                    await call(w,"GET",item+"/dispatch/handoff","worker",404)
+                    dispatch=await call(h,"POST",item+"/dispatch/preview","reviewer",200,{"claim_id":handoff["claim_id"]})
                     body={"claim_id":claim["claim_id"],"dispatch_binding":dispatch["dispatch_binding"]}
                     await call(h,"POST",item+"/dispatch/run","reviewer",404,body)
                     with patch("platform_core.postgres_local_dispatch.LiteLLMLocalClient",return_value=local):
@@ -255,8 +273,17 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     body=await before_dispatch(claim)
                     await call(h,"POST",item+"/dispatch/approve","reviewer",200,{**body,"consent":True})
                 test.assertEqual(local.calls,0)
+                handoff=await call(w,"GET",item+"/dispatch/handoff","worker",200)
+                test.assertEqual(set(handoff),{"task_id","claim_id","dispatch_binding","deadline","dispatch_enabled"})
+                test.assertEqual(handoff["claim_id"],body["claim_id"])
+                test.assertEqual(handoff["dispatch_binding"],body["dispatch_binding"])
+                test.assertFalse(handoff["dispatch_enabled"])
+                test.assertEqual(local.calls,0)
+                await call(w,"GET",item+"/dispatch/handoff","reviewer",403)
+                await inventory_state("claimed",32)
                 with patch("platform_core.postgres_local_dispatch.LiteLLMLocalClient",return_value=local):
-                    result=await call(w,"POST",item+"/dispatch/run","worker",200,body)
+                    result=await call(w,"POST",item+"/dispatch/run","worker",200,
+                                      {"claim_id":handoff["claim_id"],"dispatch_binding":handoff["dispatch_binding"]})
                     test.assertEqual(result["result"],"Supervised result")
                     await call(w,"POST",item+"/dispatch/run","worker",409,body)
                     test.assertEqual(local.calls,1)
@@ -264,6 +291,8 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     from native_v19_workflow_service_fixture import verify_recovered_workflow_launcher
                     await verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,recovery_activation)
                     test.assertEqual(local.calls,1)
+                await call(w,"GET",item+"/dispatch/handoff","worker",409)
+                await call(h,"GET",item+"/claim/handoff","reviewer",409)
                 await inventory_state("completed",32)
                 usage=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(usage["states"]["completed"],{"count":1,"reserved_output_tokens":32})

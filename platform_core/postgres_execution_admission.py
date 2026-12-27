@@ -197,8 +197,15 @@ class PostgresExecutionAdmission:
             result=self._claim_in_transaction(conn,principal,project,task_id,binding)
         return result
 
-    def _claim_in_transaction(self,conn,principal,project,task_id,binding):
-        """Reuse the native task fence from a caller-owned serializable transaction."""
+    def handoff(self,principal,project,task_id):
+        """Read an eligible admission as its assigned worker without claiming it."""
+        _identifier(task_id,"task_id")
+        with self._tx(read_only=True) as conn:
+            _,stored,tokens=self._claim_ready(conn,principal,project,task_id)
+            return dict(task_id=task_id,binding=stored,reserved_tokens=tokens,dispatch_enabled=False)
+
+    def _claim_ready(self,conn,principal,project,task_id,*,expected_binding=None):
+        """Shared current checks; the write path must repeat them atomically."""
         authorize_project(conn,principal,project,operation="task.execution.claim")
         key=(principal.tenant_id,project)
         if _subject(conn,*key,principal.user_id)[1]!="service":
@@ -209,7 +216,8 @@ class PostgresExecutionAdmission:
             raise NotFound("admission unavailable")
         reviewer,worker,stored,deployment_binding,tokens=row
         item,deployment,actual,_,_=self._bound(conn,Principal(key[0],reviewer),project,task_id,worker)
-        if binding!=stored or actual!=stored or deployment["binding"]!=deployment_binding or tokens!=item["max_tokens"]:
+        if ((expected_binding is not None and expected_binding!=stored) or actual!=stored
+                or deployment["binding"]!=deployment_binding or tokens!=item["max_tokens"]):
             raise Conflict("execution admission changed")
         if conn.execute("SELECT 1 FROM uai_persistence.execution_claims WHERE "+_TASK,(*key,task_id)).fetchone():
             raise Conflict("task already claimed; no automatic replay")
@@ -217,10 +225,17 @@ class PostgresExecutionAdmission:
         # predicate read shares this serializable transaction with the insert.
         if self._require_project_claim_fence and project_claim_pending(conn,principal,project):
             raise ProjectClaimFenceConflict()
+        return key,stored,tokens
+
+    def _claim_in_transaction(self,conn,principal,project,task_id,binding):
+        """Reuse the native task fence from a caller-owned serializable transaction."""
+        if not isinstance(binding,str):
+            raise ValueError("execution binding required")
+        key,stored,tokens=self._claim_ready(conn,principal,project,task_id,expected_binding=binding)
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,worker,stored,fence,_now()))
-        _audit(conn,key,worker,"execution.claim",task_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,principal.user_id,stored,fence,_now()))
+        _audit(conn,key,principal.user_id,"execution.claim",task_id)
         result=dict(task_id=task_id,claim_id=fence,binding=stored,reserved_tokens=tokens,dispatch_enabled=False)
         return result

@@ -202,6 +202,11 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
             return await call(authorization,("task.execution.approve","task.read"),admission_store,
                 admission_database,"approve",project_id,task_id,body.worker,binding=body.binding,consent=body.consent)
 
+        @app.get(task+"/claim/handoff")
+        async def claim_handoff(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.local_dispatch.approve","task.read"),dispatch_store,
+                              dispatch_database,"claim_handoff",project_id,task_id)
+
         @app.post(task+"/dispatch/preview")
         async def dispatch_preview(project_id:str,task_id:str,body:ClaimRef,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.local_dispatch.approve","task.read"),dispatch_store,
@@ -229,7 +234,7 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
             from .native_execution_review import install_execution_review
             install_execution_review(app,browser_port,get_task=get_task,execution=execution,inventory=execution_inventory,
                 admission_preview=admission_preview,admission_approve=admission_approve,
-                dispatch_preview=dispatch_preview,dispatch_approve=dispatch_approve)
+                dispatch_preview=dispatch_preview,dispatch_approve=dispatch_approve,claim_handoff=claim_handoff)
             from .native_worker_recovery_console import install_worker_recovery_console
             from .postgres_worker_recovery import PostgresWorkerRecovery
 
@@ -243,6 +248,16 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
 
             install_worker_recovery_console(app,browser_port,preview=recovery_preview,quarantine=recovery_quarantine)
     else:
+        @app.get(task+"/admission/handoff")
+        async def admission_handoff(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.execution.claim","task.read"),admission_store,
+                              admission_database,"handoff",project_id,task_id)
+
+        @app.get(task+"/dispatch/handoff")
+        async def dispatch_handoff(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):
+            return await call(authorization,("task.local_dispatch.run","task.read"),dispatch_store,
+                              dispatch_database,"dispatch_handoff",project_id,task_id)
+
         @app.post(task+"/admission/claim")
         async def claim(project_id:str,task_id:str,body:Claim,authorization:list[str]|None=Header(default=None)):
             return await call(authorization,("task.execution.claim","task.read"),admission_store,
