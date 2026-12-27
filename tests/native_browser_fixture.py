@@ -493,12 +493,23 @@ async def verify_execution_review_browser(root, origin, project, task, worker, b
     """Use one browser across both consents; only the separate worker callback claims."""
     async with browser(root, origin, "/execution-review") as ui:
         await ui.fill("project",project)
-        await ui.fill("task",task)
-        await ui.fill("worker",worker)
         await ui.fill("token","reviewer")
+        await ui.click("browse")
+        root_path="/v1/execution-review/projects/"+project+"/tasks"
+        await ui.wait("document.querySelector('#inventory tbody button')!==null","execution inventory")
+        page=(await ui.response(root_path+"?limit=25",200)).json()
+        rows=[x for x in page["items"] if x["task_id"]==task]
+        if len(rows)!=1 or rows[0]["execution_status"]!="not_admitted" or rows[0]["reserved_output_tokens"]!=0:
+            raise AssertionError("Wrong discovered execution state")
+        if set(rows[0])!={"task_id","intent_status","execution_status","reserved_output_tokens","deadline"}:
+            raise AssertionError("Execution inventory disclosed private fields")
+        await ui.evaluate("Array.from(document.querySelectorAll('#inventory tbody button')).find(b=>b.textContent==="+json.dumps(task)+").click()")
+        await ui.wait("document.getElementById('task').value==="+json.dumps(task)+"&&"
+                      "document.getElementById('admission-preview').disabled","selection grants no approval")
+        await ui.fill("worker",worker)
         await ui.click("inspect")
         await ui.wait("!document.getElementById('admission-preview').disabled","approved intent inspection")
-        path="/v1/execution-review/projects/"+project+"/tasks/"+task
+        path=root_path+"/"+task
         record=(await ui.response(path,200)).json()
         if record["status"]!="approved" or record["task_id"]!=task:
             raise AssertionError("Invalid execution review intent")

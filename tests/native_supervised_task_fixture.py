@@ -184,6 +184,24 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     headers={"Authorization":"Bearer reviewer","Origin":origin})
                 test.assertEqual(response.status_code,409)
                 preview=await call(h,"POST",item+"/admission/preview","reviewer",200,{"worker":worker.user_id})
+                inventory_path="/v1/projects/"+project+"/execution-inventory"
+                inventory_alias="/v1/execution-review/projects/"+project+"/tasks"
+                async def inventory_state(expected,reserved):
+                    native=await call(h,"GET",inventory_path,"reviewer",200)
+                    test.assertEqual(await call(h,"GET",inventory_alias,"reviewer",200),native)
+                    rows=[row for row in native["items"] if row["task_id"]==task["task_id"]]
+                    test.assertEqual(len(rows),1)
+                    test.assertEqual(set(rows[0]),{"task_id","intent_status","execution_status","reserved_output_tokens","deadline"})
+                    test.assertEqual(rows[0]["execution_status"],expected)
+                    test.assertEqual(rows[0]["reserved_output_tokens"],reserved)
+                    test.assertEqual(rows[0]["deadline"] is None,expected in ("not_admitted","admitted"))
+                    test.assertNotIn(objective,json.dumps(native))
+                    test.assertNotIn("Supervised result",json.dumps(native))
+                await inventory_state("not_admitted",0)
+                await call(w,"GET",inventory_path,"worker",404)
+                await call(w,"GET",inventory_alias,"worker",404)
+                test.assertEqual((await h.get(inventory_alias)).status_code,401)
+                test.assertEqual((await h.get(inventory_alias,headers={"Origin":"https://untrusted.example"})).status_code,403)
                 workflow_service=None
                 pin=None
                 async def claim_after_admission():
@@ -191,6 +209,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     admitted=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(admitted["states"]["admitted"],{"count":1,"reserved_output_tokens":32})
                     test.assertEqual(admitted["remaining_output_tokens"],96)
+                    await inventory_state("admitted",32)
                     await call(w,"POST",item+"/admission/claim","reviewer",403,{"binding":preview["binding"]})
                     if workflow_fixture is not None:
                         from native_v19_workflow_service_fixture import (
@@ -209,6 +228,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         claim=await call(w,"POST",item+"/admission/claim","worker",200,{"binding":preview["binding"]})
                     claimed=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
+                    await inventory_state("claimed",32)
                     return claim
 
                 async def before_dispatch(claim):
@@ -244,6 +264,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     from native_v19_workflow_service_fixture import verify_recovered_workflow_launcher
                     await verify_recovered_workflow_launcher(test,root,dsn,role_dsns,pin,recovery_activation)
                     test.assertEqual(local.calls,1)
+                await inventory_state("completed",32)
                 usage=await call(h,"GET",usage_path,"reviewer",200)
                 test.assertEqual(usage["states"]["completed"],{"count":1,"reserved_output_tokens":32})
                 test.assertEqual(usage["reported_completed_output_tokens"],4)

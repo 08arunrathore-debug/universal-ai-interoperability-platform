@@ -164,3 +164,16 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         self.f.db.execute("UPDATE uai_persistence.execution_attempts SET action_binding='bad'")
         with self.assertRaises(IntegrityError):
             self.finish(attempt)
+
+    def test_inventory_is_human_read_only_and_fails_on_corrupt_outcome(self):
+        with self.assertRaises(AccessDenied):
+            self.attempts.inventory(self.w,"p")
+        self.assertEqual(self.attempts.inventory(self.r,"p")["items"][0]["execution_status"],"claimed")
+        self.assertTrue(self.f.flags[-1])
+        before=self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events").fetchone()[0]
+        self.attempts.inventory(self.r,"p")
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events").fetchone()[0],before)
+        self.finish(self.start())
+        self.f.db.execute("UPDATE uai_persistence.execution_outcomes SET result='corrupt'")
+        with self.assertRaises(IntegrityError):
+            self.attempts.inventory(self.r,"p")

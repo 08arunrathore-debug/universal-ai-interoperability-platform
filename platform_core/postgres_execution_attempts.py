@@ -5,14 +5,20 @@ An unknown outcome retains its reservation and cannot be reopened.
 """
 from datetime import datetime, timezone, timedelta
 import json
+import re
 from uuid import uuid4
 
 from .context_store import AccessDenied, Conflict, IntegrityError, NotFound, Principal, _identifier
 from .postgres_authorization import authorize_project
 from .postgres_context_store import PostgresContextStore, _pg_text
 from .postgres_document_store import _digest, _dlp
-from .postgres_execution_admission import PostgresExecutionAdmission, _TASK, _audit
+from .postgres_execution_admission import PostgresExecutionAdmission, _SCOPE, _TASK, _audit, _admission_binding
+from .content_policy import ContentRejected
+from .postgres_persistence import PersistenceError
 from .postgres_knowledge_authorization import _subject
+
+MAX_EXECUTION_PAGE=50
+MAX_EXECUTION_SCAN=256
 
 _ATTEMPT=("claim_id","attempt_id","action_id","capability","action_binding","started_at","deadline")
 _OUTCOME=("claim_id","attempt_id","status","actor_id","result","reported_tokens","outcome_binding","recorded_at")
@@ -226,18 +232,103 @@ class PostgresExecutionAttempts:
             response=self._terminal(conn,key,task_id,claim,attempt,principal.user_id,"unknown",now)
         return response
 
+    @staticmethod
+    def _recorded_execution(conn,key,task_id,item,claim,now):
+        deadline=_deadline(claim,item,now)
+        attempt=_attempt(conn,key,task_id,claim,item,deadline)
+        outcome=_outcome(conn,key,task_id,claim,attempt,deadline)
+        return dict(task_id=task_id,attempt=attempt,outcome=outcome,deadline=deadline.isoformat(),
+            status=outcome["status"] if outcome else ("expired" if now>=deadline else ("started" if attempt else "claimed")),
+            dispatch_enabled=False,trust_level="untrusted")
+
     def get(self,principal,project,task_id):
         _identifier(task_id,"task_id")
         with self._tx(read_only=True) as conn:
             key=(principal.tenant_id,project)
             item,_=self._admission._intents._load(conn,principal,project,task_id)
             claim=_claim(conn,key,task_id)
-            now=_clock(conn)
-            deadline=_deadline(claim,item,now)
-            attempt=_attempt(conn,key,task_id,claim,item,deadline)
-            outcome=_outcome(conn,key,task_id,claim,attempt,deadline)
-            result=dict(task_id=task_id,attempt=attempt,outcome=outcome,deadline=deadline.isoformat(),
-                status=outcome["status"] if outcome else ("expired" if now>=deadline else ("started" if attempt else "claimed")),
-                dispatch_enabled=False,trust_level="untrusted")
-        return result
+            return self._recorded_execution(conn,key,task_id,item,claim,_clock(conn))
 
+    def _inventory_row(self,conn,principal,project,task_id,now):
+        key=(principal.tenant_id,project)
+        item,_=self._admission._intents._load(conn,principal,project,task_id)
+        admission=conn.execute("""SELECT reviewer,worker,binding,deployment_binding,tokens,created_at
+            FROM uai_persistence.execution_admissions WHERE """+_TASK,(*key,task_id)).fetchone()
+        reserved=0
+        if admission:
+            reviewer,worker,binding,deployment,tokens,created=admission
+            budget=conn.execute("SELECT token_limit FROM uai_persistence.execution_budgets WHERE "+_SCOPE,key).fetchone()
+            try:
+                _identifier(reviewer,"reviewer")
+                _identifier(worker,"worker")
+            except ValueError:
+                raise IntegrityError("invalid admission identity") from None
+            if (item["approval_by"] is None or reviewer==item["requester"]
+                    or worker in (reviewer,item["requester"],item["approval_by"])
+                    or not isinstance(deployment,str) or not re.fullmatch(r"sha256:[a-f0-9]{64}",deployment)
+                    or type(tokens) is not int or tokens!=item["max_tokens"]
+                    or budget is None or type(budget[0]) is not int or not tokens<=budget[0]<=10**9
+                    or binding!=_admission_binding(key,item,reviewer,worker,deployment,budget[0],revision=2)):
+                raise IntegrityError("invalid recorded admission")
+            _instant(created)
+            reserved=tokens
+        # Historical observations must not depend on the current worker/model
+        # still being active. These are records, not readiness for execution.
+        try:
+            claim=_claim(conn,key,task_id)
+        except NotFound:
+            claim=None
+        if claim is None:
+            # A missing join cannot disguise an orphaned claim or outcome.
+            for table in ("execution_claims","execution_attempts","execution_outcomes"):
+                if conn.execute("SELECT 1 FROM uai_persistence."+table+" WHERE "+_TASK,(*key,task_id)).fetchone():
+                    raise IntegrityError("execution record without valid claim")
+            status="admitted" if admission else "not_admitted"
+            deadline=None
+        else:
+            if admission is None:
+                raise IntegrityError("claim without admission")
+            execution=self._recorded_execution(conn,key,task_id,item,claim,now)
+            status=execution["status"]
+            deadline=execution["deadline"]
+        return dict(task_id=task_id,intent_status=item["status"],execution_status=status,
+                    reserved_output_tokens=reserved,deadline=deadline)
+
+    def inventory(self,principal,project,*,limit=25,after=None):
+        """Visible task and execution metadata, bounded in one read snapshot."""
+        if type(limit) is not int or not 1<=limit<=MAX_EXECUTION_PAGE:
+            raise ValueError("invalid execution page size")
+        if after is not None:
+            _identifier(after,"cursor")
+        with self._tx(read_only=True) as conn:
+            authorize_project(conn,principal,project,operation="task.read")
+            key=(principal.tenant_id,project)
+            if _subject(conn,*key,principal.user_id)[1]!="human":
+                raise AccessDenied("human execution inventory reader required")
+            now=_clock(conn)
+            cursor=after or ""
+            items=[]
+            scanned=0
+            while len(items)<=limit:
+                count=min(32,MAX_EXECUTION_SCAN+1-scanned)
+                rows=conn.execute("SELECT task_id FROM uai_persistence.task_intents WHERE "+_SCOPE+
+                    " AND task_id>%s ORDER BY task_id LIMIT %s",(*key,cursor,count)).fetchall()
+                for (ident,) in rows:
+                    scanned+=1
+                    if scanned>MAX_EXECUTION_SCAN:
+                        raise PersistenceError("execution inventory scan exceeds bound")
+                    try:
+                        _identifier(ident,"task_id")
+                    except ValueError:
+                        raise IntegrityError("invalid stored task identifier") from None
+                    try:
+                        row=self._inventory_row(conn,principal,project,ident,now)
+                    except (AccessDenied,NotFound,ContentRejected):
+                        continue
+                    items.append(row)
+                    if len(items)>limit:
+                        break
+                if len(items)>limit or len(rows)<count:
+                    break
+                cursor=rows[-1][0]
+            return dict(items=items[:limit],next_cursor=items[limit-1]["task_id"] if len(items)>limit else None)

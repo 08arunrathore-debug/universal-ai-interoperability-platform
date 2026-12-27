@@ -1,12 +1,13 @@
 """Human-only admission and dispatch approval console; no claim, run or recovery."""
 from typing import Annotated
 
-from fastapi import Header, HTTPException, Request
+from fastapi import Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from starlette.responses import Response
 
 from .native_application_console import _CSP, _CSS
 from .native_task_review import _detail, _execution
+from .postgres_execution_attempts import MAX_EXECUTION_PAGE
 
 Identifier = Annotated[StrictStr, Field(min_length=1, max_length=128)]
 Binding = Annotated[StrictStr, Field(pattern=r"^sha256:[a-f0-9]{64}$")]
@@ -47,13 +48,17 @@ _HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Execution review</title>
 <link rel="stylesheet" href="/execution-review-assets/review.css"><script src="/execution-review-assets/review.js" defer></script>
 </head><body><main><header><h1>Execution admission and dispatch review</h1>
-<p>Review a known task after intent approval. Neither consent starts inference; the assigned workload must claim and run separately.</p>
+<p>Discover visible tasks by recorded execution state or enter a known task ID after intent approval. Neither consent starts inference; the assigned workload must claim and run separately.</p>
 <p><a href="/worker-recovery">Separate worker recovery console</a></p></header>
 <section><form id="inspect-form"><label for="token">Human task-service token</label><input id="token" type="password" autocomplete="off" maxlength="4096">
 <label for="project">Project ID</label><input id="project" required maxlength="128" autocomplete="off">
 <label for="task">Task ID</label><input id="task" required maxlength="128" autocomplete="off">
 <button id="inspect" type="submit">Inspect task</button><button id="disconnect" type="button">Disconnect</button></form>
-<p id="message" role="status" aria-live="polite">No task inspected.</p><dl id="details"></dl>
+<p id="message" role="status" aria-live="polite">No task inspected.</p>
+<h2>Project execution inventory</h2><p>Recorded state is not readiness to run. Select a task ID, then inspect its current details.</p>
+<button id="browse" type="button">Browse executions</button><button id="next" type="button" disabled>Next page</button>
+<div id="inventory" class="scroll"></div>
+<h2>Task details</h2><dl id="details"></dl>
 <button id="status" type="button" disabled>Inspect recorded execution</button><dl id="state"></dl></section>
 <section><h2>1. Admission consent</h2><label for="worker">Assigned service worker ID</label><input id="worker" maxlength="128" autocomplete="off">
 <button id="admission-preview" type="button" disabled>Review admission</button><dl id="admission"></dl>
@@ -69,6 +74,9 @@ _HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </main></body></html>"""
 
 _STYLE = _CSS + """
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.9rem}
+td,th{text-align:left;padding:8px;border-bottom:1px solid #354858;overflow-wrap:anywhere}
+td button{margin:0;padding:5px 8px}
 main{max-width:1040px}dd{white-space:pre-wrap}dl{grid-template-columns:minmax(100px,1fr) minmax(0,3fr)}
 @media(max-width:600px){main,section{padding:12px}dl{grid-template-columns:1fr}dd{margin-bottom:8px}}
 """
@@ -76,12 +84,13 @@ main{max-width:1040px}dd{white-space:pre-wrap}dl{grid-template-columns:minmax(10
 _JS = r""" "use strict";
 (() => {
  const $=id=>document.getElementById(id),msg=s=>{$("message").textContent=s;};
- let token="",item=null,epoch=0,busy=false,controller=new AbortController(),review=null;
+ let token="",item=null,epoch=0,busy=false,controller=new AbortController(),review=null,cursor=null;
  const kinds=["admission","dispatch"],field=k=>k==="admission"?"worker":"claim";
  const hash=s=>typeof s==="string"&&/^sha256:[a-f0-9]{64}$/.test(s);
- const path=(p,t)=>"/v1/execution-review/projects/"+encodeURIComponent(p)+"/tasks/"+encodeURIComponent(t);
+ const root=p=>"/v1/execution-review/projects/"+encodeURIComponent(p)+"/tasks";
+ const path=(p,t)=>root(p)+"/"+encodeURIComponent(t);
  function controls(){
-   $("inspect").disabled=busy;$("status").disabled=busy||!item;
+   $("inspect").disabled=busy;$("status").disabled=busy||!item;$("browse").disabled=busy;$("next").disabled=busy||!cursor;
    for(const k of kinds){
      $(k+"-preview").disabled=busy||!item||item.status!=="approved"||!$(field(k)).value.trim();
      const allowed=!busy&&review?.kind===k;
@@ -91,9 +100,10 @@ _JS = r""" "use strict";
  function clearReview(){review=null;for(const k of kinds){$(k).replaceChildren();$(k+"-consent").checked=false;}controls();}
  function clearAll(){item=null;$("details").replaceChildren();$("state").replaceChildren();
    for(const k of kinds)$(k+"-result").replaceChildren();clearReview();}
+ function clearInventory(){cursor=null;$("inventory").replaceChildren();controls();}
  function invalidate(){++epoch;controller.abort();controller=new AbortController();busy=false;clearAll();
    msg("Inspect again. Any interrupted consent requires a fresh inspection.");}
- function disconnect(text="Disconnected."){invalidate();token="";$("token").value="";$("worker").value="";$("claim").value="";msg(text);}
+ function disconnect(text="Disconnected."){invalidate();clearInventory();token="";$("token").value="";$("worker").value="";$("claim").value="";msg(text);}
  function render(target,data){const el=$(target);el.replaceChildren();
    for(const [key,value] of Object.entries(data)){const dt=document.createElement("dt"),dd=document.createElement("dd");
      dt.textContent=key;dd.textContent=typeof value==="string"?value:JSON.stringify(value,null,2);el.append(dt,dd);}
@@ -110,9 +120,42 @@ _JS = r""" "use strict";
    const result=await response.json();if(session!==epoch)throw Error("Disconnected.");return result;
  }
  async function perform(work){if(busy)return;const session=++epoch;busy=true;controls();
-   try{await work(session);}catch(e){if(session===epoch){clearAll();msg(e.message+" No automatic retry.");}}
+   try{await work(session);}catch(e){if(session===epoch){clearAll();clearInventory();msg(e.message+" No automatic retry.");}}
    finally{if(session===epoch){busy=false;controls();}}
  }
+ function browse(after=null){
+   if(busy)return;
+   if($("token").value.trim())token=$("token").value.trim();$("token").value="";
+   if(!token){msg("Supply a human task-service token.");return;}
+   const project=$("project").value.trim();if(!project){msg("Enter a project ID.");return;}
+   clearAll();clearInventory();
+   perform(async session=>{
+     const query=new URLSearchParams({limit:"25"});if(after!==null)query.set("after",after);
+     const data=await request(root(project)+"?"+query,"GET",undefined,session);
+     if(!Array.isArray(data.items)||data.items.length>25||
+        (data.next_cursor!==null&&(typeof data.next_cursor!=="string"||!data.items.length||
+          data.next_cursor!==data.items[data.items.length-1].task_id)))throw Error("Invalid inventory response.");
+     const table=document.createElement("table"),head=table.createTHead().insertRow(),body=table.createTBody();
+     for(const label of ["Task ID","Intent status","Execution status","Reserved output tokens","Deadline"]){
+       const th=document.createElement("th");th.scope="col";th.textContent=label;head.append(th);}
+     for(const record of data.items){
+       if(typeof record.task_id!=="string"||!["approval","approved","cancelled"].includes(record.intent_status)||
+          !["not_admitted","admitted","claimed","started","expired","completed","unknown"].includes(record.execution_status)||
+          !Number.isInteger(record.reserved_output_tokens)||record.reserved_output_tokens<0||record.reserved_output_tokens>4096||
+          (record.deadline!==null&&typeof record.deadline!=="string"))throw Error("Invalid inventory item.");
+       const row=body.insertRow(),button=document.createElement("button");button.type="button";button.textContent=record.task_id;
+       button.addEventListener("click",()=>{if(busy)return;invalidate();$("task").value=record.task_id;
+         $("worker").value="";$("claim").value="";$("inspect").focus();msg("Selected task. Inspect current details.");});
+       row.insertCell().append(button);
+       for(const value of [record.intent_status,record.execution_status,record.reserved_output_tokens,record.deadline])
+         row.insertCell().textContent=value===null?"Not claimed":String(value);
+     }
+     if(data.items.length)$("inventory").append(table);else $("inventory").textContent="No visible tasks on this page.";
+     cursor=data.next_cursor;msg("Inventory loaded. Select and inspect a task before reviewing.");
+   });
+ }
+ $("browse").addEventListener("click",()=>browse());
+ $("next").addEventListener("click",()=>{if(cursor)browse(cursor);});
  $("inspect-form").addEventListener("submit",event=>{event.preventDefault();if(busy)return;
    if($("token").value.trim())token=$("token").value.trim();$("token").value="";
    if(!token){msg("Supply a human task-service token.");return;}
@@ -141,7 +184,7 @@ _JS = r""" "use strict";
    });
    $(k+"-consent").addEventListener("change",controls);
    $(k+"-approve").addEventListener("click",()=>{if(busy||review?.kind!==k||!$(k+"-consent").checked)return;
-     const r=review;clearReview();perform(async session=>{
+     const r=review;clearReview();clearInventory();perform(async session=>{
        const body=k==="admission"?{worker:r.value,binding:r.binding,consent:true}:{claim_id:r.value,dispatch_binding:r.binding,consent:true};
        const data=await request(path(r.selected.project,r.selected.task)+"/"+k+"/approve","POST",body,session);
        if(data.task_id!==r.selected.task||(k==="admission"?(data.binding!==r.binding||data.worker!==r.value||data.dispatch_enabled!==false):
@@ -150,14 +193,15 @@ _JS = r""" "use strict";
      });
    });
  }
- for(const id of ["project","task"])$(id).addEventListener("input",invalidate);
+ $("project").addEventListener("input",()=>{invalidate();clearInventory();});
+ $("task").addEventListener("input",invalidate);
  for(const id of ["worker","claim"])$(id).addEventListener("input",()=>{if(busy)invalidate();else clearReview();});
- $("token").addEventListener("input",()=>{token="";invalidate();});
+ $("token").addEventListener("input",()=>{token="";invalidate();clearInventory();});
  $("disconnect").addEventListener("click",()=>disconnect());window.addEventListener("pagehide",()=>disconnect());controls();
 })();"""
 
 
-def install_execution_review(app, port, *, get_task, execution, admission_preview, admission_approve,
+def install_execution_review(app, port, *, get_task, execution, inventory, admission_preview, admission_approve,
                              dispatch_preview, dispatch_approve):
     """Delegate to the native human handlers, retaining every independent check."""
     if type(port) is not int or not 1024 <= port <= 65535:
@@ -193,7 +237,14 @@ def install_execution_review(app, port, *, get_task, execution, admission_previe
     async def js():
         return Response(_JS, media_type="text/javascript")
 
-    path = "/v1/execution-review/projects/{project_id}/tasks/{task_id}"
+    root = "/v1/execution-review/projects/{project_id}/tasks"
+
+    @app.get(root)
+    async def browse(project_id: str, limit: Annotated[int, Query(ge=1, le=MAX_EXECUTION_PAGE)]=25,
+                     after: str | None=None, authorization: list[str] | None=Header(default=None)):
+        return await inventory(project_id, limit, after, authorization)
+
+    path = root + "/{task_id}"
 
     @app.get(path)
     async def inspect(project_id: str, task_id: str, authorization: list[str] | None = Header(default=None)):
