@@ -117,3 +117,69 @@ the disposable native listener, checking idle exhaustion, acquisition,
 conflict, and revocation with no additional attempts or inference. This is
 not a durable background daemon, persistent journal, credential refresh,
 cross-host queue, production deployment or autonomous graph scheduler.
+
+## Optional durable host-local poll-run history
+
+A journal-backed run records its start **before any request**, then its
+aggregate terminal state and number of attempted rounds before returning to
+the caller. Explicitly create a private mode-0700 directory and an empty
+mode-0600 file owned by the trusted workload operator. Initialize it once:
+
+```python
+from platform_core.native_task_claim_journal import NativeTaskClaimJournal
+
+journal = NativeTaskClaimJournal.initialize("/private/poll-history.sqlite")
+# For later runs open the existing journal; never reinitialize it.
+journal = NativeTaskClaimJournal("/private/poll-history.sqlite")
+# Pass journal=journal to the NativeTaskClaimPoller constructor.
+```
+
+The dedicated SQLite file uses FULL synchronous commits and a cooperative
+nonblocking POSIX advisory lock held throughout the run. Initialization,
+start, terminal write and manual review verify the full journal inventory.
+The scope fingerprint binds the configured loopback URL, ordered task IDs,
+maximum rounds and interval; it does **not** authenticate a workload, token,
+TLS certificate or claim. Dedicate the journal to one independently
+authorized operator/workload configuration. No token, raw task/claim
+identifier, binding, result, credential or error message is stored.
+
+A successful idle limit or stopped run needs no acknowledgement. A
+`started` record surviving a process crash, `claim_acquired` or
+`inspection_required` record blocks all subsequent runs using that journal,
+even for another cohort. Failure to record completion with an already
+committed start leaves a pending observation; the client cannot report
+success. A concurrent process or a corrupt journal fails closed before
+polling. Network errors and cancellation require review, even if no claim
+is known. The independently durable PostgreSQL claim remains authoritative.
+
+Inspect:
+
+```python
+history = journal.snapshot()  # up to 100 newest runs; pending count is global
+```
+
+After independently inspecting the original task cohort and any unresolved
+project/worker claims through the authorized native human operations, and
+resolving uncertain outcomes as appropriate, the trusted operator may
+attest that exact local observation:
+
+```python
+journal.acknowledge(run_id, scope_digest, confirmed=True)
+```
+
+This records only a local manual inspection timestamp, retains the original
+state and requires the exact run/scope fingerprint. It cannot be called
+while a cooperating process is active; it does not verify native evidence,
+recover or release a claim, authorize a new run, or change PostgreSQL.
+Never automatically acknowledge, delete or replace a journal to bypass a
+pending review. The fingerprint is correlation only, not signed evidence.
+This is not a global lock, tamper-proof audit log, or automatic recovery
+mechanism; other journal files, unjournaled clients and independent hosts
+remain governed by the server's actual authorization and claim fence.
+The existing unjournaled client remains available for compatibility.
+
+Mock-transport and real native TLS fixture coverage exercises durable
+idle/claim/conflict records and local restart blocking. Additional local
+tests exercise abrupt process exit, cancellation, journal failure, private
+file checks and history corruption. Evidence-bound native reconciliation,
+unattended scheduling and production deployment remain separate work.

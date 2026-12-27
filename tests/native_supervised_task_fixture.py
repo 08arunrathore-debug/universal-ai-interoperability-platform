@@ -20,6 +20,7 @@ from platform_core.context_store import ContextStore
 from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_task_service import load_config, prepare
 from platform_core.native_task_claim_poller import NativeTaskClaimPoller, TaskClaimPollError
+from platform_core.native_task_claim_journal import NativeTaskClaimJournal
 from platform_core.postgres_context_store import PostgresContextStore
 from platform_core.postgres_deployment_registry import DeploymentAdmin
 from platform_core.postgres_execution_admission import ExecutionBudgetAdmin
@@ -219,14 +220,18 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 await call(w,"POST",claim_next_path,"reviewer",403,cohort_body)
                 await call(w,"POST",claim_next_path,"worker",422,{"task_ids":[]})
                 await call(w,"POST",claim_next_path,"worker",422,{"task_ids":[task["task_id"]]*2})
-                def poller(rounds=3):
+                poll_journal=NativeTaskClaimJournal.initialize(private("poll-history.sqlite",""))
+                conflict_journal=NativeTaskClaimJournal.initialize(private("poll-conflict.sqlite",""))
+                def poller(rounds=3,journal=None):
                     tls=ssl.create_default_context(cafile=str(root/"ca.pem"))
                     tls.minimum_version=ssl.TLSVersion.TLSv1_3
                     tls.load_cert_chain(root/"client.pem",root/"client.key")
                     return NativeTaskClaimPoller(port=worker_socket.getsockname()[1],tls=tls,
-                        project=project,task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1)
-                idle=await poller(2).run("worker")
+                        project=project,task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,journal=journal)
+                idle=await poller(2,journal=poll_journal).run("worker")
                 test.assertEqual(idle,{"state":"poll_limit","rounds":2,"claim":None,"dispatch_enabled":False})
+                test.assertEqual(poll_journal.snapshot()["pending_review"],0)
+                test.assertEqual(poll_journal.snapshot()["runs"][0]["state"],"poll_limit")
                 await inventory_state("not_admitted",0)
                 test.assertEqual(local.calls,0)
                 workflow_service=None
@@ -257,18 +262,28 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(local.calls,0)
                         await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
                     else:
-                        selected=await poller().run("worker")
+                        selected=await poller(journal=poll_journal).run("worker")
                         test.assertEqual(selected["state"],"claim_acquired")
                         test.assertEqual(selected["rounds"],1)
                         test.assertFalse(selected["dispatch_enabled"])
                         claim=selected["claim"]
                         test.assertEqual(claim["binding"],handoff["binding"])
+                        observed=poll_journal.snapshot()
+                        test.assertEqual(observed["pending_review"],1)
+                        test.assertEqual(observed["runs"][0]["state"],"claim_acquired")
+                        test.assertNotIn(claim["claim_id"],json.dumps(observed))
+                        locally_blocked=poller(journal=poll_journal)
+                        with test.assertRaises(TaskClaimPollError):
+                            await locally_blocked.run("worker")
+                        test.assertEqual(locally_blocked.status()["rounds"],0)
                     await call(w,"POST",claim_next_path,"worker",409,cohort_body)
-                    blocked_poller=poller()
+                    blocked_poller=poller(journal=conflict_journal)
                     with test.assertRaises(TaskClaimPollError):
                         await blocked_poller.run("worker")
                     test.assertEqual(blocked_poller.status(),
                         {"state":"inspection_required","rounds":1,"dispatch_enabled":False})
+                    test.assertEqual(conflict_journal.snapshot()["pending_review"],1)
+                    test.assertEqual(conflict_journal.snapshot()["runs"][0]["state"],"inspection_required")
                     await call(w,"GET",item+"/admission/handoff","worker",409)
                     claimed=await call(h,"GET",usage_path,"reviewer",200)
                     test.assertEqual(claimed["states"]["claimed"],{"count":1,"reserved_output_tokens":32})
@@ -326,6 +341,15 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 await call(w,"GET",item+"/dispatch/handoff","worker",409)
                 await call(h,"GET",item+"/claim/handoff","reviewer",409)
                 await inventory_state("completed",32)
+                # Independently observed completion above; only then attest
+                # the local records. Attestation does not mutate PostgreSQL.
+                for journal in (poll_journal,conflict_journal):
+                    snapshot=journal.snapshot()
+                    if snapshot["pending_review"]:
+                        row=snapshot["runs"][0]
+                        journal.acknowledge(row["run_id"],row["scope_digest"],confirmed=True)
+                    test.assertEqual(journal.snapshot()["pending_review"],0)
+                test.assertEqual((await poller(1,journal=poll_journal).run("worker"))["state"],"poll_limit")
                 test.assertEqual(await call(w,"POST",claim_next_path,"worker",200,cohort_body),
                     {"state":"idle","claim":None,"dispatch_enabled":False})
                 test.assertEqual(local.calls,1)
@@ -529,11 +553,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     test.assertEqual(final["consents"],[])
                     test.assertEqual(local.calls,1)
                 registry.set_enabled(fingerprint,False)
-                denied_poller=poller()
+                denied_poller=poller(journal=poll_journal)
                 with test.assertRaises(TaskClaimPollError):
                     await denied_poller.run("worker")
                 test.assertEqual(denied_poller.status()["rounds"],1)
                 test.assertEqual(denied_poller.status()["state"],"inspection_required")
+                test.assertEqual(poll_journal.snapshot()["pending_review"],1)
                 test.assertEqual((await w.get("/readyz")).status_code,401)
                 await call(w,"GET",item,"worker",401)
             async with client(worker_socket) as anonymous:
