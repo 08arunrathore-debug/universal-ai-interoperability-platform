@@ -19,7 +19,7 @@ from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_worker_recovery import PostgresWorkerRecovery
 from platform_core.postgres_task_intents import PostgresTaskIntentStore
 from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
-from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
+from platform_core.postgres_workflow_scheduler import (PinnedClaimFenceConflict, PostgresWorkflowScheduler, ProjectSupervisorContention)
 from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
 
@@ -150,6 +150,32 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     # the nonblocking lock or SSI if the winner already released its lock.
     allowed_race_conflicts=("context transaction conflicted; re-read before retrying",
         str(ProjectPollLockConflict()))
+    # Supervisor-wide guard is a different key from claim contention and
+    # uses a dedicated real read-only transaction: disjoint pins still contend.
+    first_pin,second_pin=tuple(pins.values())
+    scope=((first_pin["workflow_id"],first_pin["content_hash"]),)
+    contender=PostgresWorkflowSupervisor(scheduler(),[
+        WorkflowWorkerPin(worker,project,second_pin["workflow_id"],second_pin["content_hash"])],
+        max_rounds=1,require_cross_host_supervision=True)
+    with scheduler().supervision_guard(worker,project,scope) as check:
+        check()
+        with test.assertRaises(ProjectSupervisorContention):
+            contender.run()
+        test.assertEqual(contender.status()["steps_started"],0)
+        test.assertEqual(contender.status()["failure_blocker"],"project_supervisor_contended")
+        test.assertEqual(poll("missing-one")["state"],"idle")
+        check()
+    with scheduler().supervision_guard(worker,project,((second_pin["workflow_id"],second_pin["content_hash"]),)) as check:
+        check()
+    class AbortGuard(Conflict):
+        pass
+    with test.assertRaises(AbortGuard):
+        with scheduler().supervision_guard(worker,project,scope) as check:
+            check()
+            raise AbortGuard("fixture rollback")
+    with scheduler().supervision_guard(worker,project,scope) as check:
+        check()
+    test.assertEqual(snapshot(),before)
     gate=Barrier(2,timeout=20)
 
     def observe_empty_predicate(conn,pending,observations):

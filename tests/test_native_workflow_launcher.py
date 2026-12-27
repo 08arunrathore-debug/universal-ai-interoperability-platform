@@ -98,6 +98,27 @@ class WorkflowLauncherTests(unittest.TestCase):
             _,service=prepare(load_config(self.config()))
         self.assertTrue(service._supervisor.scheduler._require_project_claim_fence)
 
+    def test_cross_host_supervision_requires_journal_and_project_fence(self):
+        from platform_core.native_workflow_journal import NativeWorkflowJournal
+        self.assertFalse(load_config(self.config()).require_cross_host_supervision)
+        self.obj["require_cross_host_supervision"]=True
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())
+        self.obj["history_file"]=self.file("guard-history","")
+        journal=NativeWorkflowJournal.initialize(Path(self.obj["history_file"]))
+        journal.upgrade(target_version=3)
+        journal.upgrade(target_version=4)
+        self.obj["require_project_claim_fence"]=True
+        self.certificate()
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeDeployment,"verify_runtime",return_value={"verified":True}):
+            _,service=prepare(load_config(self.config()))
+        self.assertTrue(service._supervisor._require_cross_host_supervision)
+        for value in (1,None,"true"):
+            self.obj["require_cross_host_supervision"]=value
+            with self.assertRaises(DeploymentError):
+                load_config(self.config())
+
     def test_no_ambient_or_extra_configuration(self):
         for name,value in (("bind","0.0.0.0"),("owner","owner"),("provider","remote"),("workers",2),
                            ("auto_restart",True)):

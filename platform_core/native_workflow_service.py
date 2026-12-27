@@ -20,13 +20,15 @@ class NativeWorkflowService:
 
     def __init__(self,deployment,pins,*,max_rounds=60,interval_seconds=1.0,journal=None,
                  require_operational_preflight=False,expected_preflight_digest=None,
-                 require_project_claim_fence=False):
+                 require_project_claim_fence=False,require_cross_host_supervision=False):
         if (type(deployment) is not NativeDeployment
                 or deployment.schema_version not in (18,19)
                 or set(deployment.databases)!={"execution","outbox"}
                 or (journal is not None and type(journal) is not NativeWorkflowJournal)
                 or type(require_operational_preflight) is not bool
                 or type(require_project_claim_fence) is not bool
+                or type(require_cross_host_supervision) is not bool
+                or (require_cross_host_supervision and (not require_project_claim_fence or journal is None))
                 or (require_operational_preflight and journal is None)
                 or (expected_preflight_digest is not None and (not require_operational_preflight
                     or type(expected_preflight_digest) is not str
@@ -41,7 +43,8 @@ class NativeWorkflowService:
             require_project_claim_fence=require_project_claim_fence)
         self.deployment=deployment
         self._supervisor=PostgresWorkflowSupervisor(scheduler,pins,max_rounds=max_rounds,
-                                                    interval_seconds=interval_seconds)
+                                                    interval_seconds=interval_seconds,
+                                                    require_cross_host_supervision=require_cross_host_supervision)
         self._stop=Event()
         self._lock=Lock()
         self._started=False

@@ -1,4 +1,5 @@
 """Multi-workflow polling, health reporting and fail-closed boundaries."""
+from contextlib import contextmanager
 import unittest
 from threading import Event
 from unittest.mock import Mock, patch
@@ -6,7 +7,8 @@ from unittest.mock import Mock, patch
 from platform_core.context_store import Conflict, Principal
 from platform_core.postgres_execution_admission import ProjectClaimFenceConflict
 from platform_core.postgres_persistence import PersistenceError
-from platform_core.postgres_workflow_scheduler import PinnedClaimFenceConflict, PostgresWorkflowScheduler
+from platform_core.postgres_workflow_scheduler import (PinnedClaimFenceConflict, PostgresWorkflowScheduler,
+    ProjectSupervisorContention, ProjectSupervisorGuardLost)
 from platform_core.postgres_workflow_supervisor import PostgresWorkflowSupervisor
 from platform_core.postgres_workflow_worker import WorkflowWorkerPin
 
@@ -23,6 +25,60 @@ class SupervisorTests(unittest.TestCase):
     def result(self,pin,state="idle",claim=None):
         return dict(workflow_id=pin.workflow_id,content_hash=pin.expected_digest,
                     state=state,claim=claim,dispatch_enabled=False)
+
+    def test_cross_host_guard_spans_rounds_and_releases_on_stop(self):
+        self.scheduler._require_project_claim_fence=True
+        supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins,max_rounds=2,
+            interval_seconds=0.1,require_cross_host_supervision=True)
+        active=[]
+        def check():
+            self.assertTrue(active)
+        @contextmanager
+        def guard(*args):
+            self.assertEqual(args,(self.principal,"p",tuple((p.workflow_id,p.expected_digest) for p in self.pins)))
+            active.append(True)
+            try:
+                yield check
+            finally:
+                active.pop()
+        stop=Event()
+        self.scheduler.supervision_guard.side_effect=guard
+        self.scheduler.worker_step.side_effect=lambda *a,**kw: (
+            self.assertTrue(active) or self.result(next(p for p in self.pins if p.workflow_id==a[2])))
+        with patch.object(stop,"wait",side_effect=lambda seconds: self.assertTrue(active) or False):
+            self.assertEqual(supervisor.run(stop=stop)["state"],"poll_limit")
+        self.assertEqual(self.scheduler.worker_step.call_count,6)
+        self.assertEqual(active,[])
+        self.scheduler.supervision_guard.assert_called_once()
+
+    def test_cross_host_contention_and_guard_loss_stop_without_retry(self):
+        self.scheduler._require_project_claim_fence=True
+        for mode,expected,count in (("contention",ProjectSupervisorContention,0),
+                                     ("before",ProjectSupervisorGuardLost,0),
+                                     ("after",ProjectSupervisorGuardLost,1)):
+            self.scheduler.worker_step.reset_mock()
+            self.scheduler.worker_step.return_value=self.result(self.pins[0])
+            @contextmanager
+            def guard(*args):
+                if mode=="contention":
+                    raise ProjectSupervisorContention()
+                calls=[]
+                def check():
+                    calls.append(True)
+                    if mode=="before" or len(calls)==2:
+                        raise ProjectSupervisorGuardLost()
+                yield check
+            self.scheduler.supervision_guard.side_effect=guard
+            supervisor=PostgresWorkflowSupervisor(self.scheduler,self.pins,require_cross_host_supervision=True)
+            with self.assertRaises(expected):
+                supervisor.run()
+            self.assertEqual(self.scheduler.worker_step.call_count,count)
+            self.assertEqual(supervisor.status()["state"],"failed")
+            self.assertEqual(supervisor.status()["steps_finished"],0)
+            self.assertIn(supervisor.status()["failure_blocker"],
+                ("project_supervisor_contended","project_supervisor_guard_lost"))
+            with self.assertRaises(RuntimeError):
+                supervisor.run()
 
     def test_bounded_rounds_skip_completed_and_report_metrics(self):
         self.scheduler.worker_step.side_effect=[self.result(self.pins[0],"completed"),

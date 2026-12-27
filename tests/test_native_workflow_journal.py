@@ -229,6 +229,22 @@ class JournalTests(unittest.TestCase):
         finally:
             self.journal.finish(run,status())
 
+    def test_supervisor_guard_failure_counters_require_evidence_review(self):
+        for code,started in (("project_supervisor_contended",0),
+                             ("project_supervisor_guard_lost",0),
+                             ("project_supervisor_guard_lost",1)):
+            run=self.journal.start("a"*64)
+            self.journal.finish(run,dict(status("failed"),steps_started=started,failure_blocker=code))
+            reopened=NativeWorkflowJournal(self.path)
+            self.assertEqual(reopened.snapshot()["runs"][0]["counters"]["failure_blocker"],code)
+            with self.assertRaisesRegex(RuntimeError,"requires evidence-bound review"):
+                reopened.acknowledge(run,confirmed=True)
+            with reopened.review(run,"a"*64):
+                reopened._commit_review(run,"a"*64,"failed","c"*64,"2026-01-01T00:00:00+00:00")
+        run=self.journal.start("a"*64)
+        with self.assertRaises(ValueError):
+            self.journal.finish(run,dict(status("failed"),failure_blocker="project_supervisor_contended"))
+
     def test_fixed_blocker_is_durable_and_unknown_codes_cannot_be_persisted(self):
         for code in ("project_worker_claim_pending","project_worker_claim_contended","native_claim_inspection_required"):
             run=self.journal.start("a"*64)
