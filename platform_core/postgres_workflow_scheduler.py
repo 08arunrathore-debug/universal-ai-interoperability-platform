@@ -5,7 +5,6 @@ existing execution role performs graph validation and reservation in the
 same serializable transaction. A workflow identity never grants task access.
 """
 from contextlib import contextmanager
-import hashlib
 import json
 import re
 
@@ -13,7 +12,10 @@ from .context_store import AccessDenied, Conflict, NotFound, Principal, _identif
 from .postgres_authorization import authorize_context, authorize_project
 from .postgres_context_store import PostgresContextStore
 from .postgres_document_store import _digest
-from .postgres_execution_admission import PostgresExecutionAdmission, ProjectClaimFenceConflict, _TASK, _audit, project_claim_pending
+from .postgres_execution_admission import (
+    PostgresExecutionAdmission, ProjectClaimFenceConflict, ProjectSupervisorContention,
+    ProjectSupervisorGuardLost, _TASK, _audit, _acquire_project_supervision_lock,
+    _supervision_lock_key, project_claim_pending)
 from .postgres_execution_attempts import _claim
 from .postgres_knowledge_authorization import _subject
 from .postgres_execution_outbox import PostgresExecutionOutbox
@@ -32,24 +34,6 @@ class PinnedClaimFenceConflict(Conflict):
     """A revalidated exact cohort contains a claim requiring inspection."""
     def __init__(self):
         super().__init__("workflow worker has an unresolved claim in pinned scope; inspect current state")
-
-
-class ProjectSupervisorContention(Conflict):
-    """Another cooperating bounded supervisor holds this project/worker guard."""
-    def __init__(self):
-        super().__init__("project worker supervision already active; inspect current state")
-
-
-class ProjectSupervisorGuardLost(Conflict):
-    """The dedicated guard connection could no longer be verified."""
-    def __init__(self):
-        super().__init__("project worker supervision guard unavailable; inspect current state")
-
-
-def _supervision_lock_key(worker,project):
-    payload=json.dumps(["native-workflow-supervision-lock-v1",worker.tenant_id,project,
-                        worker.user_id],separators=(",",":"),ensure_ascii=True).encode("ascii")
-    return int.from_bytes(hashlib.sha256(payload).digest()[:8],"big",signed=True)
 
 
 class PostgresWorkflowScheduler:
@@ -84,12 +68,7 @@ class PostgresWorkflowScheduler:
         with self._tx(read_only=True) as conn:
             self._cohort_graphs(conn,worker,project,cohort)
             authorize_project(conn,worker,project,operation="task.outbox.deliver")
-            row=conn.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)",
-                (_supervision_lock_key(worker,project),)).fetchone()
-            if row is None or len(row)!=1 or type(row[0]) is not bool:
-                raise ProjectSupervisorGuardLost()
-            if not row[0]:
-                raise ProjectSupervisorContention()
+            _acquire_project_supervision_lock(conn,worker,project)
             def check():
                 try:
                     if conn.execute("SELECT 1").fetchone()!=(1,):

@@ -7,7 +7,8 @@ from platform_core.content_policy import ContentRejected
 from platform_core.postgres_persistence import PersistenceError
 from platform_core.postgres_execution_attempts import PostgresExecutionAttempts
 from platform_core.postgres_execution_admission import (PostgresExecutionAdmission,
-    ProjectPollLockConflict, _project_poll_lock_key)
+    ProjectPollLockConflict, ProjectSupervisorContention, ProjectSupervisorGuardLost,
+    _project_poll_lock_key, _supervision_lock_key)
 from test_postgres_execution_admission import AdmissionFixture
 
 
@@ -173,6 +174,44 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
         self.f.poll_lock_result=(True,)
         self.assertEqual(guarded.claim(self.w,"p",ident,binding=admitted["binding"])["task_id"],ident)
+
+    def test_task_claims_share_supervision_guard_and_stop_before_writes(self):
+        self.finish(self.start())
+        ident=self.task("supervisor-contention")
+        admitted=self.admit(ident)
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        key=_supervision_lock_key(self.w,"p")
+        self.assertNotEqual(key,_project_poll_lock_key(self.w,"p"))
+        self.assertEqual(len({key,_supervision_lock_key(self.w,"q"),
+            _supervision_lock_key(self.w2,"p"),_supervision_lock_key(Principal("other",self.w.user_id),"p")}),4)
+        self.f.poll_lock_results[key]=(False,)
+        self.f.calls.clear()
+        with self.assertRaises(ProjectSupervisorContention):
+            guarded.claim_next(self.w,"p",["missing"])
+        self.assertFalse(any("execution_admissions WHERE" in sql or "INSERT INTO" in sql
+            for sql,_ in self.f.calls))
+        self.assertEqual([args for sql,args in self.f.calls if "pg_try_advisory_xact_lock" in sql],
+            [(_project_poll_lock_key(self.w,"p"),),(key,)])
+        self.f.calls.clear()
+        self.assertEqual(guarded.handoff(self.w,"p",ident)["binding"],admitted["binding"])
+        with self.assertRaises(Conflict):
+            guarded.claim(self.w,"p",ident,binding="stale")
+        with self.assertRaises(NotFound):
+            guarded.claim(self.w2,"p",ident,binding=admitted["binding"])
+        self.assertFalse(any("pg_try_advisory_xact_lock" in sql for sql,_ in self.f.calls))
+        with self.assertRaises(ProjectSupervisorContention):
+            guarded.claim(self.w,"p",ident,binding=admitted["binding"])
+        for malformed in (None,(),(1,),(True,True)):
+            self.f.poll_lock_results[key]=malformed
+            with self.assertRaises(ProjectSupervisorGuardLost):
+                guarded.claim_next(self.w,"p",[ident])
+            with self.assertRaises(ProjectSupervisorGuardLost):
+                guarded.claim(self.w,"p",ident,binding=admitted["binding"])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        self.f.poll_lock_results[key]=(False,)
+        self.assertEqual(guarded.claim_next(self.w2,"p",[ident])["state"],"idle")
+        self.f.poll_lock_results.clear()
+        self.assertEqual(guarded.claim_next(self.w,"p",[ident])["claim"]["task_id"],ident)
 
     def test_legacy_direct_claim_does_not_take_project_lock(self):
         self.finish(self.start())

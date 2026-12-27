@@ -121,6 +121,25 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                 await self.supervisor(journal=legacy).run("private-token")
         self.assertEqual(self.calls,2)
 
+    async def test_state_conflict_after_idle_batch_stops_all_further_polling(self):
+        async def observed(request):
+            return (httpx.Response(200,json=_IDLE) if self.calls==1 else
+                httpx.Response(409,json={"detail":"Task state changed; inspect current state"}))
+        supervisor=self.supervisor()
+        with self.transport(observed):
+            with self.assertRaises(TaskClaimPollError):
+                await supervisor.run("private-token")
+            blocked=self.supervisor()
+            with self.assertRaises(TaskClaimPollError):
+                await blocked.run("private-token")
+        self.assertEqual(self.calls,2)
+        self.assertEqual(supervisor.status(),dict(state="inspection_required",batches_started=2,
+            batches_finished=1,rounds=2,dispatch_enabled=False))
+        self.assertEqual(blocked.status()["rounds"],0)
+        self.assertEqual([r["state"] for r in self.journal.snapshot()["runs"]],
+            ["inspection_required","poll_limit"])
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
     async def test_error_and_cancel_no_retry(self):
         async def denied(request):
             return httpx.Response(503,json={"detail":"private"})

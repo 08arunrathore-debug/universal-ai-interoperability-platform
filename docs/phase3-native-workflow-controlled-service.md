@@ -337,7 +337,7 @@ workflow launcher configuration. This requires `"require_project_claim_fence":
 true`, an initialized local journal explicitly upgraded to v4, and the existing
 restricted execution/outbox roles. The default remains false; there is no new
 HTTP activation or authorization field. The local configuration check does not
-take a live guard or start a run. Only a bounded supervisor invocation uses it.
+take a live guard or start a run. A bounded supervisor invocation holds it across the run; guarded task writes also use the same key for their transaction lifetime.
 
 Before the first step, the supervisor validates the complete ordered graph
 cohort and current workload claim/read/outbox authorization in a separate
@@ -369,13 +369,15 @@ The dedicated read-only transaction retains a connection and snapshot for the
 run, so deployment connection and idle-transaction limits must be reviewed;
 a timeout stops the run rather than silently acquiring another guard. Keep
 bounds conservative. The operator must enable this option consistently on
-participating workflow supervisors; unguarded workflow APIs, task polling
-clients and other databases do not participate.
+participating workflow supervisors; unguarded workflow APIs and other databases
+do not participate. [Guarded task claims](phase3-native-task-claim-next.md#task-claim-participation-in-the-workflow-supervisor-guard)
+now cooperate for the lifetime of their claim transactions, not across client cooldowns.
 
 Required disposable PostgreSQL acceptance holds a real restricted-role guard
 over one graph, verifies a disjoint-pinned supervisor fails before its first
-step, confirms claim-next remains independent, and verifies release and unchanged
-native records. Unit tests cover guard lifetime across waits, connection probe
+step, verifies guarded task claims contend in both directions and the protected
+workflow can acquire its own claim, and verifies release and unchanged native
+records for the rejected operations. Unit tests cover guard lifetime across waits, connection probe
 loss, startup config, journal blocker counters and native review. Durable
-cross-host leases, task-poller integration, indefinitely running daemons and
-production activation remain outstanding.
+cross-host leases, task-poller-wide coordination across cooldowns, indefinitely
+running daemons and production activation remain outstanding.

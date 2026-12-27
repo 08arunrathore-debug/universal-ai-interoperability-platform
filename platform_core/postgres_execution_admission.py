@@ -109,6 +109,34 @@ def _acquire_project_poll_lock(conn,principal,project):
         raise ProjectPollLockConflict()
 
 
+class ProjectSupervisorContention(Conflict):
+    """Another cooperating supervisor or guarded task transaction holds the key."""
+    def __init__(self):
+        super().__init__("project worker supervision already active; inspect current state")
+
+
+class ProjectSupervisorGuardLost(Conflict):
+    """The dedicated guard connection could no longer be verified."""
+    def __init__(self):
+        super().__init__("project worker supervision guard unavailable; inspect current state")
+
+
+def _supervision_lock_key(worker,project):
+    payload=json.dumps(["native-workflow-supervision-lock-v1",worker.tenant_id,project,
+                        worker.user_id],separators=(",",":"),ensure_ascii=True).encode("ascii")
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8],"big",signed=True)
+
+
+def _acquire_project_supervision_lock(conn,worker,project):
+    """After authorization; same key for workflow runs and task claim writes."""
+    row=conn.execute("SELECT pg_catalog.pg_try_advisory_xact_lock(%s::bigint)",
+        (_supervision_lock_key(worker,project),)).fetchone()
+    if row is None or len(row)!=1 or type(row[0]) is not bool:
+        raise ProjectSupervisorGuardLost()
+    if not row[0]:
+        raise ProjectSupervisorContention()
+
+
 def project_claim_pending(conn,principal,project):
     """Authorized claim callers only: return no task or claim identifiers."""
     row=conn.execute("""SELECT 1 FROM uai_persistence.execution_claims c
@@ -244,6 +272,7 @@ class PostgresExecutionAdmission:
             if _subject(conn,*key,principal.user_id)[1]!="service":
                 raise AccessDenied("service worker required")
             _acquire_project_poll_lock(conn,principal,project)
+            _acquire_project_supervision_lock(conn,principal,project)
             if project_claim_pending(conn,principal,project):
                 raise ProjectClaimFenceConflict()
             selected=None
@@ -312,6 +341,12 @@ class PostgresExecutionAdmission:
         # the direct service's configured guard. Read-only handoff never locks.
         if self._require_project_claim_fence or guard_project_claim:
             _acquire_project_poll_lock(conn,principal,project)
+        if self._require_project_claim_fence:
+            # Direct/cohort task writers cooperate with the supervisor-wide
+            # guard. Workflow writes arrive through the scheduler's explicit
+            # guard_project_claim flag, not this direct-store policy, so a
+            # protected workflow run can still claim on its own fresh connection.
+            _acquire_project_supervision_lock(conn,principal,project)
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)

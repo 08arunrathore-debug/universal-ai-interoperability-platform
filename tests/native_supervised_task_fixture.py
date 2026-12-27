@@ -27,7 +27,7 @@ from platform_core.native_task_claim_reconciliation import TaskPollReviewScope, 
 from platform_core.native_content_service import build_deployment
 from platform_core.postgres_context_store import PostgresContextStore
 from platform_core.postgres_deployment_registry import DeploymentAdmin
-from platform_core.postgres_execution_admission import ExecutionBudgetAdmin, _acquire_project_poll_lock
+from platform_core.postgres_execution_admission import ExecutionBudgetAdmin, _acquire_project_poll_lock, _acquire_project_supervision_lock
 from platform_core.token_verifier import TokenVerifier
 from platform_core.workload_identity import WorkloadRegistry
 
@@ -262,6 +262,31 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     return NativeTaskPollSupervisor(port=worker_socket.getsockname()[1],tls=tls,project=project,
                         task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,
                         journal=journal,review_pin=review_scope(rounds).pin,max_batches=2,batch_interval_seconds=0.1)
+                # Existing HTTP 409 is intentionally indistinguishable from
+                # other state conflicts; one batch stops and needs review.
+                supervisor_conflict=NativeTaskClaimJournal.initialize(private("poll-supervisor-conflict.sqlite",""))
+                supervisor_conflict.upgrade()
+                blocked=supervisor(rounds=1,journal=supervisor_conflict)
+                with roles["execution"].transaction(read_only=True) as conn:
+                    _acquire_project_supervision_lock(conn,worker,project)
+                    test.assertEqual(await call(w,"POST",claim_next_path,"worker",409,cohort_body),
+                        {"detail":"Task state changed; inspect current state"})
+                    with test.assertRaises(TaskClaimPollError):
+                        await blocked.run("worker")
+                    test.assertEqual(blocked.status(),{"state":"inspection_required","batches_started":1,
+                        "batches_finished":0,"rounds":1,"dispatch_enabled":False})
+                test.assertEqual(supervisor_conflict.snapshot()["pending_review"],1)
+                record=supervisor_conflict.snapshot()["runs"][0]
+                test.assertEqual(record["state"],"inspection_required")
+                observed=await asyncio.to_thread(reconcile_task_poll,review_scope(1),supervisor_conflict,
+                    record["run_id"],reviewer)
+                test.assertFalse(observed["project_claim_pending"])
+                test.assertEqual(observed["assigned_admissions"],0)
+                await asyncio.to_thread(acknowledge_task_poll,review_scope(1),supervisor_conflict,
+                    record["run_id"],reviewer,expected_review_digest=observed["review_digest"],confirmed=True)
+                test.assertEqual(supervisor_conflict.snapshot()["pending_review"],0)
+                test.assertEqual((await poller(rounds=1,journal=supervisor_conflict).run("worker"))["state"],"poll_limit")
+                await inventory_state("not_admitted",0)
                 poll_pin=review_scope(1).pin
                 poll_cfg=load_poll_config(private("poll-launch.json",json.dumps({
                     "version":1,"port":worker_socket.getsockname()[1],"project":project,
@@ -299,6 +324,12 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     with roles["execution"].transaction(read_only=False) as conn:
                         _acquire_project_poll_lock(conn,worker,project)
                         await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
+                        test.assertEqual(await call(w,"GET",item+"/admission/handoff","worker",200),handoff)
+                    with roles["execution"].transaction(read_only=True) as conn:
+                        _acquire_project_supervision_lock(conn,worker,project)
+                        test.assertEqual(await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]}),
+                            {"detail":"Task state changed; inspect current state"})
+                        await call(w,"POST",claim_next_path,"worker",409,cohort_body)
                         test.assertEqual(await call(w,"GET",item+"/admission/handoff","worker",200),handoff)
                     await inventory_state("admitted",32)
                     test.assertEqual(local.calls,0)
