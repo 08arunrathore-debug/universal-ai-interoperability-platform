@@ -133,6 +133,52 @@ class DispatchTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_outcomes").fetchone()[0],0)
 
 
+    def test_read_only_assigned_claim_and_dispatch_handoff(self):
+        before=self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events").fetchone()[0]
+        claim=self.dispatch.claim_handoff(self.r,"p",self.ident)
+        self.assertEqual(claim["claim_id"],self.claim["claim_id"])
+        self.assertEqual(set(claim),{"task_id","claim_id","worker","deadline","dispatch_enabled"})
+        self.assertFalse(claim["dispatch_enabled"])
+        with self.assertRaises(AccessDenied):
+            self.dispatch.claim_handoff(self.a,"p",self.ident)
+        with self.assertRaises(AccessDenied):
+            self.dispatch.claim_handoff(self.w,"p",self.ident)
+        with self.assertRaises(AccessDenied):
+            self.dispatch.dispatch_handoff(self.w,"p",self.ident)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.audit_events").fetchone()[0],before)
+        self.consent()
+        handoff=self.dispatch.dispatch_handoff(self.w,"p",self.ident)
+        self.assertEqual(set(handoff),{"task_id","claim_id","dispatch_binding","deadline","dispatch_enabled"})
+        self.assertEqual(handoff["dispatch_binding"],self.binding)
+        self.assertEqual(handoff["claim_id"],claim["claim_id"])
+        self.assertFalse(handoff["dispatch_enabled"])
+        self.assertEqual(self.dispatch.dispatch_handoff(self.w,"p",self.ident),handoff)
+        self.assertTrue(self.f.flags[-1])
+        with self.assertRaises(NotFound):
+            self.dispatch.dispatch_handoff(self.w2,"p",self.ident)
+        with self.assertRaises(AccessDenied):
+            self.dispatch.dispatch_handoff(self.r,"p",self.ident)
+        self.assertEqual(self.client.calls,[])
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_attempts").fetchone()[0],0)
+        outcome=self.execute(binding=handoff["dispatch_binding"])
+        self.assertEqual(outcome["status"],"completed")
+        for fn,actor in ((self.dispatch.claim_handoff,self.r),(self.dispatch.dispatch_handoff,self.w)):
+            with self.assertRaises(Conflict):
+                fn(actor,"p",self.ident)
+        self.assertEqual(len(self.client.calls),1)
+
+    def test_handoff_rejects_stale_consent_and_deadline(self):
+        self.consent()
+        self.f.db.execute("UPDATE uai_persistence.local_dispatch_consents SET payload_hash='tampered'")
+        with self.assertRaises(Conflict):
+            self.dispatch.dispatch_handoff(self.w,"p",self.ident)
+        self.clock+=timedelta(seconds=100)
+        for fn,actor in ((self.dispatch.claim_handoff,self.r),(self.dispatch.dispatch_handoff,self.w)):
+            with self.assertRaises(Conflict):
+                fn(actor,"p",self.ident)
+        self.assertEqual(self.client.calls,[])
+
+
 class V19DispatchTests(DispatchTests):
     def setUp(self):
         super().setUp()

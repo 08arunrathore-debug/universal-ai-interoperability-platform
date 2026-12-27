@@ -530,7 +530,13 @@ async def verify_execution_review_browser(root, origin, project, task, worker, b
         if admitted["binding"]!=binding or admitted["dispatch_enabled"] is not False:
             raise AssertionError("Admission improperly enabled dispatch")
         claim=await claim_after_admission()
-        await ui.fill("claim",claim["claim_id"])
+        await ui.click("refresh-claim")
+        await ui.wait("document.getElementById('claim').value==="+json.dumps(claim["claim_id"])+"&&"
+                      "!document.getElementById('dispatch-preview').disabled&&document.getElementById('dispatch-approve').disabled",
+                      "assigned claim retrieved without approval")
+        handoff=(await ui.response(path+"/claim/handoff",200)).json()
+        if handoff["claim_id"]!=claim["claim_id"] or handoff["worker"]!=worker or handoff["dispatch_enabled"] is not False:
+            raise AssertionError("Invalid authorized claim handoff")
         await ui.click("dispatch-preview")
         await ui.wait("!document.getElementById('dispatch-consent').disabled&&document.getElementById('dispatch-approve').disabled",
                       "exact dispatch review")

@@ -177,3 +177,17 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         self.f.db.execute("UPDATE uai_persistence.execution_outcomes SET result='corrupt'")
         with self.assertRaises(IntegrityError):
             self.attempts.inventory(self.r,"p")
+
+    def test_handoff_revalidates_admission_and_project_claim_fence(self):
+        second=self.task("handoff-fenced")
+        self.admit(second)
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        with self.assertRaises(Conflict):
+            guarded.handoff(self.w,"p",second)
+        self.f.db.execute("INSERT INTO uai_persistence.document_labels VALUES ('t','p','task',?,3)",(second,))
+        with self.assertRaises(AccessDenied):
+            self.service.handoff(self.w,"p",second)
+        self.f.db.execute("DELETE FROM uai_persistence.document_labels")
+        self.admin.set_model_enabled("t","p","m",False,expected_revision=1)
+        with self.assertRaises(NotFound):
+            self.service.handoff(self.w,"p",second)

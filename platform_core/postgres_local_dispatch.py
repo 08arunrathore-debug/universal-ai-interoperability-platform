@@ -129,6 +129,38 @@ class PostgresLocalDispatch:
             raise Conflict("attempt already exists")
         return prepared
 
+    def claim_handoff(self,reviewer,project,task_id):
+        """Return a live claim only to its assigned human dispatch reviewer."""
+        _identifier(task_id,"task_id")
+        with self._tx(read_only=True) as conn:
+            authorize_project(conn,reviewer,project,operation="task.local_dispatch.approve")
+            key=(reviewer.tenant_id,project)
+            if _subject(conn,*key,reviewer.user_id)[1]!="human":
+                raise AccessDenied("human reviewer required")
+            claim=_claim(conn,key,task_id)
+            state,*_=self._review(conn,reviewer,project,task_id,claim["claim_id"])
+            return dict(task_id=task_id,claim_id=claim["claim_id"],worker=claim["worker"],
+                        deadline=state[4].isoformat(),dispatch_enabled=False)
+
+    def dispatch_handoff(self,worker,project,task_id):
+        """Read exact existing consent for the assigned worker; never start."""
+        _identifier(task_id,"task_id")
+        with self._tx(read_only=True) as conn:
+            authorize_project(conn,worker,project,operation="task.local_dispatch.run")
+            key=(worker.tenant_id,project)
+            if _subject(conn,*key,worker.user_id)[1]!="service":
+                raise AccessDenied("service worker required")
+            claim=_claim(conn,key,task_id)
+            if claim["worker"]!=worker.user_id:
+                raise NotFound("claim unavailable")
+            prepared=self._prepare(conn,worker,project,task_id,claim["claim_id"])
+            state,_,_,payload,binding,_=prepared
+            if state[3] is not None:
+                raise Conflict("attempt already recorded; no replay")
+            self._require_consent(conn,key,task_id,claim,payload,binding)
+            return dict(task_id=task_id,claim_id=claim["claim_id"],dispatch_binding=binding,
+                        deadline=state[4].isoformat(),dispatch_enabled=False)
+
     def preview(self,reviewer,project,task_id,claim_id):
         _identifier(task_id,"task_id")
         _identifier(claim_id,"claim_id")
@@ -160,15 +192,21 @@ class PostgresLocalDispatch:
             _audit(conn,key,reviewer.user_id,"execution.local_dispatch.approve",task_id)
         return dict(task_id=task_id,dispatch_binding=binding,consented=True)
 
-    def _validate(self,conn,worker,project,task_id,claim_id,binding,*,finishing=False):
-        prepared=self._prepare(conn,worker,project,task_id,claim_id,finishing=finishing)
-        state,_,_,payload,actual,_=prepared
-        key,claim=state[:2]
+    @staticmethod
+    def _require_consent(conn,key,task_id,claim,payload,actual):
         row=conn.execute("""SELECT claim_id,reviewer,payload_hash,dispatch_binding
             FROM uai_persistence.local_dispatch_consents WHERE """+_TASK,(*key,task_id)).fetchone()
         if row is None:
             raise AccessDenied("fresh local dispatch consent required")
-        if row!=(claim_id,claim["reviewer"],payload,actual) or binding!=actual:
+        if row!=(claim["claim_id"],claim["reviewer"],payload,actual):
+            raise Conflict("local dispatch consent changed")
+
+    def _validate(self,conn,worker,project,task_id,claim_id,binding,*,finishing=False):
+        prepared=self._prepare(conn,worker,project,task_id,claim_id,finishing=finishing)
+        state,_,_,payload,actual,_=prepared
+        key,claim=state[:2]
+        self._require_consent(conn,key,task_id,claim,payload,actual)
+        if binding!=actual:
             raise Conflict("local dispatch consent changed")
         return prepared
 

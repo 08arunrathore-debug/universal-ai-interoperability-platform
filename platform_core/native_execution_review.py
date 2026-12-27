@@ -64,13 +64,14 @@ _HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <button id="admission-preview" type="button" disabled>Review admission</button><dl id="admission"></dl>
 <label class="check"><input id="admission-consent" type="checkbox" disabled> I reviewed the exact task, pinned references, model deployment, worker and output allowance. Reserve this admission.</label>
 <button id="admission-approve" type="button" disabled>Confirm admission</button>
-<dl id="admission-result"></dl><p>Give the exact admission binding to the assigned workload through the authorized handoff. Admission cannot be repeated.</p></section>
-<section><h2>2. Dispatch consent</h2><label for="claim">Claim ID received from the assigned workload</label><input id="claim" maxlength="128" autocomplete="off">
+<dl id="admission-result"></dl><p>The assigned workload retrieves its exact recorded admission over its authenticated listener. Admission cannot be repeated.</p></section>
+<section><h2>2. Dispatch consent</h2><button id="refresh-claim" type="button" disabled>Retrieve assigned claim</button><dl id="claim-handoff"></dl>
+<label for="claim">Claim ID (retrieve or enter a known ID)</label><input id="claim" maxlength="128" autocomplete="off">
 <button id="dispatch-preview" type="button" disabled>Review dispatch</button><dl id="dispatch"></dl>
 <p>Review exact pinned inputs separately in the authorized content service; this preview exposes the payload hash and size, not the full prompt. Handoff metadata is untrusted.</p>
 <label class="check"><input id="dispatch-consent" type="checkbox" disabled> I reviewed the exact claim, worker, model, payload binding and deadline and authorize this local dispatch.</label>
 <button id="dispatch-approve" type="button" disabled>Confirm dispatch</button><dl id="dispatch-result"></dl>
-<p>Give the dispatch binding to the assigned workload through the authorized handoff. No execution, replay, or recovery is available here.</p></section>
+<p>The assigned workload retrieves the exact consent over its authenticated listener. No execution, replay, or recovery is available here.</p></section>
 </main></body></html>"""
 
 _STYLE = _CSS + """
@@ -91,6 +92,7 @@ _JS = r""" "use strict";
  const path=(p,t)=>root(p)+"/"+encodeURIComponent(t);
  function controls(){
    $("inspect").disabled=busy;$("status").disabled=busy||!item;$("browse").disabled=busy;$("next").disabled=busy||!cursor;
+   $("refresh-claim").disabled=busy||!item||item.status!=="approved";
    for(const k of kinds){
      $(k+"-preview").disabled=busy||!item||item.status!=="approved"||!$(field(k)).value.trim();
      const allowed=!busy&&review?.kind===k;
@@ -98,7 +100,7 @@ _JS = r""" "use strict";
    }
  }
  function clearReview(){review=null;for(const k of kinds){$(k).replaceChildren();$(k+"-consent").checked=false;}controls();}
- function clearAll(){item=null;$("details").replaceChildren();$("state").replaceChildren();
+ function clearAll(){item=null;$("details").replaceChildren();$("state").replaceChildren();$("claim-handoff").replaceChildren();
    for(const k of kinds)$(k+"-result").replaceChildren();clearReview();}
  function clearInventory(){cursor=null;$("inventory").replaceChildren();controls();}
  function invalidate(){++epoch;controller.abort();controller=new AbortController();busy=false;clearAll();
@@ -120,7 +122,7 @@ _JS = r""" "use strict";
    const result=await response.json();if(session!==epoch)throw Error("Disconnected.");return result;
  }
  async function perform(work){if(busy)return;const session=++epoch;busy=true;controls();
-   try{await work(session);}catch(e){if(session===epoch){clearAll();clearInventory();msg(e.message+" No automatic retry.");}}
+   try{await work(session);}catch(e){if(session===epoch){clearAll();clearInventory();$("claim").value="";msg(e.message+" No automatic retry.");}}
    finally{if(session===epoch){busy=false;controls();}}
  }
  function browse(after=null){
@@ -169,6 +171,17 @@ _JS = r""" "use strict";
    perform(async session=>{const data=await request(path(selected.project,selected.task)+"/execution","GET",undefined,session);
      if(data.task_id!==selected.task)throw Error("Invalid execution response.");render("state",data);msg("Recorded execution inspected; result is untrusted.");});
  });
+ $("refresh-claim").addEventListener("click",()=>{if(busy||!item||item.status!=="approved")return;
+   const selected=item;clearReview();$("claim").value="";$("claim-handoff").replaceChildren();
+   perform(async session=>{
+     const data=await request(path(selected.project,selected.task)+"/claim/handoff","GET",undefined,session);
+     if(data.task_id!==selected.task||typeof data.claim_id!=="string"||!data.claim_id||data.claim_id.length>128||
+        typeof data.worker!=="string"||typeof data.deadline!=="string"||data.dispatch_enabled!==false)
+       throw Error("Invalid assigned claim response.");
+     $("claim").value=data.claim_id;render("claim-handoff",data);
+     msg("Assigned claim retrieved. Review the exact dispatch separately.");
+   });
+ });
  for(const k of kinds){
    $(k+"-preview").addEventListener("click",()=>{if(busy||!item||item.status!=="approved")return;
      const selected=item,value=$(field(k)).value.trim();if(!value)return;clearReview();$(k+"-result").replaceChildren();
@@ -193,16 +206,16 @@ _JS = r""" "use strict";
      });
    });
  }
- $("project").addEventListener("input",()=>{invalidate();clearInventory();});
- $("task").addEventListener("input",invalidate);
- for(const id of ["worker","claim"])$(id).addEventListener("input",()=>{if(busy)invalidate();else clearReview();});
- $("token").addEventListener("input",()=>{token="";invalidate();clearInventory();});
+ $("project").addEventListener("input",()=>{invalidate();clearInventory();$("claim").value="";});
+ $("task").addEventListener("input",()=>{invalidate();$("claim").value="";});
+ for(const id of ["worker","claim"])$(id).addEventListener("input",()=>{if(busy)invalidate();else clearReview();$("claim-handoff").replaceChildren();});
+ $("token").addEventListener("input",()=>{token="";invalidate();clearInventory();$("claim").value="";});
  $("disconnect").addEventListener("click",()=>disconnect());window.addEventListener("pagehide",()=>disconnect());controls();
 })();"""
 
 
 def install_execution_review(app, port, *, get_task, execution, inventory, admission_preview, admission_approve,
-                             dispatch_preview, dispatch_approve):
+                             dispatch_preview, dispatch_approve, claim_handoff):
     """Delegate to the native human handlers, retaining every independent check."""
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError("explicit execution review loopback port required")
@@ -265,6 +278,10 @@ def install_execution_review(app, port, *, get_task, execution, inventory, admis
         if body.consent is not True:
             raise HTTPException(422, "Explicit admission consent required")
         return _exact(await admission_approve(project_id, task_id, body, authorization))
+
+    @app.get(path + "/claim/handoff")
+    async def retrieve_claim(project_id: str, task_id: str, authorization: list[str] | None = Header(default=None)):
+        return await claim_handoff(project_id, task_id, authorization)
 
     @app.post(path + "/dispatch/preview")
     async def preview_dispatch(project_id: str, task_id: str, body: Claim, authorization: list[str] | None = Header(default=None)):
