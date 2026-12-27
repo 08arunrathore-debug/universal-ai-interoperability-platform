@@ -21,6 +21,8 @@ from platform_core.model_gateway import LocalModelTarget
 from platform_core.native_task_service import load_config, prepare
 from platform_core.native_task_claim_poller import NativeTaskClaimPoller, TaskClaimPollError
 from platform_core.native_task_claim_journal import NativeTaskClaimJournal
+from platform_core.native_task_poll_supervisor import NativeTaskPollSupervisor
+from platform_core.native_task_poll_launcher import load_config as load_poll_config, check as check_poll, prepare as prepare_poll
 from platform_core.native_task_claim_reconciliation import TaskPollReviewScope, reconcile_task_poll, acknowledge_task_poll
 from platform_core.native_content_service import build_deployment
 from platform_core.postgres_context_store import PostgresContextStore
@@ -239,8 +241,29 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     return NativeTaskClaimPoller(port=worker_socket.getsockname()[1],tls=tls,
                         project=project,task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,journal=journal,
                         review_pin=review_scope(rounds).pin if journal is not None else None)
-                idle=await poller(2,journal=poll_journal).run("worker")
-                test.assertEqual(idle,{"state":"poll_limit","rounds":2,"claim":None,"dispatch_enabled":False})
+                def supervisor(rounds=3,journal=poll_journal):
+                    tls=ssl.create_default_context(cafile=str(root/"ca.pem"))
+                    tls.minimum_version=ssl.TLSVersion.TLSv1_3
+                    tls.load_cert_chain(root/"client.pem",root/"client.key")
+                    return NativeTaskPollSupervisor(port=worker_socket.getsockname()[1],tls=tls,project=project,
+                        task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,
+                        journal=journal,review_pin=review_scope(rounds).pin,max_batches=2,batch_interval_seconds=0.1)
+                poll_pin=review_scope(1).pin
+                poll_cfg=load_poll_config(private("poll-launch.json",json.dumps({
+                    "version":1,"port":worker_socket.getsockname()[1],"project":project,
+                    "task_ids":cohort_body["task_ids"],"max_rounds":1,"interval_seconds":0.1,
+                    "max_batches":2,"batch_interval_seconds":0.1,
+                    "ca":private("poll-ca.pem",(root/"ca.pem").read_text()),
+                    "certificate":private("poll-client.pem",(root/"client.pem").read_text()),
+                    "key":private("poll-client.key",(root/"client.key").read_text()),
+                    "token_file":private("poll-token","worker"),"history_file":str(poll_journal.path),
+                    "review_pin":{"poll_digest":poll_pin.poll_digest,"digest":poll_pin.digest}})))
+                test.assertEqual(check_poll(poll_cfg),{"configuration_valid":True,"startup_gate_clear":True,
+                    "native_authorization_checked":False,"dispatch_enabled":False})
+                idle_supervisor,_,poll_token=prepare_poll(poll_cfg)
+                idle=await idle_supervisor.run(poll_token)
+                test.assertEqual(idle,{"state":"batch_limit","batches_started":2,"batches_finished":2,
+                    "rounds":2,"claim":None,"dispatch_enabled":False})
                 test.assertEqual(poll_journal.snapshot()["pending_review"],0)
                 test.assertEqual(poll_journal.snapshot()["runs"][0]["state"],"poll_limit")
                 await inventory_state("not_admitted",0)
@@ -273,8 +296,9 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(local.calls,0)
                         await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
                     else:
-                        selected=await poller(journal=poll_journal).run("worker")
+                        selected=await supervisor().run("worker")
                         test.assertEqual(selected["state"],"claim_acquired")
+                        test.assertEqual(selected["batches_started"],1)
                         test.assertEqual(selected["rounds"],1)
                         test.assertFalse(selected["dispatch_enabled"])
                         claim=selected["claim"]
@@ -283,10 +307,13 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(observed["pending_review"],1)
                         test.assertEqual(observed["runs"][0]["state"],"claim_acquired")
                         test.assertNotIn(claim["claim_id"],json.dumps(observed))
-                        locally_blocked=poller(journal=poll_journal)
+                        with test.assertRaises(RuntimeError):
+                            check_poll(poll_cfg)
+                        locally_blocked=supervisor()
                         with test.assertRaises(TaskClaimPollError):
                             await locally_blocked.run("worker")
                         test.assertEqual(locally_blocked.status()["rounds"],0)
+                        test.assertEqual(locally_blocked.status()["batches_started"],0)
                     await call(w,"POST",claim_next_path,"worker",409,cohort_body)
                     blocked_poller=poller(journal=conflict_journal)
                     with test.assertRaises(TaskClaimPollError):
