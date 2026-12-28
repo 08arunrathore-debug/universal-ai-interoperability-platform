@@ -138,6 +138,24 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
             with self.assertRaises(ValueError):
                 replace(guarded,**kw)
 
+    def test_supervised_review_exact_mode_batch_count_cooldown_and_limit(self):
+        scope=replace(self.scope,server_guarded_run=True,max_batches=2,batch_interval_seconds=0.1)
+        run=self.journal.start(scope.digest,6,evidence_required=True)
+        self.journal.finish(run,{"state":"inspection_required","rounds":6,"dispatch_enabled":False})
+        for wrong in (self.scope,replace(self.scope,server_guarded_batch=True),
+                      replace(scope,max_batches=3),replace(scope,batch_interval_seconds=0.2)):
+            with self.assertRaises(RuntimeError):
+                self.review(run,wrong)
+        self.verify.assert_not_called()
+        report=self.review(run,scope)
+        self.assertEqual((report["journal_rounds"],report["journal_rounds_authority"]),(6,"upper_bound"))
+        self.finish(self.start())
+        self.ack(run,self.review(run,scope),scope)
+        wrong_limit=self.journal.start(scope.digest,3,evidence_required=True)
+        self.journal.finish(wrong_limit,{"state":"inspection_required","rounds":3,"dispatch_enabled":False})
+        with self.assertRaisesRegex(RuntimeError,"journal limit"):
+            self.review(wrong_limit,scope)
+
     def test_missing_native_record_fails_closed(self):
         scope=replace(self.scope,task_ids=("missing",))
         run=self.record(scope)

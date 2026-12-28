@@ -267,9 +267,11 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                 conflict_journal=NativeTaskClaimJournal.initialize(private("poll-conflict.sqlite",""))
                 poll_journal.upgrade()
                 conflict_journal.upgrade()
-                def review_scope(rounds=3,*,batch=False):
+                def review_scope(rounds=3,*,batch=False,supervised=False):
                     return TaskPollReviewScope(review_deployment,worker,worker_socket.getsockname()[1],
-                        project,tuple(cohort_body["task_ids"]),rounds,0.1,server_guarded_batch=batch)
+                        project,tuple(cohort_body["task_ids"]),rounds,0.1,server_guarded_batch=batch,
+                        server_guarded_run=supervised,max_batches=2 if supervised else None,
+                        batch_interval_seconds=0.1 if supervised else None)
                 def poller(rounds=3,journal=None,*,batch=False):
                     tls=ssl.create_default_context(cafile=str(root/"ca.pem"))
                     tls.minimum_version=ssl.TLSVersion.TLSv1_3
@@ -277,46 +279,47 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     return NativeTaskClaimPoller(port=worker_socket.getsockname()[1],tls=tls,
                         project=project,task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,journal=journal,
                         review_pin=review_scope(rounds,batch=batch).pin if journal is not None else None,server_guarded_batch=batch)
-                def supervisor(rounds=3,journal=poll_journal,*,batch=False):
+                def supervisor(rounds=3,journal=poll_journal,*,batch=False,supervised=False):
                     tls=ssl.create_default_context(cafile=str(root/"ca.pem"))
                     tls.minimum_version=ssl.TLSVersion.TLSv1_3
                     tls.load_cert_chain(root/"client.pem",root/"client.key")
                     return NativeTaskPollSupervisor(port=worker_socket.getsockname()[1],tls=tls,project=project,
                         task_ids=cohort_body["task_ids"],max_rounds=rounds,interval_seconds=0.1,
-                        journal=journal,review_pin=review_scope(rounds,batch=batch).pin,max_batches=2,batch_interval_seconds=0.1,
-                        server_guarded_batch=batch)
+                        journal=journal,review_pin=review_scope(rounds,batch=batch,supervised=supervised).pin,max_batches=2,batch_interval_seconds=0.1,
+                        server_guarded_batch=batch,server_guarded_run=supervised)
                 # Existing HTTP 409 is intentionally indistinguishable from
                 # other state conflicts; one batch stops and needs review.
                 supervisor_conflict=NativeTaskClaimJournal.initialize(private("poll-supervisor-conflict.sqlite",""))
                 supervisor_conflict.upgrade()
-                blocked=supervisor(rounds=3,journal=supervisor_conflict,batch=True)
+                blocked=supervisor(rounds=3,journal=supervisor_conflict,supervised=True)
                 with roles["execution"].transaction(read_only=True) as conn:
                     _acquire_project_supervision_lock(conn,worker,project)
                     test.assertEqual(await call(w,"POST",claim_next_path,"worker",409,cohort_body),
                         {"detail":"Task state changed; inspect current state"})
                     with test.assertRaises(TaskClaimPollError):
                         await blocked.run("worker")
-                    test.assertEqual(blocked.status(),{"state":"inspection_required","batches_started":1,
-                        "batches_finished":0,"rounds":3,"dispatch_enabled":False})
+                    test.assertEqual(blocked.status(),{"state":"inspection_required","batches_started":2,
+                        "batches_finished":0,"rounds":6,"dispatch_enabled":False})
                 test.assertEqual(supervisor_conflict.snapshot()["pending_review"],1)
                 record=supervisor_conflict.snapshot()["runs"][0]
                 test.assertEqual(record["state"],"inspection_required")
-                test.assertEqual(record["rounds"],3)
+                test.assertEqual(record["rounds"],6)
+                test.assertEqual(record["max_rounds"],6)
                 with test.assertRaises(RuntimeError):
-                    await asyncio.to_thread(reconcile_task_poll,review_scope(),supervisor_conflict,
+                    await asyncio.to_thread(reconcile_task_poll,review_scope(batch=True),supervisor_conflict,
                         record["run_id"],reviewer)
-                observed=await asyncio.to_thread(reconcile_task_poll,review_scope(batch=True),supervisor_conflict,
+                observed=await asyncio.to_thread(reconcile_task_poll,review_scope(supervised=True),supervisor_conflict,
                     record["run_id"],reviewer)
                 test.assertFalse(observed["project_claim_pending"])
                 test.assertEqual(observed["assigned_admissions"],0)
-                await asyncio.to_thread(acknowledge_task_poll,review_scope(batch=True),supervisor_conflict,
+                await asyncio.to_thread(acknowledge_task_poll,review_scope(supervised=True),supervisor_conflict,
                     record["run_id"],reviewer,expected_review_digest=observed["review_digest"],confirmed=True)
                 test.assertEqual(supervisor_conflict.snapshot()["pending_review"],0)
                 test.assertEqual((await poller(rounds=1,journal=supervisor_conflict).run("worker"))["state"],"poll_limit")
                 await inventory_state("not_admitted",0)
-                poll_pin=review_scope(batch=True).pin
+                poll_pin=review_scope(supervised=True).pin
                 poll_cfg=load_poll_config(private("poll-launch.json",json.dumps({
-                    "version":2,"server_guarded_batch":True,"port":worker_socket.getsockname()[1],"project":project,
+                    "version":3,"server_guarded_run":True,"port":worker_socket.getsockname()[1],"project":project,
                     "task_ids":cohort_body["task_ids"],"max_rounds":3,"interval_seconds":0.1,
                     "max_batches":2,"batch_interval_seconds":0.1,
                     "ca":private("poll-ca.pem",(root/"ca.pem").read_text()),
@@ -332,6 +335,8 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     "rounds":6,"claim":None,"dispatch_enabled":False})
                 test.assertEqual(poll_journal.snapshot()["pending_review"],0)
                 test.assertEqual(poll_journal.snapshot()["runs"][0]["state"],"poll_limit")
+                test.assertEqual(len(poll_journal.snapshot()["runs"]),1)
+                test.assertEqual(poll_journal.snapshot()["runs"][0]["rounds"],6)
                 await inventory_state("not_admitted",0)
                 test.assertEqual(local.calls,0)
                 workflow_service=None
@@ -374,7 +379,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertEqual(local.calls,0)
                         await call(w,"POST",item+"/admission/claim","worker",409,{"binding":preview["binding"]})
                     else:
-                        selected=await supervisor(batch=True).run("worker")
+                        selected=await supervisor(supervised=True).run("worker")
                         test.assertEqual(selected["state"],"claim_acquired")
                         test.assertEqual(selected["batches_started"],1)
                         test.assertEqual(selected["rounds"],1)
@@ -387,7 +392,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                         test.assertNotIn(claim["claim_id"],json.dumps(observed))
                         with test.assertRaises(RuntimeError):
                             check_poll(poll_cfg)
-                        locally_blocked=supervisor(batch=True)
+                        locally_blocked=supervisor(supervised=True)
                         with test.assertRaises(TaskClaimPollError):
                             await locally_blocked.run("worker")
                         test.assertEqual(locally_blocked.status()["rounds"],0)
@@ -470,7 +475,7 @@ async def verify_supervised_task(test,database,dsn,roles,role_dsns,writer,review
                     snapshot=journal.snapshot()
                     if snapshot["pending_review"]:
                         row=snapshot["runs"][0]
-                        scope=review_scope(batch=journal is poll_journal)
+                        scope=review_scope(supervised=journal is poll_journal)
                         observed=await asyncio.to_thread(reconcile_task_poll,scope,journal,row["run_id"],reviewer)
                         test.assertEqual(observed["assigned_states"],{"completed":1})
                         test.assertFalse(observed["project_claim_pending"])
