@@ -1,4 +1,4 @@
-"""Single-use, bounded polling of the private native task claim-next route."""
+"""Single-use, bounded polling of private native task claim routes."""
 import asyncio
 import json
 import re
@@ -8,7 +8,8 @@ import httpx
 
 from .context_store import _identifier
 from .native_task_claim_journal import NativeTaskClaimJournal
-from .native_task_claim_reconciliation import TaskPollReviewPin, poll_scope_digest
+from .native_task_claim_reconciliation import (TaskPollReviewPin, poll_scope_digest,
+    guarded_batch_interval_ms, task_poll_url)
 from .postgres_execution_admission import MAX_CLAIM_COHORT
 
 
@@ -46,19 +47,23 @@ class NativeTaskClaimPoller:
     every request. A poller never approves, starts, dispatches or retries a
     possibly committed claim.
     """
-    def __init__(self,*,port,tls,project,task_ids,max_rounds=10,interval_seconds=1.0,journal=None,review_pin=None):
+    def __init__(self,*,port,tls,project,task_ids,max_rounds=10,interval_seconds=1.0,journal=None,review_pin=None,server_guarded_batch=False):
         if (type(port) is not int or not 1024<=port<=65535 or not _verified_tls(tls)
                 or type(project) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",project)
                 or type(task_ids) is not list or not 1<=len(task_ids)<=MAX_CLAIM_COHORT
                 or type(max_rounds) is not int or not 1<=max_rounds<=60
                 or type(interval_seconds) not in (int,float) or not 0.1<=interval_seconds<=60
+                or type(server_guarded_batch) is not bool
+                or (server_guarded_batch and (journal is None or review_pin is None))
                 or (journal is not None and type(journal) is not NativeTaskClaimJournal)
                 or (review_pin is not None and (type(review_pin) is not TaskPollReviewPin or journal is None))):
             raise ValueError("explicit private TLS target and bounded poll configuration required")
         ids=tuple(_identifier(value,"task_id") for value in task_ids)
         if len(set(ids))!=len(ids):
             raise ValueError("duplicate task identifier")
-        self._url=f"https://127.0.0.1:{port}/v1/projects/{project}/execution/claim-next"
+        self._url=task_poll_url(port,project,server_guarded_batch)
+        self._server_guarded_batch=server_guarded_batch
+        self._interval_ms=guarded_batch_interval_ms(max_rounds,interval_seconds) if server_guarded_batch else None
         self._tls=tls
         self._ids=ids
         self._max_rounds=max_rounds
@@ -74,7 +79,7 @@ class NativeTaskClaimPoller:
         self._rounds=0
 
     def status(self):
-        """Aggregate in-process status, not independent native evidence."""
+        """Aggregate status; uncertain guarded-batch rounds are an upper bound."""
         return dict(state=self._state,rounds=self._rounds,dispatch_enabled=False)
 
     def _finish(self,state,claim=None):
@@ -98,13 +103,29 @@ class NativeTaskClaimPoller:
         _identifier(claim["claim_id"],"claim_id")
         return claim
 
+    def _validate_batch(self,value):
+        if (type(value) is not dict or set(value)!={"state","rounds","claim","dispatch_enabled"}
+                or type(value["rounds"]) is not int or not 1<=value["rounds"]<=self._max_rounds):
+            raise ValueError("invalid batch response")
+        if value["state"]=="poll_limit" and value["rounds"]==self._max_rounds:
+            state="idle"
+        elif value["state"]=="claim_acquired":
+            state="claim_acquired"
+        else:
+            raise ValueError("invalid batch response")
+        claim=self._validate(dict(state=state,claim=value["claim"],dispatch_enabled=value["dispatch_enabled"]))
+        return value["rounds"],claim
+
     async def _request(self,client,token):
         # A bounded wall-clock deadline includes the response body. No retry,
         # redirect, compression or arbitrary URL supplied by the request.
+        body={"task_ids":list(self._ids)}
+        if self._server_guarded_batch:
+            body.update(max_rounds=self._max_rounds,interval_ms=self._interval_ms)
         async with asyncio.timeout(20):
             async with client.stream("POST",self._url,
                     headers={"Authorization":"Bearer "+token,"Accept":"application/json","Accept-Encoding":"identity"},
-                    json={"task_ids":list(self._ids)},follow_redirects=False) as response:
+                    json=body,follow_redirects=False) as response:
                 if (response.status_code!=200
                         or response.headers.get("content-encoding","identity").lower()!="identity"
                         or response.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/json"):
@@ -114,12 +135,14 @@ class NativeTaskClaimPoller:
                     if len(raw)+len(chunk)>4096:
                         raise ValueError("oversized claim response")
                     raw.extend(chunk)
-                return self._validate(json.loads(raw,object_pairs_hook=_pairs))
+                value=json.loads(raw,object_pairs_hook=_pairs)
+                return self._validate_batch(value) if self._server_guarded_batch else self._validate(value)
 
     async def run(self,token,*,stop=None,_session=None):
         """Continue only after a valid idle observation; stop at one claim.
 
-        Cooperative stop does not interrupt an in-flight call. Cancellation,
+        Cooperative stop does not interrupt an in-flight call (including a
+        bounded server batch). Cancellation,
         errors and ambiguous responses permanently consume this instance.
         """
         _validate_run(token,stop)
@@ -160,6 +183,18 @@ class NativeTaskClaimPoller:
         if stop.is_set():
             return self._finish("stopped")
         async with httpx.AsyncClient(verify=self._tls,trust_env=False,follow_redirects=False,timeout=15) as client:
+            if self._server_guarded_batch:
+                if stop.is_set():
+                    return self._finish("stopped")
+                # A lost response cannot reveal how many rounds ran. Until
+                # the whole response validates, retain the requested upper
+                # bound and require evidence review, never downgrade to idle.
+                self._rounds=self._max_rounds
+                rounds,claim=await self._request(client,token)
+                self._rounds=rounds
+                if claim is not None:
+                    return self._finish("claim_acquired",claim)
+                return self._finish("stopped" if stop.is_set() else "poll_limit")
             for index in range(self._max_rounds):
                 if stop.is_set():
                     return self._finish("stopped")

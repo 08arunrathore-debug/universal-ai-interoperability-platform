@@ -11,7 +11,8 @@ from .native_deployment import NativeDeployment
 from .native_task_claim_journal import NativeTaskClaimJournal, _hex, _REVIEWABLE
 from .postgres_api import _HumanDatabase
 from .postgres_authorization import authorize_project
-from .postgres_execution_admission import MAX_CLAIM_COHORT, _TASK, project_claim_pending
+from .postgres_execution_admission import (MAX_CLAIM_COHORT, MAX_CLAIM_BATCH_ROUNDS,
+    MAX_CLAIM_BATCH_INTERVAL_MS, _TASK, project_claim_pending)
 from .postgres_execution_attempts import PostgresExecutionAttempts, _claim, _clock
 from .postgres_knowledge_authorization import _subject
 
@@ -22,6 +23,22 @@ def _digest(value):
 
 def poll_scope_digest(url,ids,rounds,interval):
     return _digest(["native-task-poll-v1",url,ids,rounds,float(interval)])
+
+
+def guarded_batch_interval_ms(rounds,interval):
+    """Validate the server's strict bounded integer-millisecond contract."""
+    if (type(rounds) is not int or not 1<=rounds<=MAX_CLAIM_BATCH_ROUNDS
+            or type(interval) not in (int,float) or not 0.1<=interval<=MAX_CLAIM_BATCH_INTERVAL_MS/1000):
+        raise ValueError("bounded guarded batch configuration required")
+    millis=round(interval*1000)
+    if interval!=millis/1000:
+        raise ValueError("exact millisecond interval required")
+    return millis
+
+
+def task_poll_url(port,project,server_guarded_batch):
+    route="claim-batch" if server_guarded_batch else "claim-next"
+    return f"https://127.0.0.1:{port}/v1/projects/{project}/execution/{route}"
 
 
 @dataclass(frozen=True)
@@ -45,6 +62,7 @@ class TaskPollReviewScope:
     task_ids: tuple
     max_rounds: int
     interval_seconds: float
+    server_guarded_batch: bool=False
 
     def __post_init__(self):
         if (type(self.deployment) is not NativeDeployment or set(self.deployment.databases)!={"attempt"}
@@ -52,8 +70,11 @@ class TaskPollReviewScope:
                 or type(self.project) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",self.project)
                 or type(self.task_ids) is not tuple or not 1<=len(self.task_ids)<=MAX_CLAIM_COHORT
                 or type(self.max_rounds) is not int or not 1<=self.max_rounds<=60
-                or type(self.interval_seconds) not in (int,float) or not 0.1<=self.interval_seconds<=60):
+                or type(self.interval_seconds) not in (int,float) or not 0.1<=self.interval_seconds<=60
+                or type(self.server_guarded_batch) is not bool):
             raise ValueError("explicit restricted review deployment and native poll scope required")
+        if self.server_guarded_batch:
+            guarded_batch_interval_ms(self.max_rounds,self.interval_seconds)
         for value in (self.worker.tenant_id,self.worker.user_id,*self.task_ids):
             _identifier(value,"review scope identifier")
         if len(set(self.task_ids))!=len(self.task_ids):
@@ -61,7 +82,7 @@ class TaskPollReviewScope:
 
     @property
     def poll_digest(self):
-        return poll_scope_digest(f"https://127.0.0.1:{self.port}/v1/projects/{self.project}/execution/claim-next",
+        return poll_scope_digest(task_poll_url(self.port,self.project,self.server_guarded_batch),
                                  self.task_ids,self.max_rounds,self.interval_seconds)
 
     @property
@@ -124,12 +145,19 @@ def _observe(scope,reviewer,record):
     digest=_digest(["native-task-poll-current-review-v1",record,reviewer.user_id,evidence,pending])
     unresolved=sum(states.get(key,0) for key in ("claimed","started","expired"))
     observed_claims=sum(states.get(key,0) for key in ("claimed","started","expired","completed","unknown"))
-    return dict(run_id=record["run_id"],journal_state=record["state"],journal_acknowledged=record["acknowledged_at"] is not None,
+    report=dict(run_id=record["run_id"],journal_state=record["state"],journal_acknowledged=record["acknowledged_at"] is not None,
         review_digest=digest,execution_as_of=now.isoformat(),cohort_count=len(evidence),
         assigned_admissions=assigned,assigned_states=dict(sorted(states.items())),unresolved_assigned_claims=unresolved,
         project_claim_pending=pending,comparison="assigned_claim_observed" if observed_claims else "assigned_claim_not_observed",
         authority="current_native_records_not_run_attribution",operator_review_required=True,dispatch_enabled=False,
         acknowledgement_performed=False)
+    if scope.server_guarded_batch:
+        # A journal is a local observation, not server-side attribution.
+        # An uncertain response cannot establish the actual executed count.
+        report.update(journal_rounds=record["rounds"],journal_rounds_authority=(
+            "unobserved" if record["state"]=="started" else
+            "upper_bound" if record["state"]=="inspection_required" else "local_response_observation"))
+    return report
 
 
 def reconcile_task_poll(scope,journal,run_id,reviewer):

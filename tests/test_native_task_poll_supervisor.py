@@ -49,10 +49,23 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             task_ids=["private-task"],max_rounds=1,interval_seconds=0.1,journal=self.journal,
             review_pin=self.pin,max_batches=3,batch_interval_seconds=0.1),**kw))
 
-    def transport(self,handler):
+    def guarded_pin(self,rounds=3,interval=0.1):
+        return TaskPollReviewPin(poll_scope_digest(
+            "https://127.0.0.1:8777/v1/projects/project/execution/claim-batch",
+            ("private-task",),rounds,interval),"b"*64)
+
+    def guarded(self,**kw):
+        return self.supervisor(**dict(dict(server_guarded_batch=True,max_rounds=3,review_pin=self.guarded_pin()),**kw))
+
+    def transport(self,handler,*,batch=False):
         async def call(request):
             self.calls+=1
-            self.assertEqual(json.loads(request.content),{"task_ids":["private-task"]})
+            expected={"task_ids":["private-task"]}
+            if batch:
+                expected.update(max_rounds=3,interval_ms=100)
+            self.assertEqual(json.loads(request.content),expected)
+            self.assertEqual(str(request.url),"https://127.0.0.1:8777/v1/projects/project/execution/"+
+                ("claim-batch" if batch else "claim-next"))
             return await handler(request)
         return patch("platform_core.native_task_claim_poller.httpx.AsyncClient",
             side_effect=lambda **kw:_CLIENT(transport=httpx.MockTransport(call),**kw))
@@ -179,6 +192,125 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
                    dict(review_pin=TaskPollReviewPin("0"*64,"a"*64)),dict(journal=None)):
             with self.subTest(kw=kw),self.assertRaises(ValueError):
                 self.supervisor(**kw)
+
+    async def test_guarded_idle_then_claim_records_exact_rounds(self):
+        async def observed(request):
+            record=self.journal.snapshot()["runs"][0]
+            self.assertEqual(record["state"],"started")
+            self.assertEqual(record["scope_digest"],self.guarded_pin().digest)
+            return httpx.Response(200,json=(dict(_IDLE,state="poll_limit",rounds=3)
+                if self.calls==1 else dict(_CLAIM,rounds=2)))
+        supervisor=self.guarded()
+        with self.transport(observed,batch=True):
+            result=await supervisor.run("private-token")
+            self.assertEqual(result["claim"],_CLAIM["claim"])
+            self.assertEqual(result["rounds"],5)
+            with self.assertRaises(TaskClaimPollError):
+                await self.guarded().run("private-token")
+        self.assertEqual(self.calls,2)
+        rows=self.journal.snapshot()["runs"]
+        self.assertEqual([(r["state"],r["rounds"]) for r in rows],[("claim_acquired",2),("poll_limit",3)])
+        self.assertNotIn("private-claim",str(rows))
+        self.assertEqual(self.journal.snapshot()["pending_review"],1)
+
+    async def test_guarded_invalid_responses_stop_and_record_upper_bound(self):
+        idle=dict(_IDLE,state="poll_limit",rounds=3)
+        invalid=[dict(idle,rounds=2),dict(idle,rounds=True),dict(idle,rounds=4),
+            dict(idle,state="idle"),dict(idle,claim=_CLAIM["claim"]),dict(idle,dispatch_enabled=0),
+            dict(idle,extra=False),dict(_CLAIM,rounds=0),dict(_CLAIM,rounds=1.0),
+            dict(_CLAIM,rounds=1,claim=dict(_CLAIM["claim"],task_id="outside")),
+            {"state":"poll_limit","claim":None,"dispatch_enabled":False}]
+        for index,value in enumerate(invalid):
+            journal=NativeTaskClaimJournal.initialize(self.file(f"invalid-{index}.sqlite",""))
+            journal.upgrade()
+            async def malformed(request):
+                return httpx.Response(200,json=value)
+            with self.subTest(value=value),self.transport(malformed,batch=True):
+                sup=self.guarded(journal=journal)
+                with self.assertRaises(TaskClaimPollError):
+                    await sup.run("private-token")
+                row=journal.snapshot()["runs"][0]
+                self.assertEqual((row["state"],row["rounds"]),("inspection_required",3))
+                self.assertEqual(journal.snapshot()["pending_review"],1)
+                self.assertEqual(sup.status()["batches_started"],1)
+        self.assertEqual(self.calls,len(invalid))
+
+    async def test_guarded_contention_loss_cancellation_and_no_fallback(self):
+        for index,code in enumerate((409,404,None)):
+            journal=NativeTaskClaimJournal.initialize(self.file(f"lost-{index}.sqlite",""))
+            journal.upgrade()
+            async def failed(request):
+                if code is None:
+                    raise httpx.ReadTimeout("uncertain response",request=request)
+                return httpx.Response(code,json={})
+            with self.transport(failed,batch=True),self.assertRaises(TaskClaimPollError):
+                await self.guarded(journal=journal).run("private-token")
+            self.assertEqual(journal.snapshot()["runs"][0]["rounds"],3)
+            self.assertEqual(journal.snapshot()["pending_review"],1)
+        entered=asyncio.Event()
+        async def pending(request):
+            entered.set()
+            await asyncio.Event().wait()
+        with self.transport(pending,batch=True):
+            task=asyncio.create_task(self.guarded().run("private-token"))
+            await asyncio.wait_for(entered.wait(),timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(self.journal.snapshot()["runs"][0]["state"],"inspection_required")
+        self.assertEqual(self.journal.snapshot()["runs"][0]["rounds"],3)
+        self.assertEqual(self.calls,4)
+
+    async def test_guarded_cooperative_stop_preserves_claim_and_prevents_next_batch(self):
+        stop=asyncio.Event()
+        async def claim(request):
+            stop.set()
+            return httpx.Response(200,json=dict(_CLAIM,rounds=1))
+        with self.transport(claim,batch=True):
+            result=await self.guarded().run("private-token",stop=stop)
+        self.assertEqual(result["state"],"claim_acquired")
+        self.assertEqual(result["rounds"],1)
+        self.assertEqual(self.calls,1)
+        journal=NativeTaskClaimJournal.initialize(self.file("guarded-stop.sqlite",""))
+        journal.upgrade()
+        stop.clear()
+        async def idle(request):
+            stop.set()
+            return httpx.Response(200,json=dict(_IDLE,state="poll_limit",rounds=3))
+        with self.transport(idle,batch=True):
+            result=await self.guarded(journal=journal).run("private-token",stop=stop)
+        self.assertEqual(result["state"],"stopped")
+        self.assertEqual(result["rounds"],3)
+        self.assertEqual(journal.snapshot()["pending_review"],0)
+        self.assertEqual(self.calls,2)
+
+    def test_guarded_config_requires_mode_specific_pin_and_exact_limits(self):
+        for kw in (dict(review_pin=self.pin),dict(max_rounds=4,review_pin=self.guarded_pin(4)),
+                   dict(interval_seconds=0.1001,review_pin=self.guarded_pin(interval=0.1001)),
+                   dict(interval_seconds=1.001,review_pin=self.guarded_pin(interval=1.001)),
+                   dict(server_guarded_batch=1),dict(server_guarded_batch=False)):
+            with self.subTest(kw=kw),self.assertRaises(ValueError):
+                self.guarded(**kw)
+
+    async def test_guarded_v2_launcher_and_strict_version_contract(self):
+        obj=self.config()
+        pin=self.guarded_pin()
+        obj.update(version=2,server_guarded_batch=True,max_rounds=3,
+            review_pin={"poll_digest":pin.poll_digest,"digest":pin.digest})
+        cfg=load_config(self.file("guarded.json",json.dumps(obj)))
+        self.assertTrue(cfg.server_guarded_batch)
+        for bad in (dict(obj,version=1),dict(obj,server_guarded_batch=1),
+                    {k:v for k,v in obj.items() if k!="server_guarded_batch"}):
+            with self.assertRaises(ValueError):
+                load_config(self.file("invalid.json",json.dumps(bad)))
+        async def idle(request):
+            return httpx.Response(200,json=dict(_IDLE,state="poll_limit",rounds=3))
+        with patch.object(ssl.SSLContext,"load_verify_locations"),patch.object(ssl.SSLContext,"load_cert_chain"),self.transport(idle,batch=True):
+            self.assertTrue(check(cfg)["startup_gate_clear"])
+            self.assertEqual(self.calls,0)
+            result=await serve(cfg)
+        self.assertEqual((result["state"],result["rounds"]),("batch_limit",6))
+        self.assertEqual(self.calls,2)
 
     def config(self):
         obj=dict(version=1,port=8777,project="project",task_ids=["private-task"],max_rounds=1,
