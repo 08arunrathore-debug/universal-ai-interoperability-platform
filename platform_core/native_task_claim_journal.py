@@ -49,9 +49,11 @@ class NativeTaskClaimJournal:
 
     A cooperative exclusive lock spans each polling run; an unfinished or
     attention-required run blocks every subsequent use until explicitly reviewed.
-    Scope fingerprints bind the poll route. In guarded-batch mode an
+    Scope fingerprints bind the poll route. In guarded-batch or guarded-run mode an
     inspection-required round count is a conservative upper bound when no
     validated response was observed; it is never native execution evidence.
+    For a supervised request the record limit is the full rounds-times-batches
+    bound, with one start and one terminal observation per HTTP request.
     """
     def __init__(self,path):
         if not Path(path).is_absolute():

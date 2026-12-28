@@ -12,7 +12,8 @@ from .native_task_claim_journal import NativeTaskClaimJournal, _hex, _REVIEWABLE
 from .postgres_api import _HumanDatabase
 from .postgres_authorization import authorize_project
 from .postgres_execution_admission import (MAX_CLAIM_COHORT, MAX_CLAIM_BATCH_ROUNDS,
-    MAX_CLAIM_BATCH_INTERVAL_MS, _TASK, project_claim_pending)
+    MAX_CLAIM_BATCH_INTERVAL_MS, MAX_CLAIM_SUPERVISION_BATCHES,
+    MAX_CLAIM_SUPERVISION_COOLDOWN_MS, _TASK, project_claim_pending)
 from .postgres_execution_attempts import PostgresExecutionAttempts, _claim, _clock
 from .postgres_knowledge_authorization import _subject
 
@@ -36,8 +37,23 @@ def guarded_batch_interval_ms(rounds,interval):
     return millis
 
 
-def task_poll_url(port,project,server_guarded_batch):
-    route="claim-batch" if server_guarded_batch else "claim-next"
+def guarded_run_cooldown_ms(batches,cooldown):
+    if (type(batches) is not int or not 1<=batches<=MAX_CLAIM_SUPERVISION_BATCHES
+            or type(cooldown) not in (int,float) or not 0.1<=cooldown<=MAX_CLAIM_SUPERVISION_COOLDOWN_MS/1000):
+        raise ValueError("bounded guarded supervision configuration required")
+    millis=round(cooldown*1000)
+    if cooldown!=millis/1000:
+        raise ValueError("exact millisecond cooldown required")
+    return millis
+
+
+def supervised_poll_scope_digest(url,ids,rounds,interval,batches,cooldown):
+    return _digest(["native-task-poll-supervised-v1",url,ids,rounds,
+        guarded_batch_interval_ms(rounds,interval),batches,guarded_run_cooldown_ms(batches,cooldown)])
+
+
+def task_poll_url(port,project,server_guarded_batch,server_guarded_run=False):
+    route="claim-supervised" if server_guarded_run else "claim-batch" if server_guarded_batch else "claim-next"
     return f"https://127.0.0.1:{port}/v1/projects/{project}/execution/{route}"
 
 
@@ -63,6 +79,9 @@ class TaskPollReviewScope:
     max_rounds: int
     interval_seconds: float
     server_guarded_batch: bool=False
+    server_guarded_run: bool=False
+    max_batches: int|None=None
+    batch_interval_seconds: float|None=None
 
     def __post_init__(self):
         if (type(self.deployment) is not NativeDeployment or set(self.deployment.databases)!={"attempt"}
@@ -71,10 +90,14 @@ class TaskPollReviewScope:
                 or type(self.task_ids) is not tuple or not 1<=len(self.task_ids)<=MAX_CLAIM_COHORT
                 or type(self.max_rounds) is not int or not 1<=self.max_rounds<=60
                 or type(self.interval_seconds) not in (int,float) or not 0.1<=self.interval_seconds<=60
-                or type(self.server_guarded_batch) is not bool):
+                or type(self.server_guarded_batch) is not bool or type(self.server_guarded_run) is not bool
+                or (self.server_guarded_run and self.server_guarded_batch)
+                or (not self.server_guarded_run and (self.max_batches is not None or self.batch_interval_seconds is not None))):
             raise ValueError("explicit restricted review deployment and native poll scope required")
-        if self.server_guarded_batch:
+        if self.server_guarded_batch or self.server_guarded_run:
             guarded_batch_interval_ms(self.max_rounds,self.interval_seconds)
+        if self.server_guarded_run:
+            guarded_run_cooldown_ms(self.max_batches,self.batch_interval_seconds)
         for value in (self.worker.tenant_id,self.worker.user_id,*self.task_ids):
             _identifier(value,"review scope identifier")
         if len(set(self.task_ids))!=len(self.task_ids):
@@ -82,8 +105,11 @@ class TaskPollReviewScope:
 
     @property
     def poll_digest(self):
-        return poll_scope_digest(task_poll_url(self.port,self.project,self.server_guarded_batch),
-                                 self.task_ids,self.max_rounds,self.interval_seconds)
+        url=task_poll_url(self.port,self.project,self.server_guarded_batch,self.server_guarded_run)
+        if self.server_guarded_run:
+            return supervised_poll_scope_digest(url,self.task_ids,self.max_rounds,self.interval_seconds,
+                self.max_batches,self.batch_interval_seconds)
+        return poll_scope_digest(url,self.task_ids,self.max_rounds,self.interval_seconds)
 
     @property
     def digest(self):
@@ -108,6 +134,8 @@ def _validate(scope,journal,reviewer):
 
 
 def _observe(scope,reviewer,record):
+    if scope.server_guarded_run and record["max_rounds"]!=scope.max_rounds*scope.max_batches:
+        raise RuntimeError("journal limit does not match supervised scope")
     deployment=scope.deployment
     deployment.verify_runtime()
     store=PostgresExecutionAttempts(_HumanDatabase(deployment.runtime_database("attempt"),reviewer))
@@ -151,7 +179,7 @@ def _observe(scope,reviewer,record):
         project_claim_pending=pending,comparison="assigned_claim_observed" if observed_claims else "assigned_claim_not_observed",
         authority="current_native_records_not_run_attribution",operator_review_required=True,dispatch_enabled=False,
         acknowledgement_performed=False)
-    if scope.server_guarded_batch:
+    if scope.server_guarded_batch or scope.server_guarded_run:
         # A journal is a local observation, not server-side attribution.
         # An uncertain response cannot establish the actual executed count.
         report.update(journal_rounds=record["rounds"],journal_rounds_authority=(

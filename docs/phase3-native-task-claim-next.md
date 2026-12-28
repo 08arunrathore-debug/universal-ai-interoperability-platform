@@ -495,7 +495,43 @@ between distinct transactions, with unchanged native records and
 subsequent release. TLS acceptance covers strict bounds, workload-only
 visibility, contention, idle completion and acquisition. No persistent
 lease, new grant, migration, automatic dispatch or retry is introduced.
-The current journal-backed supervisor still calls the single-batch
-route; client integration of this distinct multi-batch endpoint and
-mode-bound review pins is the next step. Durable leases, indefinite
-operation and production activation remain outstanding.
+## Evidence-pinned cross-batch client
+
+The journal-backed supervisor can explicitly select
+`server_guarded_run=True` (mutually exclusive with
+`server_guarded_batch=True`). The trusted `TaskPollReviewScope` must
+bind this mode, the same cohort, port, round limit and interval and
+the exact `max_batches` and `batch_interval_seconds`. Both intervals
+must be exactly representable in integer milliseconds within the
+server's bounds; the full round limit is at most nine. The new scope
+fingerprint includes the supervised endpoint, both limits and both
+intervals, so legacy and single-batch pins cannot access its review.
+
+Use the original private configuration fields with `"version": 3`
+and the required boolean `"server_guarded_run": true`, instead of
+the version-2 single-batch flag. Set compatible max_batches and
+batch_interval_seconds and regenerate the trusted review pin.
+Versions 1 and 2 remain unchanged. Check remains network-free.
+
+One durable journal start covers the entire multi-batch HTTP request.
+The journal records a total round bound (rounds per batch times
+batches); a fully validated idle limit is recorded as poll_limit and
+a claim as claim_acquired. Returned batch and round counts must agree
+mathematically, and an idle limit must equal the entire requested
+bound. The existing v2 journal schema and native receipt review remain
+in use, with an extra review check that the record's bound matches the
+pinned run. A lost, invalid or denied response leaves inspection_required:
+the supervisor's rounds and batches_started are conservative upper
+bounds, not proof of execution, while batches_finished is zero.
+A missing or interrupted terminal write leaves a pending record. No
+additional request, fallback or automatic replay is permitted. A
+cooperative stop preserves the bounded in-flight response; cancellation
+requires review. The guard covers the entire server run and releases
+after the response; it is not a durable process lease.
+
+Mock tests cover exact routing/payload, pin separation, count consistency,
+one durable record per request, pending restart gates and cancellation.
+Required live TLS acceptance covers the v3 launcher, native contention,
+wrong-mode review rejection, idle completion, claims and evidence receipts.
+Durable distributed leases, indefinite operation and production activation
+remain outstanding.
