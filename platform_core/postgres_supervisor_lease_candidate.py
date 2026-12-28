@@ -107,6 +107,25 @@ def _append(conn,key,row,state,actor,now,expires,token):
     return generation
 
 
+def require_claim_lease(conn,principal,project,fence,*,advance=False):
+    """Trusted claim transaction only; caller holds the shared supervision key.
+
+    The append at the next generation is essential: a serializable snapshot
+    may predate a completed renewal even after obtaining the advisory lock.
+    The shared primary key forces a stale writer to conflict, rolling back
+    the lease event, claim, outbox and audit together.
+    """
+    key=PostgresSupervisorLeaseCandidate._worker(conn,principal,project)
+    row=_latest(conn,key)
+    now=_now(conn,row)
+    PostgresSupervisorLeaseCandidate._match(row,fence,now)
+    if advance:
+        token=uuid4().hex
+        generation=_append(conn,key,row,"renewed",principal.user_id,now,now+LEASE_SECONDS,token)
+        return SupervisorLeaseFence(generation,token)
+
+
+
 class PostgresSupervisorLeaseCandidate:
     """Append-only lifecycle using fresh serializable transactions and the common lock."""
 

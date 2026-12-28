@@ -967,6 +967,84 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             with test.assertRaises(RecoveryVerificationError):
                 verify_lease_manifest(database,manifest,key=manifest_key,writers_fenced=True)
             test.assertEqual(snapshot(),pair_final)
+
+            # Real stale serializable snapshot: pause a direct claim after
+            # normal authorization/binding reads, before its supervision lock.
+            # Renew on an independent connection. The old transaction may
+            # still see generation 1; the append must collide with generation 2.
+            lease_project="lease-claim-write-race"
+            lease_key=(tenant,lease_project)
+            with database.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",lease_key)
+                for actor in (writer,reviewer,worker):
+                    conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
+                        (*lease_key,actor.user_id))
+            admin.provision_model(*lease_key,"model",LocalModelTarget("fixture:tag","a"*64,64))
+            admin.provision_agent(*lease_key,"agent","model",["text.generate"])
+            ExecutionBudgetAdmin(database).provision(*lease_key,64)
+            direct_task=intents.submit(writer,lease_project,"agent","Lease claim fixture","lease-direct",
+                ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+            direct_id=direct_task["task_id"]
+            intents.decide(reviewer,lease_project,direct_id,True,expected_revision=1,binding=direct_task["binding"])
+            direct_service=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True)
+            preview=direct_service.preview(reviewer,lease_project,direct_id,worker.user_id)
+            admitted=direct_service.approve(reviewer,lease_project,direct_id,worker.user_id,
+                binding=preview["binding"],consent=True)
+            initial=candidate().acquire(worker,lease_project)
+            def lease_service(f):
+                return PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True,
+                    isolated_lease_fence=f)
+            stale=lease_service(initial)
+            read,proceed=Event(),Event()
+            actual_ready=stale._claim_ready
+            def pause_ready(*args,**kwargs):
+                result=actual_ready(*args,**kwargs)
+                read.set()
+                if not proceed.wait(15):
+                    raise RuntimeError("lease fixture snapshot wait expired")
+                return result
+            before_claim=snapshot(lease_key)
+            with patch.object(stale,"_claim_ready",side_effect=pause_ready):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future=pool.submit(stale.claim,worker,lease_project,direct_id,binding=admitted["binding"])
+                    try:
+                        test.assertTrue(read.wait(10))
+                        latest=candidate().renew(worker,lease_project,initial)
+                    finally:
+                        proceed.set()
+                    with test.assertRaises(Conflict):
+                        future.result(timeout=20)
+            test.assertEqual(snapshot(lease_key),before_claim)
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],2)
+            claimed=lease_service(latest).claim_next(worker,lease_project,[direct_id])["claim"]
+            rotated=claimed["private_lease_fence"]
+            test.assertEqual(rotated.generation,3)
+            test.assertFalse(claimed["dispatch_enabled"])
+            quarantine(direct_id,claimed["claim_id"],scope=lease_project)
+            workflow_task=intents.submit(writer,lease_project,"agent","Lease workflow fixture","lease-workflow",
+                ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+            workflow_id=workflow_task["task_id"]
+            intents.decide(reviewer,lease_project,workflow_id,True,expected_revision=1,binding=workflow_task["binding"])
+            graph=registry.create(writer,lease_project,{workflow_id:[]},request_key="lease-workflow-graph")
+            plain=scheduler()
+            preview=plain.preview(reviewer,lease_project,graph["workflow_id"],worker.user_id,
+                expected_digest=graph["content_hash"])
+            admitted=plain.approve(reviewer,lease_project,graph["workflow_id"],worker.user_id,
+                expected_digest=graph["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+            guarded=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"],
+                require_project_claim_fence=True,isolated_lease_fence=rotated)
+            result=guarded.worker_step(worker,lease_project,graph["workflow_id"],expected_digest=graph["content_hash"])
+            test.assertEqual(result["state"],"claim_acquired")
+            test.assertEqual(result["private_lease_fence"].generation,4)
+            test.assertFalse(result["dispatch_enabled"])
+            quarantine(workflow_id,result["claim"]["claim_id"],scope=lease_project)
+            candidate().release(worker,lease_project,result["private_lease_fence"])
+            lease_final=snapshot(lease_key)
+            for name in ("attempts","consents","leases","receipts"):
+                test.assertEqual(lease_final[name],[])
+            test.assertEqual(len(lease_final["admissions"]),2)
+            test.assertEqual(len(lease_final["claims"]),2)
+            capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
         finally:
             with database.transaction() as conn:
                 conn.execute(f"DROP TABLE {candidate_table}")

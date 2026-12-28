@@ -39,7 +39,7 @@ class PinnedClaimFenceConflict(Conflict):
 class PostgresWorkflowScheduler:
     """Select and reserve one ready task, then claim via the native task fence."""
 
-    def __init__(self, database, *, outbox_database=None, require_project_claim_fence=False):
+    def __init__(self, database, *, outbox_database=None, require_project_claim_fence=False, isolated_lease_fence=None):
         if type(require_project_claim_fence) is not bool:
             raise ValueError("explicit project claim fence flag required")
         if outbox_database is not None and (
@@ -50,7 +50,10 @@ class PostgresWorkflowScheduler:
             raise ValueError("separate native execution and outbox roles required")
         self._outbox = None if outbox_database is None else PostgresExecutionOutbox(outbox_database)
         self._require_project_claim_fence = require_project_claim_fence
-        self._admission = PostgresExecutionAdmission(database)
+        self._lease_fence=isolated_lease_fence
+        self._admission = PostgresExecutionAdmission(database,
+            require_project_claim_fence=require_project_claim_fence if isolated_lease_fence is not None else False,
+            isolated_lease_fence=isolated_lease_fence)
         self._tx = PostgresContextStore(database)._transaction
 
     @contextmanager
@@ -60,6 +63,8 @@ class PostgresWorkflowScheduler:
         Current graph authorization precedes acquisition. The guard is not
         a claim token: every actual worker step uses fresh native transactions.
         """
+        if self._lease_fence is not None:
+            raise ValueError("isolated lease uses fresh claim transactions, not a separate connection guard")
         if not self._require_project_claim_fence or self._outbox is None:
             raise ValueError("guarded native workflow scheduler required")
         if type(pins) is not tuple or not pins:
@@ -240,6 +245,10 @@ class PostgresWorkflowScheduler:
             # Keep pending_claim an observation; the final write still rechecks.
             if claim_poll:
                 self._check_project_claim_fence(conn,worker,project)
+                if self._lease_fence is not None:
+                    from .postgres_supervisor_lease_candidate import require_claim_lease
+                    _acquire_project_supervision_lock(conn,worker,project)
+                    require_claim_lease(conn,worker,project,self._lease_fence)
             key=(worker.tenant_id,project)
             candidate=None
             for node in graph["tasks"]:
@@ -341,6 +350,9 @@ class PostgresWorkflowScheduler:
         if acquired["claim"] is None:
             return dict(result,state="idle",claim=None)
         claim=acquired["claim"]
-        return dict(result,state="claim_acquired",claim=dict(task_id=claim["task_id"],
+        result=dict(result,state="claim_acquired",claim=dict(task_id=claim["task_id"],
             claim_id=claim["claim_id"],task_status="claimed",event_id=acquired["event"]["event_id"]))
+        if self._lease_fence is not None:
+            result["private_lease_fence"]=claim["private_lease_fence"]
+        return result
 
