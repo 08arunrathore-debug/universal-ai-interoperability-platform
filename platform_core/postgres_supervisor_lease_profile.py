@@ -39,7 +39,7 @@ class _LeaseRole(ExecutionAdmissionRuntimeRole):
         raise RuntimeRoleError("lease candidate is not a listener profile")
 
 
-def _offline(conn):
+def _offline(conn, *, held=False):
     if SchemaMigrator._ledger(conn) != 18:
         raise RecoveryVerificationError("isolated lease requires exact v18 base")
     identity = conn.execute("SELECT session_user,current_user").fetchone()
@@ -51,7 +51,10 @@ def _offline(conn):
     if owner != (True,):
         raise RecoveryVerificationError("database owner required")
     for schema in _SIDECARS:
-        if conn.execute("SELECT pg_catalog.to_regnamespace(%s)", (schema,)).fetchone() != (None,):
+        if held and schema == "uai_recovery_hold":
+            from .postgres_fence_backup import _verify_hold
+            _verify_hold(conn)
+        elif conn.execute("SELECT pg_catalog.to_regnamespace(%s)", (schema,)).fetchone() != (None,):
             raise RecoveryVerificationError("lease candidate refuses recovery or billing sidecars")
     if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
                     ("recovery.quarantined",)).fetchone():
@@ -183,27 +186,32 @@ def capture_lease_manifest(database, *, key, writers_fenced=False, max_rows=1000
     if type(key) is not bytes or len(key) != 32 or type(max_rows) is not int or not 1 <= max_rows <= 1000000:
         raise ValueError("private key and bounded row limit required")
     with database.transaction(read_only=True) as conn:
-        _offline(conn)
-        _inventory(conn, True)
-        conn.execute("SET LOCAL row_security = off")
-        rows = conn.execute("SELECT tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at FROM "
-            +_TABLE+" ORDER BY tenant_id,project_id,worker,generation LIMIT %s", (max_rows+1,)).fetchall()
-        if len(rows) > max_rows:
-            raise RecoveryVerificationError("lease history row limit exceeded")
-        _validate_history(rows)
-        # Bind the physical candidate shape as well as every logical row.
-        columns = conn.execute("""SELECT a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),
-            a.attnotnull, a.attgenerated, a.attidentity
-            FROM pg_catalog.pg_attribute a WHERE a.attrelid=%s::regclass
-            AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum""", (_TABLE,)).fetchall()
-        constraints = conn.execute("""SELECT conname,pg_catalog.pg_get_constraintdef(oid),
-            convalidated FROM pg_catalog.pg_constraint WHERE conrelid=%s::regclass
-            ORDER BY conname""", (_TABLE,)).fetchall()
-        logical = _capture_rows(conn, 18, key, max_rows, _TABLES)
-        digest = hmac.new(key, b"uai-supervisor-lease-rehearsal-v1\0", hashlib.sha256)
-        digest.update(json.dumps([CANDIDATE.digest, logical.digest, columns, constraints],
-                                 separators=(",", ":"), ensure_ascii=True).encode("ascii"))
-        return LeaseRehearsalManifest(CANDIDATE.digest, logical.server_major, digest.hexdigest())
+        return _capture_lease_connection(conn, key, max_rows)
+
+
+def _capture_lease_connection(conn, key, max_rows, *, held=False):
+    """Private snapshot primitive for independently verified held restores."""
+    _offline(conn, held=held)
+    _inventory(conn, True)
+    conn.execute("SET LOCAL row_security = off")
+    rows = conn.execute("SELECT tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at FROM "
+        +_TABLE+" ORDER BY tenant_id,project_id,worker,generation LIMIT %s", (max_rows+1,)).fetchall()
+    if len(rows) > max_rows:
+        raise RecoveryVerificationError("lease history row limit exceeded")
+    _validate_history(rows)
+    # Bind the physical candidate shape as well as every logical row.
+    columns = conn.execute("""SELECT a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),
+        a.attnotnull, a.attgenerated, a.attidentity
+        FROM pg_catalog.pg_attribute a WHERE a.attrelid=%s::regclass
+        AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum""", (_TABLE,)).fetchall()
+    constraints = conn.execute("""SELECT conname,pg_catalog.pg_get_constraintdef(oid),
+        convalidated FROM pg_catalog.pg_constraint WHERE conrelid=%s::regclass
+        ORDER BY conname""", (_TABLE,)).fetchall()
+    logical = _capture_rows(conn, 18, key, max_rows, _TABLES)
+    digest = hmac.new(key, b"uai-supervisor-lease-rehearsal-v1\0", hashlib.sha256)
+    digest.update(json.dumps([CANDIDATE.digest, logical.digest, columns, constraints],
+                             separators=(",", ":"), ensure_ascii=True).encode("ascii"))
+    return LeaseRehearsalManifest(CANDIDATE.digest, logical.server_major, digest.hexdigest())
 
 
 def verify_lease_manifest(database, manifest, *, key, writers_fenced=False, max_rows=100000):
