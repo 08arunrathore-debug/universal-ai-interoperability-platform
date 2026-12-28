@@ -871,14 +871,23 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         # Neither the supported migration chain nor live role inventory changes.
         from platform_core.postgres_supervisor_lease_candidate import (
             CANDIDATE, PostgresSupervisorLeaseCandidate, SupervisorLeaseFence)
+        from platform_core.postgres_supervisor_lease_profile import (
+            install_lease_rehearsal, verify_lease_role, capture_lease_manifest, verify_lease_manifest)
+        from platform_core.postgres_recovery_verification import (
+            RecoveryVerificationError, capture_manifest)
+        from platform_core.postgres_runtime_role import RuntimeRoleError
         candidate_table="uai_persistence.supervisor_lease_events"
         expired_worker=Principal(tenant,"lease-expired-worker")
         role=roles["execution"].target.role
         test.assertRegex(role,r"^[a-zA-Z_][a-zA-Z_0-9]*$")
+        installed=install_lease_rehearsal(database,role,expected_digest=CANDIDATE.digest,
+            isolated=True,writers_fenced=True)
+        test.assertFalse(installed["activation_enabled"])
+        test.assertTrue(verify_lease_role(roles["execution"])["verified"])
+        with test.assertRaises(RecoveryVerificationError):
+            install_lease_rehearsal(database,role,expected_digest=CANDIDATE.digest,
+                isolated=True,writers_fenced=True)
         with database.transaction() as conn:
-            for statement in CANDIDATE.statements:
-                conn.execute(statement)
-            conn.execute(f'GRANT SELECT, INSERT ON {candidate_table} TO "{role}"')
             conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
                 (*key,expired_worker.user_id))
             conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,'service')",
@@ -894,6 +903,21 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
         try:
             def candidate():
                 return PostgresSupervisorLeaseCandidate(roles["execution"],isolated_candidate=True)
+            manifest_key=b"l"*32
+            with test.assertRaises(RecoveryVerificationError):
+                capture_manifest(database,expected_version=18,key=manifest_key)
+            with test.assertRaises(RecoveryVerificationError):
+                capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
+            # Column-level excess privilege is rejected by the candidate role.
+            with database.transaction() as conn:
+                conn.execute(f'GRANT UPDATE (token) ON {candidate_table} TO "{role}"')
+            try:
+                with test.assertRaises(RuntimeRoleError):
+                    verify_lease_role(roles["execution"])
+            finally:
+                with database.transaction() as conn:
+                    conn.execute(f'REVOKE UPDATE (token) ON {candidate_table} FROM "{role}"')
+            test.assertTrue(verify_lease_role(roles["execution"])["verified"])
             with roles["execution"].transaction(read_only=True) as conn:
                 test.assertEqual(conn.execute(
                     "SELECT has_table_privilege(current_user,%s,'UPDATE'), "
@@ -933,6 +957,15 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             candidate().release(expired_worker,project,next_fence)
             with database.transaction(read_only=True) as conn:
                 test.assertEqual(conn.execute(f"SELECT count(*) FROM {candidate_table}").fetchone(),(7,))
+            test.assertEqual(snapshot(),pair_final)
+            manifest=capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
+            test.assertEqual(verify_lease_manifest(database,manifest,key=manifest_key,
+                writers_fenced=True),manifest)
+            # A different complete history cannot pass the original manifest.
+            later=candidate().acquire(worker,project)
+            candidate().release(worker,project,later)
+            with test.assertRaises(RecoveryVerificationError):
+                verify_lease_manifest(database,manifest,key=manifest_key,writers_fenced=True)
             test.assertEqual(snapshot(),pair_final)
         finally:
             with database.transaction() as conn:

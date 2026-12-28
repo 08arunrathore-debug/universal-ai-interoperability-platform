@@ -572,3 +572,41 @@ bind every relevant native claim path to the current lease inside its
 write transaction, and verify expiry, restart and cross-process failure
 behavior under the final integrated profile. Indefinite operation and
 automatic dispatch remain disabled.
+
+## Isolated supervisor lease deployment and recovery rehearsal
+
+The operator-only `postgres_supervisor_lease_profile` installs the
+candidate on a disposable, exact v18 baseline with explicit isolated
+and writer-fenced flags and the pinned candidate DDL digest. It uses
+one owner transaction under the migration lock, verifies the existing
+execution role and relation inventory, creates the table, removes PUBLIC
+access and grants only SELECT/INSERT to that existing role. Excess
+effective privileges, column grants, third-party grants, unexpected
+relations, recovery/billing sidecars, quarantine and repeat installation
+fail closed. The ordinary migration ledger stays at v18; no new
+listener profile or production migration is enabled. The candidate's
+v20 label is not a supported schema revision or billing migration.
+
+The separate read-only restricted-role inspection confirms the entire
+execution inventory plus the candidate table without ledger access.
+Its private profile cannot grant privileges or start a native listener.
+
+With writers independently fenced, an owner can capture a distinct
+`LeaseRehearsalManifest`. It checks contiguous ordered history, exact
+lease transitions, rotating fences and monotonic timestamps, rejecting
+even expired unresolved leases. A keyed fingerprint binds the candidate
+DDL, column/constraint definitions, server major and every baseline
+and lease row. It never exports a plaintext fence. Verification against
+an independently restored offline snapshot detects changed history,
+schema evidence or rows, but does not release the restore or grant runtime
+access. Legacy v18 backup verification explicitly rejects the lease table
+rather than authenticating an incomplete inventory. No new archive format,
+physical dump/restore command or production recovery activation is provided.
+
+The disposable PostgreSQL gate exercises atomic setup, duplicate
+installation rejection, excessive column privileges, expiry recovery,
+legacy backup refusal and exact/mismatched logical checkpoint verification.
+Unit tests cover malformed histories, nonterminal scopes, exact manifest
+pins and prohibition of general grant/startup operations. Actual archive
+round-trip and recovery-release integration remain separate work, as do
+transaction-bound lease enforcement and indefinite operation.

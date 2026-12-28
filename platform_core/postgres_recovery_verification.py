@@ -73,6 +73,9 @@ def _capture_connection(conn, expected_version, key, max_rows):
             "SELECT pg_catalog.to_regclass(%s)", ("uai_persistence.execution_token_usage",)
     ).fetchone() != (None,):
         raise RecoveryVerificationError("unexpected token accounting relation")
+    if conn.execute("SELECT pg_catalog.to_regclass(%s)",
+            ("uai_persistence.supervisor_lease_events",)).fetchone() != (None,):
+        raise RecoveryVerificationError("isolated supervisor lease candidate requires separate recovery verification")
     return _capture_rows(conn, expected_version, key, max_rows, _tables(expected_version))
 
 
