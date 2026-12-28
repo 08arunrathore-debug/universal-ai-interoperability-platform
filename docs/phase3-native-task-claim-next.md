@@ -535,3 +535,40 @@ Required live TLS acceptance covers the v3 launcher, native contention,
 wrong-mode review rejection, idle completion, claims and evidence receipts.
 Durable distributed leases, indefinite operation and production activation
 remain outstanding.
+
+## Isolated durable supervisor lease candidate (v20)
+
+The candidate module `platform_core/postgres_supervisor_lease_candidate.py`
+defines an append-only PostgreSQL lease-event table scoped to tenant,
+project and service worker. Its DDL is deliberately **not** included in
+either supported migration chain. The API requires explicit isolated
+candidate opt-in and is not connected to a listener, CLI, workflow claim
+or production role inventory.
+
+A fresh serializable transaction and the existing project/worker
+supervision advisory lock protect each state change. Acquire and release
+require no unresolved native claim. Each successful transition increments a
+bounded generation; acquisition and renewal issue a new private random
+token, and renewal/release reject stale fences. The 30-second deadline is
+calculated from the database clock, not the caller. Clock rollback and
+malformed latest records fail closed. Expiry never enables takeover:
+a currently authorized independent human reviewer must explicitly consent
+to recovery against the exact observed generation, and native unresolved
+claims must already be reconciled. Inspection returns state, generation,
+deadline and pending-claim status without the token. Recovery does not
+acquire a new lease, authorize dispatch or replay work.
+
+SQL-shaped unit tests cover lifecycle, exact expiry, pending claims,
+revocation, scope and transaction failures. The disposable native
+PostgreSQL fixture temporarily creates the table, grants only SELECT and
+INSERT to the restricted execution role, exercises concurrent acquisition
+and recovery with independent connections, checks unchanged native
+evidence, and drops the table. No deployment grant is added.
+
+This is the storage/lifecycle candidate, not an end-to-end distributed
+execution fence. Existing native writers can still operate without it.
+Before activation, review the migration/role and backup/restore contract,
+bind every relevant native claim path to the current lease inside its
+write transaction, and verify expiry, restart and cross-process failure
+behavior under the final integrated profile. Indefinite operation and
+automatic dispatch remain disabled.
