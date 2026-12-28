@@ -1,7 +1,8 @@
 """SQL-shaped attempt tests; dedicated real PG smoke exercises native grants."""
 import unittest
 from datetime import datetime, timezone, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from threading import Event
 from platform_core.context_store import AccessDenied, Conflict, NotFound, IntegrityError, Principal
 from platform_core.content_policy import ContentRejected
 from platform_core.postgres_persistence import PersistenceError
@@ -212,6 +213,91 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(guarded.claim_next(self.w2,"p",[ident])["state"],"idle")
         self.f.poll_lock_results.clear()
         self.assertEqual(guarded.claim_next(self.w,"p",[ident])["claim"]["task_id"],ident)
+
+    def test_batch_bounds_authorization_and_contention(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        for rounds,interval in ((True,100),(0,100),(4,100),(1,99),(1,1001),(1,100.0)):
+            with self.assertRaises(ValueError):
+                guarded.claim_batch(self.w,"p",["missing"],max_rounds=rounds,interval_ms=interval)
+        with self.assertRaises(ValueError):
+            self.service.claim_batch(self.w,"p",["missing"],max_rounds=1,interval_ms=100)
+        with patch.object(guarded,"_claim_next") as step:
+            with self.assertRaises(AccessDenied):
+                guarded.claim_batch(self.r,"p",["missing"],max_rounds=1,interval_ms=100)
+            self.f.poll_lock_results[_supervision_lock_key(self.w,"p")]=(False,)
+            with self.assertRaises(ProjectSupervisorContention):
+                guarded.claim_batch(self.w,"p",["missing"],max_rounds=1,interval_ms=100)
+            step.assert_not_called()
+
+    def test_batch_idle_only_rounds_and_stop(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        idle=dict(state="idle",claim=None,dispatch_enabled=False)
+        claim=dict(state="claim_acquired",claim={"task_id":"one"},dispatch_enabled=False)
+        stop=Event()
+        with patch.object(stop,"wait",return_value=False) as pause, \
+                patch.object(guarded,"_claim_next",return_value=idle) as step:
+            result=guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100,stop=stop)
+            self.assertEqual(result,dict(state="poll_limit",claim=None,dispatch_enabled=False,rounds=3))
+            self.assertEqual(step.call_count,3)
+            self.assertEqual(pause.call_count,2)
+        with patch.object(stop,"wait",return_value=False) as pause, \
+                patch.object(guarded,"_claim_next",side_effect=[idle,claim]) as step:
+            self.assertEqual(guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100,stop=stop),
+                dict(claim,rounds=2))
+            self.assertEqual(step.call_count,2)
+            self.assertEqual(pause.call_count,1)
+        with patch.object(stop,"wait",side_effect=lambda _:stop.set()), \
+                patch.object(guarded,"_claim_next",return_value=idle) as step:
+            with self.assertRaises(Conflict):
+                guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100,stop=stop)
+            step.assert_called_once()
+        with patch.object(guarded,"_claim_next") as step:
+            with self.assertRaises(Conflict):
+                guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100,stop=stop)
+            step.assert_not_called()
+
+    def test_batch_deadline_stops_before_new_round(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        stop=Event()
+        clock=Mock(return_value=0)
+        with patch("platform_core.postgres_execution_admission.monotonic",clock), \
+                patch.object(stop,"wait",side_effect=lambda _:setattr(clock,"return_value",13)), \
+                patch.object(guarded,"_claim_next",return_value=dict(state="idle",claim=None,dispatch_enabled=False)) as step:
+            with self.assertRaises(Conflict):
+                guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100,stop=stop)
+            step.assert_called_once()
+
+    def test_batch_never_retries_guard_loss_or_write_failure(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        def lost(*args,**kwargs):
+            self.f.fail=("SELECT 1","08006")
+            return dict(state="idle",claim=None,dispatch_enabled=False)
+        with patch.object(guarded,"_claim_next",side_effect=lost) as step:
+            with self.assertRaises(ProjectSupervisorGuardLost):
+                guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100)
+            step.assert_called_once()
+        self.f.fail=None
+        with patch.object(guarded,"_claim_next",side_effect=Conflict("uncertain")) as step:
+            with self.assertRaises(Conflict):
+                guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100)
+            step.assert_called_once()
+
+    def test_batch_inner_write_keeps_per_claim_lock_and_checks_outer_guard(self):
+        self.finish(self.start())
+        ident=self.task("batch-write")
+        self.admit(ident)
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        self.f.poll_lock_results[_supervision_lock_key(self.w,"p")]=(False,)
+        probe=Mock(side_effect=[None,ProjectSupervisorGuardLost()])
+        with self.assertRaises(ProjectSupervisorGuardLost):
+            guarded._claim_next(self.w,"p",(ident,),supervision_check=probe)
+        self.assertEqual(self.f.db.execute("SELECT count(*) FROM uai_persistence.execution_claims").fetchone()[0],1)
+        probe=Mock()
+        self.f.calls.clear()
+        self.assertEqual(guarded._claim_next(self.w,"p",(ident,),supervision_check=probe)["claim"]["task_id"],ident)
+        self.assertEqual(probe.call_count,2)
+        self.assertEqual([args for sql,args in self.f.calls if "pg_try_advisory_xact_lock" in sql],
+            [(_project_poll_lock_key(self.w,"p"),)]*2)
 
     def test_legacy_direct_claim_does_not_take_project_lock(self):
         self.finish(self.start())
