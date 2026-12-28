@@ -21,7 +21,7 @@ from platform_core.recovery import RecoveryError
 def verify_lease_archive_roundtrip(test,database,dsn,tools,connect):
     test.assertEqual(database.target,PostgresTarget("uai_ci_test","uai_ci_owner"))
     test.assertEqual(os.environ.get("GITHUB_ACTIONS"),"true")
-    names=("uai_ci_lease_source","uai_ci_lease_held","uai_ci_lease_failed")
+    names=("uai_ci_lease_source","uai_ci_lease_held","uai_ci_lease_failed","uai_ci_lease_reference")
     with psycopg.connect(dsn,autocommit=True) as control:
         for name in names:
             control.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -29,12 +29,17 @@ def verify_lease_archive_roundtrip(test,database,dsn,tools,connect):
     def clone(name):
         return PostgresDatabase(PostgresTarget(name,database.target.role),
                                 lambda:connect(dsn,name))
-    source,target,failed=map(clone,names)
+    source,target,failed,reference=map(clone,names)
     SchemaMigrator(source).migrate(expected_version=0,execute=True)
+    SchemaMigrator(reference).migrate(expected_version=0,execute=True)
+    with reference.transaction() as conn:
+        for statement in CANDIDATE.statements:
+            conn.execute(statement)
     with source.transaction() as conn:
         for statement in CANDIDATE.statements:
             conn.execute(statement)
         conn.execute("INSERT INTO uai_persistence.projects VALUES ('lease-archive','project')")
+        conn.execute("INSERT INTO uai_persistence.memberships VALUES ('lease-archive','project','worker','writer')")
         conn.execute("""INSERT INTO uai_persistence.supervisor_lease_events
             VALUES ('lease-archive','project','worker',1,%s,'acquired','worker',100,130),
                    ('lease-archive','project','worker',2,%s,'recovered','reviewer',130,130)""",
@@ -92,4 +97,53 @@ def verify_lease_archive_roundtrip(test,database,dsn,tools,connect):
             test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_persistence')").fetchone(),(None,))
         with test.assertRaises(RecoveryError):
             restore_lease_archive(failed,sealed,key,tools=tools,isolated=True)
+        from platform_core.postgres_recovery_release import ReleaseEvidence, _verify_release_gate
+        from platform_core.postgres_supervisor_lease_release import (
+            release_lease_rehearsal, _LEASE_SCOPED)
+        evidence=ReleaseEvidence("operator","reviewer","a"*64,"b"*64,"c"*64)
+        with test.assertRaises(ValueError):
+            release_lease_rehearsal(target,reference,sealed,key,evidence,isolated=True)
+        # The independently migrated reference must be empty and exact.
+        with reference.transaction() as conn:
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('wrong','reference')")
+        with test.assertRaisesRegex(RecoveryError,"reference must be empty"):
+            release_lease_rehearsal(target,reference,sealed,key,evidence,isolated=True,consent=True)
+        with reference.transaction() as conn:
+            conn.execute("DELETE FROM uai_persistence.projects WHERE tenant_id='wrong'")
+        test.assertEqual(verify_held_lease_archive(target,sealed,key,isolated=True),report)
+        release=release_lease_rehearsal(target,reference,sealed,key,evidence,isolated=True,consent=True)
+        test.assertTrue(release["hold_removed"])
+        test.assertTrue(release["postcommit_verified"])
+        test.assertFalse(release["activation_allowed"])
+        test.assertFalse(release["runtime_grants_allowed"])
+        test.assertFalse(release["historical_projects_released"])
+        test.assertEqual(release["guarded_tables"],len(_LEASE_SCOPED))
+        test.assertEqual(release["memberships_removed"],1)
+        with target.transaction(read_only=True) as conn:
+            test.assertEqual(conn.execute("SELECT pg_catalog.to_regnamespace('uai_recovery_hold')").fetchone(),(None,))
+            test.assertEqual(conn.execute("SELECT generation,state FROM uai_persistence.supervisor_lease_events ORDER BY generation").fetchall(),
+                [(1,"acquired"),(2,"recovered")])
+            test.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.memberships").fetchone(),(0,))
+            test.assertEqual(conn.execute("SELECT manifest_digest FROM uai_recovery_fence.release_receipt").fetchone(),(release["receipt"],))
+            test.assertFalse(conn.execute("SELECT pg_catalog.has_database_privilege('uai_ci_execution',current_database(),'CONNECT')").fetchone()[0])
+            with test.assertRaises(RecoveryError):
+                _verify_release_gate(conn)
+        for statement in (
+            "UPDATE uai_persistence.supervisor_lease_events SET token=token",
+            "DELETE FROM uai_persistence.supervisor_lease_events",
+            "TRUNCATE uai_persistence.supervisor_lease_events",
+            "INSERT INTO uai_persistence.supervisor_lease_events VALUES ('lease-archive','project','worker',3,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','acquired','worker',140,170)",
+            "INSERT INTO uai_persistence.memberships VALUES ('lease-archive','project','worker','writer')"):
+            with test.assertRaisesRegex(psycopg.errors.RaiseException,"recovery fence forbids truncate|historical project permanently fenced"):
+                with target.transaction() as conn:
+                    conn.execute(statement)
+        with test.assertRaises(RuntimeRoleError):
+            ContextRuntimeRole(target,"uai_ci_context").configure(execute=True)
+        with test.assertRaises(RecoveryError):
+            release_lease_rehearsal(target,reference,sealed,key,evidence,isolated=True,consent=True)
+        with target.transaction() as conn:
+            # Fresh owner-only scope is distinct from all historical scope keys.
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('new','project')")
+        print("Native lease recovery release: independent reference, exact receipt, historical write barriers, no runtime grants verified")
+
     print("Native lease archive: real encrypted dump/restore, terminal history, hold, tamper and interrupted restore verified")

@@ -61,17 +61,24 @@ def _check_held_acl(conn):
             raise RecoveryError("held lease restore has unexpected platform privileges")
 
 
+def _schema_digest(conn,key):
+    schema={name:_schema_fingerprint(name,_bounded(conn,query)) for name,query in _SCHEMA.items()}
+    return hmac.new(key,json.dumps(schema,sort_keys=True,separators=(",",":")).encode("ascii"),
+                    hashlib.sha256).hexdigest()
+
+
+def _snapshot_connection(conn,key,max_rows,*,held=False):
+    major=conn.info.server_version//10000
+    _check_isolated_connection(conn,major,require_empty=False)
+    logical=_capture_lease_connection(conn,key,max_rows,held=held)
+    if held:
+        _check_held_acl(conn)
+    return LeaseArchiveCheckpoint(logical,_schema_digest(conn,key),_sequence_next(conn))
+
+
 def _snapshot(database,key,max_rows,*,held=False):
     with database.transaction(read_only=True) as conn:
-        major=conn.info.server_version//10000
-        _check_isolated_connection(conn,major,require_empty=False)
-        logical=_capture_lease_connection(conn,key,max_rows,held=held)
-        if held:
-            _check_held_acl(conn)
-        schema={name:_schema_fingerprint(name,_bounded(conn,query)) for name,query in _SCHEMA.items()}
-        digest=hmac.new(key,json.dumps(schema,sort_keys=True,separators=(",",":")).encode("ascii"),
-                        hashlib.sha256).hexdigest()
-        return LeaseArchiveCheckpoint(logical,digest,_sequence_next(conn))
+        return _snapshot_connection(conn,key,max_rows,held=held)
 
 
 def _metadata(source, checkpoint):
