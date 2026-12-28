@@ -117,6 +117,27 @@ class ReconciliationTests(AttemptFixture,unittest.TestCase):
         with self.assertRaises(AccessDenied):
             self.review(run)
 
+    def test_guarded_mode_is_bound_to_review_receipt(self):
+        guarded=replace(self.scope,server_guarded_batch=True)
+        self.assertNotEqual(guarded.poll_digest,self.scope.poll_digest)
+        self.assertNotEqual(guarded.digest,self.scope.digest)
+        run=self.record(guarded,state="inspection_required")
+        with self.assertRaises(RuntimeError):
+            self.review(run)
+        self.verify.assert_not_called()
+        report=self.review(run,guarded)
+        self.assertEqual(report["journal_rounds"],1)
+        self.assertEqual(report["journal_rounds_authority"],"upper_bound")
+        self.assertTrue(report["project_claim_pending"])
+        with self.assertRaises(RuntimeError):
+            self.ack(run,report,guarded)
+        self.finish(self.start())
+        self.ack(run,self.review(run,guarded),guarded)
+        self.assertEqual(self.journal.snapshot()["pending_review"],0)
+        for kw in (dict(max_rounds=4),dict(interval_seconds=0.1234),dict(server_guarded_batch=1)):
+            with self.assertRaises(ValueError):
+                replace(guarded,**kw)
+
     def test_missing_native_record_fails_closed(self):
         scope=replace(self.scope,task_ids=("missing",))
         run=self.record(scope)

@@ -418,7 +418,47 @@ Required real PostgreSQL acceptance verifies contention from direct claims,
 disjoint cohort polls and guarded workflow supervision during the batch's
 idle wait, release and genuine claim acquisition with unchanged dispatch
 state. The required TLS fixture exercises route visibility, identity,
-strict bounds, contention, idle and claim responses. The existing journaled
-client still issues individual claim-next requests; batch-mode client review
-pins, journal integration, cross-batch cooldown coordination, durable leases,
-indefinite operation and production activation remain follow-up work.
+strict bounds, contention, idle and claim responses.
+
+## Evidence-pinned guarded batch client
+
+The journaled poller and bounded task supervisor support explicit
+`server_guarded_batch=True`. Construct the independently trusted
+`TaskPollReviewScope` with the same flag, cohort, port and limits, then supply
+its pin to the poller/supervisor. This binds the exact batch endpoint into
+both scope digests; a legacy claim-next pin cannot authorize a batch client
+or reconcile a guarded run. Existing pins and configuration remain valid
+for the default claim-next mode. Guarded mode requires a v2 evidence journal,
+1–3 rounds and an interval of 0.100–1.000 seconds exactly representable in
+integer milliseconds. Each batch sends one bounded mTLS request with no
+fallback or retry on a missing endpoint, conflict or malformed response.
+
+The private launcher accepts its original strict version-1 configuration
+unchanged. To opt in, set `"version": 2`, add the required boolean
+`"server_guarded_batch": true`, select compatible limits and regenerate
+the independently pinned scope. Version 2 also accepts explicit false for
+legacy mode. Unknown fields and mismatched pins still fail closed; check
+remains network-free. No journal migration or new database privileges.
+
+A durable start precedes each HTTP batch. A wholly validated response
+records the exact reported round count (idle limit must equal the requested
+limit; a claim must be within the cohort and round bound). While an operation
+is uncertain, the count is the requested maximum, an upper bound rather than
+an observed number of completed server rounds; it never implies a claim
+or absence of one. Native review of a guarded record labels this distinction
+with `journal_rounds_authority`. A crash leaves a pending start; conflict,
+lost response, cancellation or journal failure requires evidence review.
+The supervisor starts another batch only after a durably recorded clean
+idle limit, and may not restart while any pending record remains. A signal
+requesting cooperative stop preserves an in-flight batch response and stops
+further client batches; that bounded request may perform remaining server
+rounds. Hard cancellation is uncertain and requires inspection.
+
+Mock HTTP tests exercise exact endpoint and payload, pin mismatch, strict
+response validation, upper-bound accounting, restart gating and launcher
+compatibility. The required real TLS fixture exercises guarded idle and
+claim batches, lock contention, wrong-mode review rejection and evidence
+receipt after current native observation. The database guard is released
+at the end of each server batch; cross-batch cooldown coordination,
+durable leases, indefinite operation and production activation remain
+outstanding.

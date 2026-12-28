@@ -47,7 +47,8 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
         for kw in (dict(port=True),dict(port=443),dict(project="../other"),dict(project="a/b"),
                    dict(task_ids=[]),dict(task_ids=["first","first"]),dict(task_ids=[True]),
                    dict(task_ids=[str(i) for i in range(33)]),dict(max_rounds=True),dict(max_rounds=61),
-                   dict(interval_seconds=float("nan")),dict(interval_seconds=0)):
+                   dict(interval_seconds=float("nan")),dict(interval_seconds=0),
+                   dict(server_guarded_batch=True),dict(server_guarded_batch=1)):
             with self.subTest(kw=kw),self.assertRaises(ValueError):
                 self.poller(**kw)
         self.tls.check_hostname=False

@@ -9,7 +9,7 @@ from .native_task_claim_reconciliation import TaskPollReviewPin
 class NativeTaskPollSupervisor:
     """Run fixed, evidence-pinned batches; stop at one claim, error or limit."""
     def __init__(self,*,port,tls,project,task_ids,max_rounds,interval_seconds,
-                 journal,review_pin,max_batches=1,batch_interval_seconds=5.0):
+                 journal,review_pin,max_batches=1,batch_interval_seconds=5.0,server_guarded_batch=False):
         if (type(journal) is not NativeTaskClaimJournal or type(review_pin) is not TaskPollReviewPin
                 or type(max_batches) is not int or not 1<=max_batches<=10
                 or type(batch_interval_seconds) not in (int,float)
@@ -18,9 +18,11 @@ class NativeTaskPollSupervisor:
         # Validate once using the same exact pin and poll configuration as
         # every subsequent batch. Retain an independent copy of the cohort.
         NativeTaskClaimPoller(port=port,tls=tls,project=project,task_ids=task_ids,
-            max_rounds=max_rounds,interval_seconds=interval_seconds,journal=journal,review_pin=review_pin)
+            max_rounds=max_rounds,interval_seconds=interval_seconds,journal=journal,review_pin=review_pin,
+            server_guarded_batch=server_guarded_batch)
         self._config=dict(port=port,tls=tls,project=project,task_ids=tuple(task_ids),
-            max_rounds=max_rounds,interval_seconds=interval_seconds,journal=journal,review_pin=review_pin)
+            max_rounds=max_rounds,interval_seconds=interval_seconds,journal=journal,review_pin=review_pin,
+            server_guarded_batch=server_guarded_batch)
         self._journal=journal
         self._max_batches=max_batches
         self._batch_interval=batch_interval_seconds

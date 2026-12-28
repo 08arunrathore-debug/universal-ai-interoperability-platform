@@ -33,12 +33,15 @@ class TaskPollLaunchConfig:
     token_file:Path
     history_file:Path
     review_pin:TaskPollReviewPin
+    server_guarded_batch:bool=False
 
 
 def load_config(path):
     source=_private(str(path))
     obj=json.loads(_read(source,65536).decode("utf-8"),object_pairs_hook=_pairs)
-    if (type(obj) is not dict or set(obj)!=_FIELDS or type(obj["version"]) is not int or obj["version"]!=1
+    if (type(obj) is not dict or type(obj.get("version")) is not int or obj["version"] not in (1,2)
+            or set(obj)!=(_FIELDS if obj["version"]==1 else _FIELDS|{"server_guarded_batch"})
+            or (obj["version"]==2 and type(obj["server_guarded_batch"]) is not bool)
             or type(obj["task_ids"]) is not list or type(obj["review_pin"]) is not dict
             or set(obj["review_pin"])!={"poll_digest","digest"}):
         raise ValueError("explicit private task poll configuration required")
@@ -47,7 +50,7 @@ def load_config(path):
         raise ValueError("distinct private files required")
     return TaskPollLaunchConfig(obj["port"],obj["project"],tuple(obj["task_ids"]),obj["max_rounds"],
         obj["interval_seconds"],obj["max_batches"],obj["batch_interval_seconds"],ca,cert,key,token,
-        history,TaskPollReviewPin(**obj["review_pin"]))
+        history,TaskPollReviewPin(**obj["review_pin"]),obj.get("server_guarded_batch",False))
 
 
 def prepare(config):
@@ -65,7 +68,7 @@ def prepare(config):
     supervisor=NativeTaskPollSupervisor(port=config.port,tls=tls,project=config.project,
         task_ids=list(config.task_ids),max_rounds=config.max_rounds,interval_seconds=config.interval_seconds,
         journal=journal,review_pin=config.review_pin,max_batches=config.max_batches,
-        batch_interval_seconds=config.batch_interval_seconds)
+        batch_interval_seconds=config.batch_interval_seconds,server_guarded_batch=config.server_guarded_batch)
     return supervisor,journal,token
 
 
