@@ -25,6 +25,8 @@ _TASK=_SCOPE+" AND task_id=%s"
 MAX_CLAIM_COHORT=32
 MAX_CLAIM_BATCH_ROUNDS=3
 MAX_CLAIM_BATCH_INTERVAL_MS=1000
+MAX_CLAIM_SUPERVISION_BATCHES=3
+MAX_CLAIM_SUPERVISION_COOLDOWN_MS=1000
 CLAIM_BATCH_START_WINDOW_SECONDS=12
 
 
@@ -279,8 +281,24 @@ class PostgresExecutionAdmission:
         Every round is a fresh authorized write transaction. Never retry a
         failure or an uncertain claim; a successful claim terminates the batch.
         """
+        result=self._claim_bounded_run(principal,project,task_ids,max_rounds=max_rounds,
+            interval_ms=interval_ms,max_batches=1,cooldown_ms=100,stop=stop)
+        # Preserve the original single-batch route contract.
+        result.pop("batches")
+        if result["state"]=="batch_limit":
+            result["state"]="poll_limit"
+        return result
+
+    def claim_supervised(self,principal,project,task_ids,*,max_rounds,interval_ms,max_batches,cooldown_ms,stop=None):
+        """Hold the same native guard across a bounded run, including cooldown."""
+        return self._claim_bounded_run(principal,project,task_ids,max_rounds=max_rounds,
+            interval_ms=interval_ms,max_batches=max_batches,cooldown_ms=cooldown_ms,stop=stop)
+
+    def _claim_bounded_run(self,principal,project,task_ids,*,max_rounds,interval_ms,max_batches,cooldown_ms,stop):
         ids=self._cohort_ids(task_ids)
-        if (type(max_rounds) is not int or not 1<=max_rounds<=MAX_CLAIM_BATCH_ROUNDS
+        if (type(max_batches) is not int or not 1<=max_batches<=MAX_CLAIM_SUPERVISION_BATCHES
+                or type(cooldown_ms) is not int or not 100<=cooldown_ms<=MAX_CLAIM_SUPERVISION_COOLDOWN_MS
+                or type(max_rounds) is not int or not 1<=max_rounds<=MAX_CLAIM_BATCH_ROUNDS
                 or type(interval_ms) is not int or not 100<=interval_ms<=MAX_CLAIM_BATCH_INTERVAL_MS
                 or (stop is not None and not isinstance(stop,Event))):
             raise ValueError("invalid bounded claim batch")
@@ -307,18 +325,26 @@ class PostgresExecutionAdmission:
             def before_write():
                 active()
                 check()
-            for rounds in range(1,max_rounds+1):
-                before_write()
-                result=self._claim_next(principal,project,ids,supervision_check=before_write)
-                check()
-                if result["state"]=="claim_acquired":
-                    return dict(result,rounds=rounds)
-                if result["state"]!="idle":
-                    raise IntegrityError("invalid claim batch state")
-                active()
-                if rounds<max_rounds:
-                    stop.wait(interval_ms/1000)
-            return dict(state="poll_limit",claim=None,dispatch_enabled=False,rounds=max_rounds)
+            total_rounds=0
+            for batch in range(1,max_batches+1):
+                for round_index in range(1,max_rounds+1):
+                    before_write()
+                    result=self._claim_next(principal,project,ids,supervision_check=before_write)
+                    check()
+                    total_rounds+=1
+                    if result["state"]=="claim_acquired":
+                        return dict(result,rounds=total_rounds,batches=batch)
+                    if result["state"]!="idle":
+                        raise IntegrityError("invalid claim batch state")
+                    active()
+                    if round_index<max_rounds:
+                        stop.wait(interval_ms/1000)
+                if batch<max_batches:
+                    # Retain the *same* guard connection and deadline. A
+                    # later batch is permitted only after complete idle evidence.
+                    stop.wait(cooldown_ms/1000)
+            return dict(state="batch_limit",claim=None,dispatch_enabled=False,
+                        rounds=total_rounds,batches=max_batches)
 
     def _claim_next(self,principal,project,ids,*,supervision_check=None):
         # Local import avoids the admission/attempt module dependency cycle.

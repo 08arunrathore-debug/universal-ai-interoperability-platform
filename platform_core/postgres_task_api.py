@@ -15,7 +15,8 @@ from .postgres_workload_api import NativeServiceBindings, _ServiceDatabase
 from .postgres_persistence import PostgresDatabase
 from .postgres_task_intents import PostgresTaskIntentStore
 from .postgres_execution_admission import (PostgresExecutionAdmission, MAX_CLAIM_COHORT,
-    MAX_CLAIM_BATCH_ROUNDS, MAX_CLAIM_BATCH_INTERVAL_MS)
+    MAX_CLAIM_BATCH_ROUNDS, MAX_CLAIM_BATCH_INTERVAL_MS,
+    MAX_CLAIM_SUPERVISION_BATCHES, MAX_CLAIM_SUPERVISION_COOLDOWN_MS)
 from .postgres_execution_attempts import PostgresExecutionAttempts, MAX_EXECUTION_PAGE
 from .postgres_execution_usage import PostgresExecutionUsage
 from .postgres_local_dispatch import PostgresLocalDispatch
@@ -70,6 +71,11 @@ class ClaimNext(Body):
 class ClaimBatch(ClaimNext):
     max_rounds:Annotated[int,Strict(),Field(ge=1,le=MAX_CLAIM_BATCH_ROUNDS)]
     interval_ms:Annotated[int,Strict(),Field(ge=100,le=MAX_CLAIM_BATCH_INTERVAL_MS)]
+
+
+class ClaimSupervised(ClaimBatch):
+    max_batches:Annotated[int,Strict(),Field(ge=1,le=MAX_CLAIM_SUPERVISION_BATCHES)]
+    cooldown_ms:Annotated[int,Strict(),Field(ge=100,le=MAX_CLAIM_SUPERVISION_COOLDOWN_MS)]
 
 
 class ClaimRef(Body):
@@ -269,13 +275,11 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
                 return await call(authorization,("task.execution.claim","task.read"),admission_store,
                                   admission_database,"claim_next",project_id,body.task_ids)
 
-            @app.post("/v1/projects/{project_id}/execution/claim-batch")
-            async def claim_batch(project_id:str,body:ClaimBatch,request:Request,
-                                  authorization:list[str]|None=Header(default=None)):
+            async def bounded_claim(project_id,body,request,authorization,method,**options):
                 stop=Event()
                 operation=asyncio.create_task(call(authorization,("task.execution.claim","task.read"),
-                    admission_store,admission_database,"claim_batch",project_id,body.task_ids,
-                    max_rounds=body.max_rounds,interval_ms=body.interval_ms,stop=stop))
+                    admission_store,admission_database,method,project_id,body.task_ids,
+                    max_rounds=body.max_rounds,interval_ms=body.interval_ms,stop=stop,**options))
                 try:
                     while not operation.done():
                         await asyncio.wait({operation},timeout=0.1)
@@ -287,6 +291,17 @@ def create_postgres_task_app(intent_database,admission_database,attempt_database
                     # A running database call is not safely cancellable.
                     # Consume its result if the enclosing request is cancelled.
                     operation.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+
+            @app.post("/v1/projects/{project_id}/execution/claim-batch")
+            async def claim_batch(project_id:str,body:ClaimBatch,request:Request,
+                                  authorization:list[str]|None=Header(default=None)):
+                return await bounded_claim(project_id,body,request,authorization,"claim_batch")
+
+            @app.post("/v1/projects/{project_id}/execution/claim-supervised")
+            async def claim_supervised(project_id:str,body:ClaimSupervised,request:Request,
+                                       authorization:list[str]|None=Header(default=None)):
+                return await bounded_claim(project_id,body,request,authorization,"claim_supervised",
+                    max_batches=body.max_batches,cooldown_ms=body.cooldown_ms)
 
         @app.get(task+"/admission/handoff")
         async def admission_handoff(project_id:str,task_id:str,authorization:list[str]|None=Header(default=None)):

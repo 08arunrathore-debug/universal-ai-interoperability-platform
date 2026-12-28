@@ -282,6 +282,74 @@ class AttemptTests(AttemptFixture,unittest.TestCase):
                 guarded.claim_batch(self.w,"p",["one"],max_rounds=3,interval_ms=100)
             step.assert_called_once()
 
+    def test_supervised_run_bounds_and_single_guard(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        for batches,cooldown in ((True,100),(0,100),(4,100),(1,99),(1,1001),(1,100.0)):
+            with self.assertRaises(ValueError):
+                guarded.claim_supervised(self.w,"p",["missing"],max_rounds=1,interval_ms=100,
+                    max_batches=batches,cooldown_ms=cooldown)
+        idle=dict(state="idle",claim=None,dispatch_enabled=False)
+        stop=Event()
+        with patch.object(stop,"wait",return_value=False) as pause, \
+                patch.object(guarded,"_claim_next",return_value=idle) as step:
+            self.f.calls.clear()
+            result=guarded.claim_supervised(self.w,"p",["one"],max_rounds=2,interval_ms=100,
+                max_batches=3,cooldown_ms=400,stop=stop)
+            self.assertEqual(result,dict(state="batch_limit",batches=3,rounds=6,claim=None,dispatch_enabled=False))
+            self.assertEqual(step.call_count,6)
+            self.assertEqual([c.args for c in pause.call_args_list],[(0.1,),(0.4,),(0.1,),(0.4,),(0.1,)])
+            self.assertEqual([args for sql,args in self.f.calls if "pg_try_advisory_xact_lock" in sql],
+                [(_supervision_lock_key(self.w,"p"),)])
+            # Each round receives the exact same server-owned guard check.
+            self.assertEqual(len({c.kwargs["supervision_check"] for c in step.call_args_list}),1)
+
+    def test_supervised_run_stops_at_claim_after_cooldown(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        idle=dict(state="idle",claim=None,dispatch_enabled=False)
+        claim=dict(state="claim_acquired",claim={"task_id":"one"},dispatch_enabled=False)
+        stop=Event()
+        with patch.object(stop,"wait",return_value=False) as pause, \
+                patch.object(guarded,"_claim_next",side_effect=[idle,idle,claim]) as step:
+            result=guarded.claim_supervised(self.w,"p",["one"],max_rounds=2,interval_ms=100,
+                max_batches=3,cooldown_ms=400,stop=stop)
+            self.assertEqual(result,dict(claim,rounds=3,batches=2))
+            self.assertEqual(step.call_count,3)
+            self.assertEqual([c.args for c in pause.call_args_list],[(0.1,),(0.4,)])
+
+    def test_supervised_run_stop_loss_and_deadline_during_cooldown(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        idle=dict(state="idle",claim=None,dispatch_enabled=False)
+        for mode in ("stop","lost","deadline"):
+            with self.subTest(mode=mode):
+                stop=Event()
+                clock=Mock(return_value=0)
+                def wait(_):
+                    if mode=="stop":
+                        stop.set()
+                    elif mode=="lost":
+                        self.f.fail=("SELECT 1","08006")
+                    else:
+                        clock.return_value=13
+                with patch("platform_core.postgres_execution_admission.monotonic",clock), \
+                        patch.object(stop,"wait",side_effect=wait), \
+                        patch.object(guarded,"_claim_next",return_value=idle) as step:
+                    with self.assertRaises(ProjectSupervisorGuardLost if mode=="lost" else Conflict):
+                        guarded.claim_supervised(self.w,"p",["one"],max_rounds=1,interval_ms=100,
+                            max_batches=3,cooldown_ms=400,stop=stop)
+                    step.assert_called_once()
+                self.f.fail=None
+
+    def test_supervised_run_does_not_retry_failed_later_round(self):
+        guarded=PostgresExecutionAdmission(self.database,require_project_claim_fence=True)
+        idle=dict(state="idle",claim=None,dispatch_enabled=False)
+        stop=Event()
+        with patch.object(stop,"wait",return_value=False), \
+                patch.object(guarded,"_claim_next",side_effect=[idle,Conflict("unknown")]) as step:
+            with self.assertRaises(Conflict):
+                guarded.claim_supervised(self.w,"p",["one"],max_rounds=1,interval_ms=100,
+                    max_batches=3,cooldown_ms=100,stop=stop)
+            self.assertEqual(step.call_count,2)
+
     def test_batch_inner_write_keeps_per_claim_lock_and_checks_outer_guard(self):
         self.finish(self.start())
         ident=self.task("batch-write")

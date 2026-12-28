@@ -462,3 +462,40 @@ receipt after current native observation. The database guard is released
 at the end of each server batch; cross-batch cooldown coordination,
 durable leases, indefinite operation and production activation remain
 outstanding.
+
+## Bounded cross-batch native supervision
+
+The same explicitly fenced workload listener now exposes
+`POST /v1/projects/{project_id}/execution/claim-supervised`. It accepts
+the claim-batch body plus strict integers `max_batches` (1–3) and
+`cooldown_ms` (100–1000). The response has `state` (`batch_limit` or
+`claim_acquired`), `rounds` (total successfully observed rounds),
+`batches` (completed idle batches plus the final batch if a claim was
+acquired), `claim`, and `dispatch_enabled: false`. A successful
+`batch_limit` has exactly the requested batch and round counts. There
+are at most nine rounds, and the same 12-second start window applies
+across the entire request, not separately to each batch.
+
+The server acquires one shared project/worker supervision guard after
+authorization and retains it through both inter-round waits and
+inter-batch cooldown. The per-round claim transactions stay independent,
+repeat native authorization and the project fence, and check guard
+liveness before any write. Only an entire clean idle batch advances
+to the next batch; a claim, conflict, guard loss, disconnect, or
+deadline prevents additional rounds. An in-flight transaction may
+still complete; a failed or disconnected caller must inspect durable
+native records instead of replaying. Existing single-batch and
+single-poll response contracts, permissions and default listener
+visibility remain unchanged.
+
+Required disposable PostgreSQL acceptance verifies that a direct
+claim, disjoint claim-next, batch, another server-supervised run and
+guarded workflow supervisor all contend during the actual cooldown
+between distinct transactions, with unchanged native records and
+subsequent release. TLS acceptance covers strict bounds, workload-only
+visibility, contention, idle completion and acquisition. No persistent
+lease, new grant, migration, automatic dispatch or retry is introduced.
+The current journal-backed supervisor still calls the single-batch
+route; client integration of this distinct multi-batch endpoint and
+mode-bound review pins is the next step. Durable leases, indefinite
+operation and production activation remain outstanding.
