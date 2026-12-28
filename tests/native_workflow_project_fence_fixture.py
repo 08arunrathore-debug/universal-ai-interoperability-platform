@@ -202,6 +202,32 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             dict(state="poll_limit",claim=None,dispatch_enabled=False,rounds=2))
     test.assertEqual(snapshot(),before)
     test.assertEqual(poll("missing-two")["state"],"idle")
+    # Independently connected writers must also contend during *inter-batch*
+    # cooldown, not merely while a claim transaction or one batch is active.
+    waiting,released=Event(),Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending=pool.submit(guarded.claim_supervised,worker,project,["missing-one"],
+            max_rounds=1,interval_ms=100,max_batches=2,cooldown_ms=400,stop=ControlledStop())
+        try:
+            test.assertTrue(waiting.wait(10))
+            with test.assertRaises(ProjectSupervisorContention):
+                poll("missing-two")
+            with test.assertRaises(ProjectSupervisorContention):
+                guarded.claim(worker,project,ident,binding=binding)
+            with test.assertRaises(ProjectSupervisorContention):
+                guarded.claim_batch(worker,project,["missing-three"],max_rounds=1,interval_ms=100)
+            with test.assertRaises(ProjectSupervisorContention):
+                guarded.claim_supervised(worker,project,["missing-three"],max_rounds=1,interval_ms=100,
+                    max_batches=2,cooldown_ms=100)
+            with test.assertRaises(ProjectSupervisorContention):
+                with scheduler().supervision_guard(worker,project,scope):
+                    test.fail("multi-batch run holds the common key during cooldown")
+        finally:
+            released.set()
+        test.assertEqual(pending.result(timeout=10),
+            dict(state="batch_limit",claim=None,dispatch_enabled=False,rounds=2,batches=2))
+    test.assertEqual(snapshot(),before)
+    test.assertEqual(poll("missing-two")["state"],"idle")
     # Conversely a real task claim-next transaction holding the shared
     # key prevents even an independently pinned workflow run from starting.
     acquired,released=Event(),Event()
@@ -817,10 +843,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     assert_direct_pair_blocked()
     quarantine(pair_winner,pair_claim["claim_id"],before_recovery=assert_direct_pair_blocked)
     before_remaining=snapshot()
-    batch=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True).claim_batch(
-        worker,project,[pair_loser],max_rounds=2,interval_ms=100)
+    batch=PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True).claim_supervised(
+        worker,project,[pair_loser],max_rounds=2,interval_ms=100,max_batches=2,cooldown_ms=100)
     test.assertEqual(batch["state"],"claim_acquired")
     test.assertEqual(batch["rounds"],1)
+    test.assertEqual(batch["batches"],1)
     pair_remaining=batch["claim"]
     test.assertEqual(pair_remaining["task_id"],pair_loser)
     test.assertFalse(pair_remaining["dispatch_enabled"])
