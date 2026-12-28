@@ -866,5 +866,78 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
     with scheduler()._tx(read_only=True) as conn:
         test.assertFalse(project_claim_pending(conn,worker,project))
 
+    if schema_version==18:
+        # Temporary candidate DDL/grants in the disposable fixture only.
+        # Neither the supported migration chain nor live role inventory changes.
+        from platform_core.postgres_supervisor_lease_candidate import (
+            CANDIDATE, PostgresSupervisorLeaseCandidate, SupervisorLeaseFence)
+        candidate_table="uai_persistence.supervisor_lease_events"
+        expired_worker=Principal(tenant,"lease-expired-worker")
+        role=roles["execution"].target.role
+        test.assertRegex(role,r"^[a-zA-Z_][a-zA-Z_0-9]*$")
+        with database.transaction() as conn:
+            for statement in CANDIDATE.statements:
+                conn.execute(statement)
+            conn.execute(f'GRANT SELECT, INSERT ON {candidate_table} TO "{role}"')
+            conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
+                (*key,expired_worker.user_id))
+            conn.execute("INSERT INTO uai_persistence.principal_attributes VALUES (%s,%s,2,'service')",
+                (tenant,expired_worker.user_id))
+            # A separate scope starts with an already-expired lease, avoiding
+            # a wall-clock sleep or modification of committed lease history.
+            conn.execute(f"""WITH stamp AS (
+                    SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision-31 AS t)
+                INSERT INTO {candidate_table}
+                    (tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at)
+                SELECT %s,%s,%s,1,%s,'acquired',%s,t,t+30 FROM stamp""",
+                (*key,expired_worker.user_id,"a"*32,expired_worker.user_id))
+        try:
+            def candidate():
+                return PostgresSupervisorLeaseCandidate(roles["execution"],isolated_candidate=True)
+            with roles["execution"].transaction(read_only=True) as conn:
+                test.assertEqual(conn.execute(
+                    "SELECT has_table_privilege(current_user,%s,'UPDATE'), "
+                    "has_table_privilege(current_user,%s,'DELETE')",
+                    (candidate_table,candidate_table)).fetchone(),(False,False))
+            barrier=Barrier(2)
+            def acquire_lease():
+                barrier.wait(timeout=10)
+                try:
+                    return "acquired",candidate().acquire(worker,project)
+                except Conflict as error:
+                    return "conflict",str(error)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fir=pool.submit(acquire_lease)
+                sec=pool.submit(acquire_lease)
+                results=[fir.result(timeout=30),sec.result(timeout=30)]
+            test.assertCountEqual([state for state,_ in results],["acquired","conflict"])
+            fence=next(value for state,value in results if state=="acquired")
+            test.assertEqual(fence.generation,1)
+            renewed=candidate().renew(worker,project,fence)
+            test.assertEqual(renewed.generation,2)
+            with test.assertRaises(Conflict):
+                candidate().release(worker,project,fence)
+            test.assertEqual(candidate().release(worker,project,renewed)["generation"],3)
+            report=candidate().inspect(reviewer,project,expired_worker.user_id)
+            test.assertEqual(report["state"],"expired")
+            test.assertEqual(report["generation"],1)
+            test.assertNotIn("token",report)
+            with test.assertRaises(Conflict):
+                candidate().acquire(expired_worker,project)
+            with test.assertRaises(Conflict):
+                candidate().renew(expired_worker,project,SupervisorLeaseFence(1,"a"*32))
+            test.assertEqual(candidate().recover_expired(reviewer,project,expired_worker.user_id,
+                expected_generation=1,consent=True)["generation"],2)
+            next_fence=candidate().acquire(expired_worker,project)
+            test.assertEqual(next_fence.generation,3)
+            candidate().release(expired_worker,project,next_fence)
+            with database.transaction(read_only=True) as conn:
+                test.assertEqual(conn.execute(f"SELECT count(*) FROM {candidate_table}").fetchone(),(7,))
+            test.assertEqual(snapshot(),pair_final)
+        finally:
+            with database.transaction() as conn:
+                conn.execute(f"DROP TABLE {candidate_table}")
+        print("Isolated supervisor lease candidate: PostgreSQL race, expiry, recovery, stale fence and restricted role verified")
+
     print("Native workflow project fence: simultaneous PostgreSQL claims, one commit, rollback, "
           "restart barrier, independent scope isolation, mixed direct/workflow and direct/direct races, explicit quarantine verified")

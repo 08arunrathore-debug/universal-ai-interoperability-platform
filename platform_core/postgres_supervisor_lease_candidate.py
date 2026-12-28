@@ -1,0 +1,210 @@
+"""Isolated v20 supervisor lease candidate; not active in native listeners.
+
+Trusted callers only. A lease is a coordination fence, never claim, dispatch,
+or replay authority. Expiry requires independent human recovery, not takeover.
+"""
+from dataclasses import dataclass, field
+import math
+import re
+from uuid import uuid4
+
+from .context_store import AccessDenied, Conflict, IntegrityError, Principal, _identifier
+from .postgres_authorization import authorize_project
+from .postgres_context_store import PostgresContextStore
+from .postgres_execution_admission import _acquire_project_supervision_lock, project_claim_pending
+from .postgres_execution_attempts import _clock
+from .postgres_knowledge_authorization import _subject
+from .postgres_migrations import Migration
+
+LEASE_SECONDS = 30
+_MAX_GENERATION = 2**63-1
+_TABLE = "uai_persistence.supervisor_lease_events"
+_SCOPE = "tenant_id=%s AND project_id=%s AND worker=%s"
+_ACTIVE = ("acquired", "renewed")
+_TERMINAL = ("released", "recovered")
+
+# Deliberately not in either supported migration chain.
+CANDIDATE = Migration(20, (
+    """CREATE TABLE uai_persistence.supervisor_lease_events (
+        tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+        worker TEXT COLLATE "C" NOT NULL, generation BIGINT NOT NULL CHECK(generation>0),
+        token TEXT COLLATE "C" NOT NULL CHECK(token ~ '^[a-f0-9]{32}$'),
+        state TEXT COLLATE "C" NOT NULL CHECK(state IN ('acquired','renewed','released','recovered')),
+        actor TEXT COLLATE "C" NOT NULL,
+        recorded_at DOUBLE PRECISION NOT NULL CHECK(recorded_at>0 AND recorded_at<'Infinity'::float8),
+        expires_at DOUBLE PRECISION NOT NULL CHECK(expires_at>0 AND expires_at<'Infinity'::float8),
+        CHECK((state IN ('acquired','renewed') AND actor=worker AND expires_at=recorded_at+30)
+            OR (state='released' AND actor=worker AND recorded_at<expires_at)
+            OR (state='recovered' AND actor<>worker AND recorded_at>=expires_at)),
+        PRIMARY KEY(tenant_id,project_id,worker,generation),
+        FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
+    )""",
+))
+
+
+def _generation(value):
+    if type(value) is not int or not 1<=value<=_MAX_GENERATION:
+        raise ValueError("exact lease generation required")
+    return value
+
+
+def _token(value):
+    if type(value) is not str or not re.fullmatch(r"[a-f0-9]{32}",value):
+        raise ValueError("exact private lease token required")
+    return value
+
+
+@dataclass(frozen=True)
+class SupervisorLeaseFence:
+    generation: int
+    token: str = field(repr=False)
+
+    def __post_init__(self):
+        _generation(self.generation)
+        _token(self.token)
+
+
+def _stamp(value):
+    if type(value) not in (float,int) or not math.isfinite(value) or value<=0:
+        raise IntegrityError("invalid supervisor lease timestamp")
+    return value
+
+
+def _latest(conn,key):
+    row=conn.execute("SELECT generation, token, state, actor, recorded_at, expires_at FROM "+_TABLE+
+        " WHERE "+_SCOPE+" ORDER BY generation DESC LIMIT 1",key).fetchone()
+    if row is None:
+        return None
+    generation,token,state,actor,recorded,expires=row
+    try:
+        _generation(generation)
+        _token(token)
+        _identifier(actor,"lease actor")
+    except ValueError:
+        raise IntegrityError("invalid supervisor lease record") from None
+    recorded,expires=_stamp(recorded),_stamp(expires)
+    if not ((state in _ACTIVE and actor==key[2] and expires==recorded+LEASE_SECONDS)
+            or (state=="released" and actor==key[2] and recorded<expires)
+            or (state=="recovered" and actor!=key[2] and recorded>=expires)):
+        raise IntegrityError("invalid supervisor lease transition")
+    return row
+
+
+def _now(conn,row):
+    now=_stamp(_clock(conn).timestamp())
+    if row and now<row[4]:
+        raise IntegrityError("supervisor lease clock moved backwards")
+    return now
+
+
+def _append(conn,key,row,state,actor,now,expires,token):
+    generation=1 if row is None else row[0]+1
+    if generation>_MAX_GENERATION:
+        raise Conflict("supervisor lease generation exhausted")
+    conn.execute("INSERT INTO "+_TABLE+
+        " (tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at)"
+        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",(*key,generation,token,state,actor,now,expires))
+    return generation
+
+
+class PostgresSupervisorLeaseCandidate:
+    """Append-only lifecycle using fresh serializable transactions and the common lock."""
+
+    def __init__(self,database,*,isolated_candidate=False):
+        if isolated_candidate is not True:
+            raise ValueError("explicit isolated supervisor lease candidate required")
+        self._tx=PostgresContextStore(database)._transaction
+
+    @staticmethod
+    def _worker(conn,principal,project):
+        authorize_project(conn,principal,project,operation="task.execution.claim")
+        authorize_project(conn,principal,project,operation="task.read")
+        key=(principal.tenant_id,project,principal.user_id)
+        if _subject(conn,*key)[1]!="service":
+            raise AccessDenied("service worker required")
+        return key
+
+    @staticmethod
+    def _reviewer(conn,reviewer,project,worker):
+        authorize_project(conn,reviewer,project,operation="task.execution.recover")
+        authorize_project(conn,reviewer,project,operation="task.read")
+        key=(reviewer.tenant_id,project,worker)
+        if (reviewer.user_id==worker or _subject(conn,*key[:2],reviewer.user_id)[1]!="human"
+                or _subject(conn,*key)[1]!="service"):
+            raise AccessDenied("independent human review required")
+        return key,Principal(reviewer.tenant_id,worker)
+
+    @staticmethod
+    def _clear(conn,principal,project):
+        if project_claim_pending(conn,principal,project):
+            raise Conflict("unresolved project worker claim; inspect native state")
+
+    @staticmethod
+    def _match(row,fence,now):
+        if (type(fence) is not SupervisorLeaseFence or row is None or row[2] not in _ACTIVE
+                or (row[0],row[1])!=(fence.generation,fence.token) or now>=row[5]):
+            raise Conflict("supervisor lease unavailable; inspect current state")
+
+    def acquire(self,principal,project):
+        with self._tx(read_only=False) as conn:
+            key=self._worker(conn,principal,project)
+            _acquire_project_supervision_lock(conn,principal,project)
+            row=_latest(conn,key)
+            now=_now(conn,row)
+            if row and row[2] not in _TERMINAL:
+                raise Conflict("supervisor lease requires current holder or operator recovery")
+            self._clear(conn,principal,project)
+            token=uuid4().hex
+            generation=_append(conn,key,row,"acquired",principal.user_id,now,now+LEASE_SECONDS,token)
+            result=SupervisorLeaseFence(generation,token)
+        return result
+
+    def renew(self,principal,project,fence):
+        with self._tx(read_only=False) as conn:
+            key=self._worker(conn,principal,project)
+            _acquire_project_supervision_lock(conn,principal,project)
+            row=_latest(conn,key)
+            now=_now(conn,row)
+            self._match(row,fence,now)
+            token=uuid4().hex
+            generation=_append(conn,key,row,"renewed",principal.user_id,now,now+LEASE_SECONDS,token)
+            result=SupervisorLeaseFence(generation,token)
+        return result
+
+    def release(self,principal,project,fence):
+        with self._tx(read_only=False) as conn:
+            key=self._worker(conn,principal,project)
+            _acquire_project_supervision_lock(conn,principal,project)
+            row=_latest(conn,key)
+            now=_now(conn,row)
+            self._match(row,fence,now)
+            self._clear(conn,principal,project)
+            generation=_append(conn,key,row,"released",principal.user_id,now,row[5],row[1])
+        return dict(state="released",generation=generation,dispatch_enabled=False)
+
+    def inspect(self,reviewer,project,worker):
+        _identifier(worker,"worker")
+        with self._tx(read_only=True) as conn:
+            key,principal=self._reviewer(conn,reviewer,project,worker)
+            row=_latest(conn,key)
+            now=_now(conn,row)
+            pending=project_claim_pending(conn,principal,project)
+            state="absent" if row is None else ("expired" if row[2] in _ACTIVE and now>=row[5] else row[2])
+            return dict(state=state,generation=row[0] if row else None,
+                expires_at=row[5] if row else None,project_claim_pending=pending,dispatch_enabled=False)
+
+    def recover_expired(self,reviewer,project,worker,*,expected_generation,consent=False):
+        _identifier(worker,"worker")
+        _generation(expected_generation)
+        if consent is not True:
+            raise ValueError("explicit independent lease recovery consent required")
+        with self._tx(read_only=False) as conn:
+            key,principal=self._reviewer(conn,reviewer,project,worker)
+            _acquire_project_supervision_lock(conn,principal,project)
+            row=_latest(conn,key)
+            now=_now(conn,row)
+            if (row is None or row[0]!=expected_generation or row[2] not in _ACTIVE or now<row[5]):
+                raise Conflict("expired supervisor lease changed or unavailable")
+            self._clear(conn,principal,project)
+            generation=_append(conn,key,row,"recovered",reviewer.user_id,now,row[5],row[1])
+        return dict(state="recovered",generation=generation,dispatch_enabled=False)
