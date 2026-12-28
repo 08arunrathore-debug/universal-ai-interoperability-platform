@@ -610,3 +610,43 @@ Unit tests cover malformed histories, nonterminal scopes, exact manifest
 pins and prohibition of general grant/startup operations. Actual archive
 round-trip and recovery-release integration remain separate work, as do
 transaction-bound lease enforcement and indefinite operation.
+
+## Encrypted supervisor lease archive and held restore rehearsal
+
+`postgres_supervisor_lease_archive` adds a distinct authenticated
+`UAIPLS01` format with separately derived encryption and checkpoint keys.
+It accepts only an explicitly writer-fenced, owner-only isolated source,
+with no competing database sessions, an exact v18 baseline plus the
+candidate relation, and terminal lease histories. The PostgreSQL custom
+archive includes the candidate table. Before and after the dump, a keyed
+checkpoint binds all logical rows, the candidate DDL digest, stable catalog
+definitions (including constraints, indexes and routines), PostgreSQL
+major and the safe next audit sequence value. Drift prevents publication.
+Temporary plaintext stays in private paths; the published archive is
+encrypted, authenticated and never overwrites an existing file.
+
+Restore authenticates and validates metadata before any target mutation,
+requires a distinct empty owner-only target, and commits the existing
+offline recovery hold before invoking pg_restore once. It rechecks the
+hold, removes PUBLIC schema/table/sequence/routine access and rejects
+unexpected nonowner grants; no source runtime grants are transferred.
+After verifying the full checkpoint, the report explicitly denies runtime
+grants and activation. Failed or ambiguous restores retain the hold;
+no automatic retry, cleanup, release or activation exists.
+
+`verify_held_lease_archive` reauthenticates the archive and independently
+observes the same held target, exact logical/catalog/sequence checkpoint,
+and restricted authority. The ordinary lease profile and legacy archive
+APIs cannot treat a held lease restore as an enabled deployment. This
+verification is a prerequisite for future recovery release review,
+not authorization to remove the hold, resume supervision or replay work.
+
+Unit tests cover authenticated round-trip orchestration, wrong keys,
+tampered ciphertext, incompatible format and DDL pins, changed checkpoints
+and interruption. The existing required hosted PostgreSQL archive rehearsal
+now invokes real pg_dump/pg_restore on separate disposable owner-only
+databases, verifies terminal rows and a nontrivial sequence checkpoint,
+detects changed rows/sequence and tests interruption with a surviving hold.
+Live CI verification, independently reviewed recovery release with
+historical-scope barriers, native claim enforcement and production
+activation remain separate gates.

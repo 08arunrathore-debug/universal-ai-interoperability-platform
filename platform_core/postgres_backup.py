@@ -27,6 +27,7 @@ _MAGIC_V6 = b"UAIPPG06"
 _MAGIC_V7 = b"UAIPPG07"
 _MAGIC_V8 = b"UAIPPG08"
 _MAGIC_V9 = b"UAIPPG09"
+_MAGIC_LEASE = b"UAIPLS01"
 _MAX = 512 * 1024 * 1024
 _META_MAX = 4096
 _CHUNK = 65536
@@ -194,6 +195,8 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
         if magic == _MAGIC_V9:
             fields.update(("journal_checkpoint_digest","fence_checkpoint_digest","approval_digest",
                 "original_archive_digest","readback_digest","recovery_policy_digest","upgrade_policy_digest","sequence_next"))
+        if magic == _MAGIC_LEASE:
+            fields.update(("candidate_digest", "schema_digest", "sequence_next"))
         if (type(meta) is not dict or set(meta) != fields
                 or not isinstance(meta["source"], str)
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", meta["source"])
@@ -234,6 +237,15 @@ def _open_archive(source, plain, archive, key, *, magic=_MAGIC):
                     or type(meta["sequence_next"]) is not int
                     or not 1<=meta["sequence_next"]<=2**63-1):
                 raise RecoveryError("invalid v20 fenced journal archive metadata")
+        if magic == _MAGIC_LEASE:
+            if (meta["version"]!=18 or not 15<=meta["major"]<=99
+                    or not isinstance(meta["candidate_digest"],str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}",meta["candidate_digest"])
+                    or not isinstance(meta["schema_digest"],str)
+                    or not re.fullmatch(r"[0-9a-f]{64}",meta["schema_digest"])
+                    or type(meta["sequence_next"]) is not int
+                    or not 1<=meta["sequence_next"]<=2**63-1):
+                raise RecoveryError("invalid isolated supervisor lease archive metadata")
         first = verified.read(5)
         if first != b"PGDMP":
             raise RecoveryError("invalid custom archive")

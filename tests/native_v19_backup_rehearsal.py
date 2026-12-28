@@ -256,3 +256,6 @@ def verify_v19_archive_rehearsal(test, database, dsn, role_dsns):
         verify_durable_import(test,reference,upgrade_policy=policy,manifest_key=upgrade_manifest_key,tools=tools)
     test.assertEqual(SchemaMigrator(database).status()["version"], 18)
     print("Native v19 candidate: encrypted dump/restore, exact usage rows, missing/changed data rejection and legacy restore refusal verified")
+    from native_supervisor_lease_archive_fixture import verify_lease_archive_roundtrip
+    verify_lease_archive_roundtrip(test,database,dsn,tools,_fixture_connect)
+
