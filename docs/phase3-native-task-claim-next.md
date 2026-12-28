@@ -650,3 +650,42 @@ detects changed rows/sequence and tests interruption with a surviving hold.
 Live CI verification, independently reviewed recovery release with
 historical-scope barriers, native claim enforcement and production
 activation remain separate gates.
+
+## Isolated supervisor lease recovery release rehearsal
+
+`postgres_supervisor_lease_release.release_lease_rehearsal` requires an
+authenticated lease archive, a distinct owner-only restored target, an
+independently migrated empty owner-only candidate reference on the same
+PostgreSQL major, exact matching catalog checkpoint, explicit isolated
+consent and independently identified operator and reviewer with evidence
+digests for old-host fencing, external-effect reconciliation and identity/
+credential rotation. Evidence shape and separation are verified; the
+trusted operators remain responsible for the actual external records.
+
+The archive checkpoint is compared again inside the target transaction
+under the migration lock before any quarantine mutation. The existing
+quarantine cancels unfinished intents, removes restored memberships,
+denies historical project policies and disables old execution
+configuration without fabricating outcomes. A keyed lease-specific
+receipt binds source, target, reference, exact archive checkpoint and
+review evidence. Permanent ALWAYS row/truncate guards cover all v18
+project-scoped relations **and** the isolated supervisor lease history.
+No historical lease is reissued or modified. The hold is removed only
+after exact receipt, authority, guard inventory, logical history and
+sequence verification; an independent postcommit read rechecks the
+committed checkpoint. Transaction failure rolls back the release; an
+uncertain commit or sequence drift requires offline inspection, not retry.
+
+The candidate remains owner-only. No historical scopes are reopened,
+CONNECT or runtime privileges are granted, and no listener or production
+activation is allowed. Legacy v18 release validation rejects the extra
+lease guard inventory. A fresh owner-only project key is distinct from
+the permanently guarded restored keys; supported runtime activation and
+lease enforcement on all native claim paths remain future gates.
+
+Unit tests verify explicit consent, target-specific evidence binding,
+mutation ordering and rollback on failed guard verification. The required
+hosted archive rehearsal verifies reference rejection, preserved leases,
+receipt and membership removal, historical INSERT/UPDATE/DELETE/TRUNCATE
+denial, legacy release refusal, repeat release denial and a fresh owner-only
+scope, without granting runtime privileges.
