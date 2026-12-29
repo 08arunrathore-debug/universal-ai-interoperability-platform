@@ -14,9 +14,10 @@ import httpx
 from fastapi import FastAPI
 
 from platform_core.native_deployment import (
-    DeploymentError, NativeDeployment, guard_native_listener,
+    DeploymentError, NativeDeployment, NativeEndpoint, guard_native_listener,
 )
 from platform_core.native_readiness_metrics import NativeReadinessMetrics
+from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
 
 
 class MetricsTests(unittest.TestCase):
@@ -120,8 +121,13 @@ class MetricsTests(unittest.TestCase):
 
 class ListenerTests(unittest.IsolatedAsyncioTestCase):
     def deployment(self):
-        # Actual type required; mock only database verification boundary.
-        return object.__new__(NativeDeployment)
+        # Exercise the real constructor and opt-out defaults; mock only the
+        # external database verification boundary, never the deployment state.
+        database=PostgresDatabase(PostgresTarget("test_db","test_role"),
+            lambda: self.fail("unexpected database connection"))
+        deployment=NativeDeployment(NativeEndpoint("db.example"),{"context":database})
+        self.assertIsNone(deployment.isolated_lease_digest)
+        return deployment
 
     def app(self,deployment,**kwargs):
         app=FastAPI()
@@ -135,7 +141,7 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             store=NativeReadinessMetrics(Path(tmp)/"metrics.sqlite")
             dep=self.deployment()
             app=self.app(dep,metrics=store,probe_deadline=1)
-            with patch.object(dep,"verify_runtime",create=True,side_effect=[
+            with patch.object(dep,"verify_runtime",side_effect=[
                     {"verified":True},{"verified":True},RuntimeError("secret database detail")]) as verify:
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://private.example") as c:
                     self.assertEqual((await c.get("/livez")).json(),{"status":"alive"})
@@ -168,7 +174,7 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             calls=iter((lambda:{"verified":True},blocked))
             def verify():
                 return next(calls)()
-            with patch.object(dep,"verify_runtime",create=True,side_effect=verify) as check:
+            with patch.object(dep,"verify_runtime",side_effect=verify) as check:
                 async with app.router.lifespan_context(app):
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://private.example") as c:
                         try:
@@ -185,7 +191,7 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             store=NativeReadinessMetrics(Path(tmp)/"metrics.sqlite")
             dep=self.deployment()
             app=self.app(dep,metrics=store)
-            with patch.object(dep,"verify_runtime",create=True,return_value={"verified":True}):
+            with patch.object(dep,"verify_runtime",return_value={"verified":True}):
                 async with app.router.lifespan_context(app):
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://private.example") as c:
                         store.path.unlink()
@@ -198,11 +204,11 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_failure_and_opt_out(self):
         dep=self.deployment()
         app=self.app(dep)
-        with patch.object(dep,"verify_runtime",create=True,side_effect=RuntimeError("private")):
+        with patch.object(dep,"verify_runtime",side_effect=RuntimeError("private")):
             with self.assertRaises(DeploymentError):
                 async with app.router.lifespan_context(app):
                     self.fail("startup must not succeed")
-        with patch.object(dep,"verify_runtime",create=True,return_value={"verified":True}):
+        with patch.object(dep,"verify_runtime",return_value={"verified":True}):
             async with app.router.lifespan_context(app):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://private.example") as c:
                     self.assertEqual((await c.get("/ops/readiness-metrics")).status_code,404)
@@ -213,7 +219,7 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             store=NativeReadinessMetrics(Path(tmp)/"metrics.sqlite")
             dep=self.deployment()
             app=self.app(dep,metrics=store,monitor_interval=1,probe_deadline=1)
-            with patch.object(dep,"verify_runtime",create=True,side_effect=[
+            with patch.object(dep,"verify_runtime",side_effect=[
                     {"verified":True},RuntimeError("private")]) as verify:
                 async with app.router.lifespan_context(app):
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://private.example") as c:
@@ -225,3 +231,4 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((await c.get("/readyz")).status_code,503)
                         self.assertEqual((await c.get("/livez")).status_code,200)
                         self.assertEqual(verify.call_count,2)
+

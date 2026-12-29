@@ -151,19 +151,37 @@ def install_lease_rehearsal(database, role, *, expected_digest, isolated=False, 
             "activation_enabled": False}
 
 
+def _check_lease_runtime_connection(conn,role):
+    """Catalog and recovery checks in the actual application transaction."""
+    if conn.execute("SELECT session_user,current_user").fetchone() != (role, role):
+        raise RuntimeRoleError("runtime session identity mismatch")
+    for schema in _SIDECARS:
+        if conn.execute("SELECT pg_catalog.to_regnamespace(%s)", (schema,)).fetchone() != (None,):
+            raise RuntimeRoleError("lease rehearsal refuses recovery or billing sidecars")
+    _check_claim_guard(conn)
+    _check_candidate_acl(conn, role)
+    if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+                    ("recovery.quarantined",)).fetchone():
+        raise RuntimeRoleError("quarantined database cannot run lease rehearsal")
+
+
+def verify_lease_owner_connection(conn,owner,role):
+    """Separate read-only owner preflight; no grants or activation receipt."""
+    _offline(conn)
+    _inventory(conn, True)
+    _check_claim_guard(conn)
+    _check_candidate_acl(conn, role)
+    if _LeaseRole(owner,role)._inspect(conn,version=18):
+        raise RuntimeRoleError("candidate privileges incomplete")
+
+
 def verify_lease_role(database):
     """Read-only restricted-role self-inspection, no ledger access or grants."""
     if not isinstance(database, PostgresDatabase):
         raise TypeError("PostgresDatabase required")
     role = database.target.role
     with database.transaction(read_only=True) as conn:
-        if conn.execute("SELECT session_user,current_user").fetchone() != (role, role):
-            raise RuntimeRoleError("runtime session identity mismatch")
-        for schema in _SIDECARS:
-            if conn.execute("SELECT pg_catalog.to_regnamespace(%s)", (schema,)).fetchone() != (None,):
-                raise RuntimeRoleError("lease rehearsal refuses recovery or billing sidecars")
-        _check_claim_guard(conn)
-        _check_candidate_acl(conn, role)
+        _check_lease_runtime_connection(conn,role)
         if _LeaseRole(database, role, runtime_only=True)._inspect(conn, version=18):
             raise RuntimeRoleError("candidate privileges incomplete")
     return {"verified": True, "activation_enabled": False}
