@@ -15,6 +15,7 @@ from .postgres_runtime_role import ExecutionAdmissionRuntimeRole, RuntimeRoleErr
 from .postgres_recovery_verification import RecoveryVerificationError, _capture_rows, _tables
 from .postgres_supervisor_lease_candidate import (
     CANDIDATE, LEASE_SECONDS, _TABLE, _ACTIVE, _TERMINAL, _generation, _stamp, _token,
+    _CLAIM_GUARD_BODY, _CLAIM_GUARD_FUNCTION, _CLAIM_GUARD_TRIGGER,
 )
 
 _RELATION = _TABLE.split(".")[1]
@@ -89,6 +90,36 @@ def _check_candidate_acl(conn, role):
         raise RuntimeRoleError("unexpected lease relation grants")
 
 
+def _check_claim_guard(conn):
+    # Exact function body and ALWAYS BEFORE INSERT row trigger, owned by the
+    # native claim table owner, not security-definer or caller replaceable.
+    guard = conn.execute("""SELECT t.tgenabled,t.tgtype,t.tgnargs,t.tgqual IS NULL,
+        p.prosrc,p.prosecdef,p.proconfig,p.proowner=c.relowner,
+        p.prolang=(SELECT oid FROM pg_catalog.pg_language WHERE lanname='plpgsql')
+        FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+        JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+        WHERE t.tgrelid='uai_persistence.execution_claims'::regclass
+        AND t.tgname=%s AND NOT t.tgisinternal
+        AND p.oid=pg_catalog.to_regprocedure(%s)""",
+        (_CLAIM_GUARD_TRIGGER,_CLAIM_GUARD_FUNCTION+"()")).fetchone()
+    if guard != ("A",7,0,True,_CLAIM_GUARD_BODY,False,["search_path=pg_catalog"],True,True):
+        raise RuntimeRoleError("mandatory supervisor claim trigger missing or changed")
+    # The deferred FK and unique binding prevent a standalone committed
+    # renewal from authorizing a later native claim.
+    constraints = conn.execute("""SELECT
+        count(*) FILTER (WHERE c.contype='f' AND c.condeferrable AND c.condeferred
+            AND c.confrelid='uai_persistence.execution_claims'::regclass
+            AND c.confkey=ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute
+                WHERE attrelid=c.confrelid AND attname='claim_id')]),
+        count(*) FILTER (WHERE c.contype='u' AND NOT c.condeferrable)
+        FROM pg_catalog.pg_constraint c WHERE c.conrelid=%s::regclass
+        AND c.convalidated AND c.conkey=ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute
+            WHERE attrelid=c.conrelid AND attname='claim_id')]""",(_TABLE,)).fetchone()
+    if constraints != (1,1):
+        raise RuntimeRoleError("mandatory supervisor claim binding constraints missing or changed")
+
+
 def install_lease_rehearsal(database, role, *, expected_digest, isolated=False, writers_fenced=False):
     """One-shot additive DDL and only SELECT/INSERT grant, in a single owner transaction.
 
@@ -112,6 +143,7 @@ def install_lease_rehearsal(database, role, *, expected_digest, isolated=False, 
         conn.execute("REVOKE ALL ON TABLE "+_TABLE+" FROM PUBLIC")
         conn.execute(f'GRANT SELECT, INSERT ON TABLE {_TABLE} TO "{role}"')
         _inventory(conn, True)
+        _check_claim_guard(conn)
         _check_candidate_acl(conn, role)
         if candidate._inspect(conn, version=18):
             raise RuntimeRoleError("candidate privileges incomplete")
@@ -130,6 +162,7 @@ def verify_lease_role(database):
         for schema in _SIDECARS:
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)", (schema,)).fetchone() != (None,):
                 raise RuntimeRoleError("lease rehearsal refuses recovery or billing sidecars")
+        _check_claim_guard(conn)
         _check_candidate_acl(conn, role)
         if _LeaseRole(database, role, runtime_only=True)._inspect(conn, version=18):
             raise RuntimeRoleError("candidate privileges incomplete")
@@ -193,6 +226,7 @@ def _capture_lease_connection(conn, key, max_rows, *, held=False):
     """Private snapshot primitive for independently verified held restores."""
     _offline(conn, held=held)
     _inventory(conn, True)
+    _check_claim_guard(conn)
     conn.execute("SET LOCAL row_security = off")
     rows = conn.execute("SELECT tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at FROM "
         +_TABLE+" ORDER BY tenant_id,project_id,worker,generation LIMIT %s", (max_rows+1,)).fetchall()

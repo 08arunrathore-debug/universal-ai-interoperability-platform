@@ -884,6 +884,14 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             isolated=True,writers_fenced=True)
         test.assertFalse(installed["activation_enabled"])
         test.assertTrue(verify_lease_role(roles["execution"])["verified"])
+        with database.transaction() as conn:
+            conn.execute("ALTER TABLE uai_persistence.execution_claims DISABLE TRIGGER require_supervisor_claim_lease")
+        try:
+            with test.assertRaises(RuntimeRoleError):
+                verify_lease_role(roles["execution"])
+        finally:
+            with database.transaction() as conn:
+                conn.execute("ALTER TABLE uai_persistence.execution_claims ENABLE ALWAYS TRIGGER require_supervisor_claim_lease")
         with test.assertRaises(RecoveryVerificationError):
             install_lease_rehearsal(database,role,expected_digest=CANDIDATE.digest,
                 isolated=True,writers_fenced=True)
@@ -990,7 +998,18 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             preview=direct_service.preview(reviewer,lease_project,direct_id,worker.user_id)
             admitted=direct_service.approve(reviewer,lease_project,direct_id,worker.user_id,
                 binding=preview["binding"],consent=True)
+            before_claim=snapshot(lease_key)
+            # No lease at all, then an ordinary separately committed lease:
+            # neither can authorize a legacy native claim.
+            from platform_core.postgres_persistence import PersistenceError
+            with test.assertRaises(PersistenceError):
+                direct_service.claim(worker,lease_project,direct_id,binding=admitted["binding"])
+            test.assertEqual(snapshot(lease_key),before_claim)
             initial=candidate().acquire(worker,lease_project)
+            with test.assertRaises(PersistenceError):
+                direct_service.claim_next(worker,lease_project,[direct_id])
+            test.assertEqual(snapshot(lease_key),before_claim)
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],1)
             def lease_service(f):
                 return PostgresExecutionAdmission(roles["execution"],require_project_claim_fence=True,
                     isolated_lease_fence=f)
@@ -1031,6 +1050,10 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 expected_digest=graph["content_hash"])
             admitted=plain.approve(reviewer,lease_project,graph["workflow_id"],worker.user_id,
                 expected_digest=graph["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+            before_workflow=snapshot(lease_key)
+            with test.assertRaises(PersistenceError):
+                plain.worker_step(worker,lease_project,graph["workflow_id"],expected_digest=graph["content_hash"])
+            test.assertEqual(snapshot(lease_key),before_workflow)
             guarded=PostgresWorkflowScheduler(roles["execution"],outbox_database=roles["outbox"],
                 require_project_claim_fence=True,isolated_lease_fence=rotated)
             result=guarded.worker_step(worker,lease_project,graph["workflow_id"],expected_digest=graph["content_hash"])
@@ -1044,9 +1067,18 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 test.assertEqual(lease_final[name],[])
             test.assertEqual(len(lease_final["admissions"]),2)
             test.assertEqual(len(lease_final["claims"]),2)
+            from platform_core.postgres_supervisor_lease_host import IsolatedSupervisorLeaseHost
+            host=IsolatedSupervisorLeaseHost(roles["execution"],worker,lease_project,
+                outbox_database=roles["outbox"],isolated=True,expected_digest=CANDIDATE.digest)
+            test.assertEqual(host.acquire()["generation"],6)
+            test.assertEqual(host.claim_next(["absent"])["state"],"idle")
+            test.assertEqual(host.renew()["generation"],7)
+            test.assertEqual(host.release()["generation"],8)
             capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
         finally:
             with database.transaction() as conn:
+                conn.execute("DROP TRIGGER require_supervisor_claim_lease ON uai_persistence.execution_claims")
+                conn.execute("DROP FUNCTION uai_persistence.require_supervisor_claim_lease()")
                 conn.execute(f"DROP TABLE {candidate_table}")
         print("Isolated supervisor lease candidate: PostgreSQL race, expiry, recovery, stale fence and restricted role verified")
 

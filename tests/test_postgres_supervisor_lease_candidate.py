@@ -16,7 +16,7 @@ class SupervisorLeaseTests(AttemptFixture,unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.f.db.execute("""CREATE TABLE uai_persistence.supervisor_lease_events(
-            tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at,
+            tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at,claim_id,
             PRIMARY KEY(tenant_id,project_id,worker,generation))""")
         self.leases=PostgresSupervisorLeaseCandidate(self.database,isolated_candidate=True)
         p=patch("platform_core.postgres_supervisor_lease_candidate._clock",side_effect=lambda conn:self.clock)
@@ -160,6 +160,7 @@ class SupervisorLeaseTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(successor.generation,3)
         self.assertNotIn(successor.token,repr(result))
         self.assertFalse(result["dispatch_enabled"])
+        self.assertEqual(self.f.db.execute("SELECT claim_id FROM uai_persistence.supervisor_lease_events WHERE generation=3").fetchone(),(result["claim_id"],))
         self.assertEqual(self.rows(),[("worker",1,"acquired"),("worker",2,"renewed"),
                                       ("worker",3,"renewed")])
 
@@ -211,3 +212,4 @@ class SupervisorLeaseTests(AttemptFixture,unittest.TestCase):
                              binding=admitted["binding"])
         self.assertEqual(result["private_lease_fence"].generation,3)
         self.assertFalse(result["dispatch_enabled"])
+        self.assertEqual(self.f.db.execute("SELECT claim_id FROM uai_persistence.supervisor_lease_events WHERE generation=3").fetchone(),(result["claim_id"],))

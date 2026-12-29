@@ -730,3 +730,40 @@ real serializable direct claim before the supervision lock, renews on
 an independent connection, verifies rejection and unchanged native
 records, then exercises a valid cohort and workflow worker claim with
 rotated fences and terminal reconciliation.
+
+## Mandatory isolated supervisor claim guard and private host
+
+The isolated candidate DDL now installs an ALWAYS BEFORE INSERT row
+trigger on the native execution claim table. Every native claim writer
+(including legacy direct, cohort and workflow callers) must insert a
+claim-specific renewed lease event first. The trigger matches the exact
+tenant, project, worker and unique native claim ID, checks the preceding
+active generation, token rotation, database clock and latest generation.
+A unique optional claim ID on the lease event has a deferred foreign key
+to the native claim. A renewal referencing an uncreated claim cannot
+commit alone, and an existing claim ID cannot be reused. The transaction
+still atomically commits native claim, audit, outbox and lease rotation;
+ordinary lifecycle renewals carry no claim ID and confer no claim rights.
+
+The isolated installer, restricted role inspection and offline checkpoint
+verify the exact guard function and enabled trigger plus the binding
+constraints. The DDL pin has changed: prior isolated candidate snapshots
+and archives are not silently accepted under the new digest. The supported
+v18/v19 migration chains and normal deployments are unchanged. The guard
+does not replace native authorization or protect against a malicious
+trusted database owner or direct credential holder fabricating records.
+
+Trusted in-process `IsolatedSupervisorLeaseHost` pins the candidate digest
+and one worker/project, verifies the restricted profile before explicit
+acquisition, serializes host operations and adopts a returned successor
+only after a successful claim/renewal. It removes private fence objects
+from direct, cohort, bounded supervision and workflow receipts. Errors or
+uncertain commits permanently stop that host and require inspection; there
+is no automatic release, retry, recovery, dispatch or token persistence.
+
+Required live PostgreSQL acceptance rejects legacy claims both without
+and with an ordinary active lease, rejects a legacy workflow claim,
+checks disabled-trigger detection, and exercises the private host
+lifecycle. The existing stale snapshot and encrypted archive acceptance
+remain required. Listener/CLI activation, final production role/migration
+review, and indefinite operation remain outside this isolated implementation.

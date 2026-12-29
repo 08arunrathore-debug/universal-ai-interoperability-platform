@@ -467,16 +467,16 @@ class PostgresExecutionAdmission:
             else:
                 supervision_check()
         rotated=None
+        fence=str(uuid4())
         if self._lease_fence is not None:
             from .postgres_supervisor_lease_candidate import require_claim_lease
             if supervision_check is not None:
                 raise ValueError("isolated lease cannot share a separate connection guard")
             if lease_check is not None:
                 lease_check()
-            rotated=require_claim_lease(conn,principal,project,self._lease_fence,advance=True)
+            rotated=require_claim_lease(conn,principal,project,self._lease_fence,claim_id=fence)
             if lease_check is not None:
                 lease_check()
-        fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,principal.user_id,stored,fence,_now()))
