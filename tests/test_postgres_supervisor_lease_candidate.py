@@ -213,3 +213,36 @@ class SupervisorLeaseTests(AttemptFixture,unittest.TestCase):
         self.assertEqual(result["private_lease_fence"].generation,3)
         self.assertFalse(result["dispatch_enabled"])
         self.assertEqual(self.f.db.execute("SELECT claim_id FROM uai_persistence.supervisor_lease_events WHERE generation=3").fetchone(),(result["claim_id"],))
+
+    def test_idle_renewal_requires_live_exact_fence_and_clear_project(self):
+        self.clear()
+        first=self.leases.acquire(self.w,"p")
+        self.clock+=timedelta(seconds=10)
+        second=self.leases.renew_idle(self.w,"p",first)
+        self.assertEqual(second.generation,2)
+        self.assertNotEqual(second.token,first.token)
+        self.assertEqual(self.leases.inspect(self.r,"p",self.w.user_id)["expires_at"],self.clock.timestamp()+30)
+        with self.assertRaises(Conflict):
+            self.leases.renew_idle(self.w,"p",first)
+        ident=self.task("idle-renewal-barrier")
+        admitted=self.admit(ident)
+        self.service.claim(self.w,"p",ident,binding=admitted["binding"])
+        with self.assertRaises(Conflict):
+            self.leases.renew_idle(self.w,"p",second)
+        self.clock+=timedelta(seconds=30)
+        with self.assertRaises(Conflict):
+            self.leases.renew_idle(self.w,"p",second)
+        self.assertEqual(self.rows(),[("worker",1,"acquired"),("worker",2,"renewed")])
+
+    def test_idle_renewal_expiry_and_failed_write_no_takeover(self):
+        from platform_core.postgres_persistence import PersistenceError
+        self.clear()
+        fence=self.leases.acquire(self.w,"p")
+        self.f.fail=("INSERT INTO uai_persistence.supervisor_lease_events","08006")
+        with self.assertRaises(PersistenceError):
+            self.leases.renew_idle(self.w,"p",fence)
+        self.f.fail=None
+        self.clock+=timedelta(seconds=30)
+        with self.assertRaises(Conflict):
+            self.leases.renew_idle(self.w,"p",fence)
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])

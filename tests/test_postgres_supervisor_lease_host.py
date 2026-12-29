@@ -55,3 +55,24 @@ class LeaseHostTests(unittest.TestCase):
             self.host.renew()
         with self.assertRaises(Conflict):
             self.host.renew()
+
+    def test_idle_renewal_adopts_only_committed_successor(self):
+        self.host.acquire()
+        self.lifecycle.return_value.renew_idle.return_value=self.second
+        result=self.host.renew_idle()
+        self.assertEqual(result,dict(state="active",generation=4,dispatch_enabled=False))
+        self.lifecycle.return_value.renew_idle.assert_called_once_with(self.worker,"project",self.first)
+        self.lifecycle.return_value.renew.assert_not_called()
+        self.host.release()
+        self.lifecycle.return_value.release.assert_called_once_with(self.worker,"project",self.second)
+
+    def test_uncertain_idle_renewal_consumes_host(self):
+        self.host.acquire()
+        self.lifecycle.return_value.renew_idle.side_effect=RuntimeError("uncertain")
+        with self.assertRaises(RuntimeError):
+            self.host.renew_idle()
+        for action in (self.host.renew_idle,self.host.release,self.host.renew):
+            with self.assertRaises(Conflict):
+                action()
+        self.lifecycle.return_value.release.assert_not_called()
+        self.lifecycle.return_value.renew_idle.assert_called_once()

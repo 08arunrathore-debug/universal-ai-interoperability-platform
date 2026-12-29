@@ -958,6 +958,8 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 candidate().acquire(expired_worker,project)
             with test.assertRaises(Conflict):
                 candidate().renew(expired_worker,project,SupervisorLeaseFence(1,"a"*32))
+            with test.assertRaises(Conflict):
+                candidate().renew_idle(expired_worker,project,SupervisorLeaseFence(1,"a"*32))
             test.assertEqual(candidate().recover_expired(reviewer,project,expired_worker.user_id,
                 expected_generation=1,consent=True)["generation"],2)
             next_fence=candidate().acquire(expired_worker,project)
@@ -1039,6 +1041,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             rotated=claimed["private_lease_fence"]
             test.assertEqual(rotated.generation,3)
             test.assertFalse(claimed["dispatch_enabled"])
+            pending_snapshot=snapshot(lease_key)
+            with test.assertRaises(Conflict):
+                candidate().renew_idle(worker,lease_project,rotated)
+            test.assertEqual(snapshot(lease_key),pending_snapshot)
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],3)
             quarantine(direct_id,claimed["claim_id"],scope=lease_project)
             workflow_task=intents.submit(writer,lease_project,"agent","Lease workflow fixture","lease-workflow",
                 ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
@@ -1097,9 +1104,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 with database.transaction() as conn:
                     conn.execute("ALTER TABLE uai_persistence.execution_claims ENABLE ALWAYS TRIGGER require_supervisor_claim_lease")
 
-            async def run_listener(ids,expected,*,selected_deployment=deployment,selected_project=lease_project,workflow_pin=None,workflow_pins=None):
+            async def run_listener(ids,expected,*,selected_deployment=deployment,selected_project=lease_project,workflow_pin=None,workflow_pins=None,
+                                   max_rounds=1,renew_between_rounds=False):
                 service=NativeIsolatedLeaseService(selected_deployment,worker,selected_project,ids,
-                    workflow_pin=workflow_pin,workflow_pins=workflow_pins,max_rounds=1)
+                    workflow_pin=workflow_pin,workflow_pins=workflow_pins,max_rounds=max_rounds,
+                    interval_seconds=0.1,renew_between_rounds=renew_between_rounds)
                 app=service.create_app()
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                               base_url="https://private.example") as client:
@@ -1115,12 +1124,21 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                         test.assertFalse(reply.json()["dispatch_enabled"])
                         test.assertNotIn("claim_id",reply.text)
                         test.assertNotIn("private_lease_fence",reply.text)
+                        test.assertNotIn("generation",reply.json())
+                        if renew_between_rounds:
+                            test.assertEqual(reply.json()["idle_renewals"],service.report()["idle_renewals"])
+                        else:
+                            test.assertNotIn("idle_renewals",reply.json())
                         test.assertEqual((await client.get("/readyz")).status_code,503)
                         test.assertEqual((await client.post("/ops/lease-status")).status_code,503)
                 return service.report()
 
-            test.assertEqual(asyncio.run(run_listener(["absent"],"poll_limit"))["lease_state"],"released")
-            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],10)
+            idle_before=snapshot(lease_key)
+            idle_report=asyncio.run(run_listener(["absent"],"poll_limit",max_rounds=3,renew_between_rounds=True))
+            test.assertEqual(idle_report["lease_state"],"released")
+            test.assertEqual(idle_report["idle_renewals"],2)
+            test.assertEqual(snapshot(lease_key),idle_before)
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],12)
             capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
 
             task=intents.submit(writer,lease_project,"agent","Lease listener fixture","lease-listener",
@@ -1134,11 +1152,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             test.assertEqual(report["claim"]["task_id"],listener_id)
             test.assertEqual(report["lease_state"],"retained")
             test.assertNotIn("private_lease_fence",report["claim"])
-            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],12)
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],14)
             quarantine(listener_id,report["claim"]["claim_id"],scope=lease_project)
             # Even terminal native reconciliation does not release the lease.
             test.assertEqual(asyncio.run(run_listener(["absent"],"inspection_required"))["lease_state"],"unknown")
-            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],12)
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],14)
             with test.assertRaises(RecoveryVerificationError):
                 capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
 
@@ -1188,7 +1206,11 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 selected_project=workflow_project,workflow_pin=workflow_pin))["lease_state"],"released")
             options=dict(selected_deployment=workflow_deployment,selected_project=workflow_project,
                          workflow_pins=(idle_pin,workflow_pin))
-            test.assertEqual(asyncio.run(run_listener(None,"poll_limit",**options))["lease_state"],"released")
+            idle_before=snapshot(workflow_key)
+            idle_report=asyncio.run(run_listener(None,"poll_limit",max_rounds=2,renew_between_rounds=True,**options))
+            test.assertEqual(idle_report["lease_state"],"released")
+            test.assertEqual(idle_report["idle_renewals"],1)
+            test.assertEqual(snapshot(workflow_key),idle_before)
             plain=scheduler()
             preview=plain.preview(reviewer,workflow_project,graph["workflow_id"],worker.user_id,
                 expected_digest=graph["content_hash"])
@@ -1199,7 +1221,7 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             test.assertEqual(report["workflow_id"],workflow_pin.workflow_id)
             test.assertEqual(report["content_hash"],workflow_pin.expected_digest)
             test.assertEqual(report["lease_state"],"retained")
-            test.assertEqual(candidate().inspect(reviewer,workflow_project,worker.user_id)["generation"],6)
+            test.assertEqual(candidate().inspect(reviewer,workflow_project,worker.user_id)["generation"],7)
             quarantine(workflow_task_id,report["claim"]["claim_id"],scope=workflow_project)
             test.assertEqual(asyncio.run(run_listener(None,"inspection_required",**options))["lease_state"],"unknown")
             final=snapshot(workflow_key)

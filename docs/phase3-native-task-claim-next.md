@@ -897,3 +897,45 @@ rotation, stable sweep order, claim retention, receipt mismatch, stop,
 completion and redaction. This is still isolated candidate operation:
 no production activation, cross-project cohorts, automatic renewal,
 unbounded polling, dispatch or recovery.
+
+## Opt-in bounded idle lease renewal
+
+The private launcher optionally accepts the JSON boolean
+`"renew_between_rounds": true` (default false). The in-process service
+accepts the same explicit flag. It applies to all three isolated modes
+without changing their pins, roles, maximum 10 rounds or 0.1–2 second
+delay. After a fully observed nonterminal idle/completed sweep and its
+cooldown, if another round is authorized and no stop is requested, the
+same single-use host rotates the current lease. At most nine idle
+renewals can occur per invocation; there is no renewal within a sweep,
+on the last round, after a claim, after full completion, or on a
+partial or uncertain result.
+
+The new `renew_idle` candidate operation uses a fresh serializable
+transaction, current worker authorization, the existing shared
+project/worker advisory lock, the exact current generation/token and
+database-clock expiry, plus the project-wide pending-claim predicate
+in the same transaction. It appends a non-claim renewal event and
+rotates the private fence; any unresolved claim, expired or stale fence,
+contention, revoked role or uncertain commit stops the run. No native
+claim, dispatch consent, reservation, attempt or outbox acknowledgement
+is created by renewal. The explicit existing lifecycle renewal remains
+unchanged for trusted in-process callers.
+
+The listener adopts the successor only after confirmed commit. When
+opted in, aggregate HTTP status and the private report include
+`idle_renewals` (confirmed rotations only); no generation, identity,
+token or private receipt is exposed over HTTP. A stop during a renewal
+drains the transaction and retains the lease without another round;
+failure or invalid receipt leaves the state inspection-required with
+no retry or release. Renewal does not extend an already expired lease
+or enable takeover. The 30-second database-clock deadline still
+applies even during a long sweep. No background heartbeat, indefinite
+daemon, production activation, dispatch or automatic recovery is added.
+
+The real disposable PostgreSQL fixture exercises a three-round task
+idle run and a two-round ordered workflow cohort, exact lease generation
+increments, unchanged native evidence, expiry and pending-claim renewal
+denial. Unit tests cover the same transactional predicates, stale and
+uncertain outcomes, private fence adoption, strict config opt-in,
+stable order, default compatibility and cooperative stop.
