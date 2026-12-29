@@ -1,0 +1,173 @@
+"""Opt-in isolated execution-only listener; no HTTP claim or activation API."""
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+import math
+import ssl
+from threading import Event, Lock
+
+from fastapi import FastAPI
+
+from .context_store import Principal, _identifier
+from .native_deployment import NativeDeployment, guard_native_listener
+from .postgres_execution_admission import MAX_CLAIM_COHORT
+from .postgres_supervisor_lease_candidate import CANDIDATE
+from .postgres_supervisor_lease_host import IsolatedSupervisorLeaseHost
+from .postgres_workload_api import _ServiceDatabase
+
+
+@dataclass(frozen=True)
+class _TLSFiles:
+    certificate: Path
+    key: Path
+
+
+class NativeIsolatedLeaseService:
+    """Single-use, bounded, host-configured task cohort under a durable lease.
+
+    Only aggregate readiness/status is exposed. No request can acquire, renew,
+    release or recover a lease, change pins, authorize execution, or dispatch.
+    A claim or uncertain shutdown retains the lease for independent review.
+    """
+
+    def __init__(self,deployment,worker,project,task_ids,*,max_rounds=1,interval_seconds=1.0):
+        if (type(deployment) is not NativeDeployment
+                or deployment.isolated_lease_digest!=CANDIDATE.digest
+                or set(deployment.databases)!={"execution"}
+                or type(worker) is not Principal
+                or type(task_ids) not in (list,tuple) or not 1<=len(task_ids)<=MAX_CLAIM_COHORT
+                or type(max_rounds) is not int or not 1<=max_rounds<=10
+                or type(interval_seconds) not in (int,float) or not math.isfinite(interval_seconds)
+                or not 0.1<=interval_seconds<=2):
+            raise ValueError("explicit isolated lease listener and bounded task cohort required")
+        for value in (worker.tenant_id,worker.user_id,project,*task_ids):
+            _identifier(value,"lease listener scope")
+        if len(set(task_ids))!=len(task_ids):
+            raise ValueError("duplicate task pin")
+        self.deployment=deployment
+        self._task_ids=tuple(task_ids)
+        self._max_rounds=max_rounds
+        self._interval=interval_seconds
+        self._host=IsolatedSupervisorLeaseHost(
+            _ServiceDatabase(deployment.runtime_database("execution"),worker),worker,project,
+            isolated=True,expected_digest=CANDIDATE.digest)
+        self._lock=Lock()
+        self._stop=Event()
+        self._app_built=False
+        self._started=False
+        self._state="ready"
+        self._lease_state="unacquired"
+        self._rounds_started=0
+        self._rounds_finished=0
+        self._report=None
+
+    def create_app(self,*,monitor_interval=5,probe_deadline=10):
+        """Trusted private host only; ASGI lifespan is mandatory."""
+        if monitor_interval is None:
+            raise ValueError("continuous runtime monitoring required")
+        with self._lock:
+            if self._app_built:
+                raise RuntimeError("isolated lease listener is single-use")
+            app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+            guard_native_listener(app,self.deployment,monitor_interval=monitor_interval,
+                                  probe_deadline=probe_deadline,_lease_service=self)
+            self._app_built=True
+            return app
+
+    def prepare_listener(self,*,port,certificate,key,monitor_interval=5,probe_deadline=10):
+        """Build (but do not start) one loopback TLS 1.3 Uvicorn listener."""
+        import uvicorn
+        from .native_content_service import _private, _check_server_certificate
+        if type(port) is not int or not 1024<=port<=65535:
+            raise ValueError("explicit private listener port required")
+        files=_TLSFiles(_private(certificate),_private(key))
+        if files.certificate==files.key:
+            raise ValueError("separate server certificate and key required")
+        self.deployment.verify_runtime()
+        _check_server_certificate(files)
+        app=self.create_app(monitor_interval=monitor_interval,probe_deadline=probe_deadline)
+        server=uvicorn.Config(app,host="127.0.0.1",port=port,http="h11",lifespan="on",
+            proxy_headers=False,access_log=False,log_level="warning",workers=1,reload=False,
+            ssl_certfile=str(files.certificate),ssl_keyfile=str(files.key),ssl_keyfile_password="",
+            timeout_keep_alive=5,timeout_graceful_shutdown=60,limit_concurrency=16)
+        server.load()
+        server.ssl.minimum_version=ssl.TLSVersion.TLSv1_3
+        return server
+
+    def status(self):
+        with self._lock:
+            return dict(state=self._state,lease_state=self._lease_state,rounds_started=self._rounds_started,
+                        rounds_finished=self._rounds_finished,dispatch_enabled=False)
+
+    def report(self):
+        """Trusted process-only claim receipt; never served over HTTP."""
+        with self._lock:
+            return deepcopy(self._report)
+
+    def _begin(self):
+        with self._lock:
+            if self._started:
+                raise RuntimeError("isolated lease listener cannot restart")
+            self._started=True
+
+    def _finish(self,state,lease_state,claim=None):
+        with self._lock:
+            self._state=state
+            self._lease_state=lease_state
+            self._report=dict(state=state,lease_state=lease_state,claim=claim,
+                              rounds=self._rounds_finished,dispatch_enabled=False)
+
+    def _run(self):
+        with self._lock:
+            if not self._started or self._state!="ready":
+                raise RuntimeError("isolated lease run not authorized or already consumed")
+            self._state="running"
+        try:
+            if self._stop.is_set():
+                self._finish("stopped","unacquired")
+                return
+            with self._lock:
+                self._lease_state="unknown"
+            self._host.acquire()
+            with self._lock:
+                self._lease_state="retained"
+            for index in range(self._max_rounds):
+                if self._stop.is_set():
+                    self._finish("inspection_required","retained")
+                    return
+                with self._lock:
+                    self._rounds_started+=1
+                result=self._host.claim_next(list(self._task_ids))
+                if (type(result) is not dict or result.get("dispatch_enabled") is not False
+                        or result.get("state") not in ("idle","claim_acquired")):
+                    raise ValueError("invalid isolated claim receipt")
+                claim=result.get("claim")
+                if result["state"]=="claim_acquired":
+                    expected={"task_id","claim_id","binding","reserved_tokens","dispatch_enabled"}
+                    if (type(claim) is not dict or set(claim)!=expected or claim["task_id"] not in self._task_ids
+                            or claim["dispatch_enabled"] is not False):
+                        raise ValueError("invalid isolated claim receipt")
+                    _identifier(claim["claim_id"],"claim ID")
+                    with self._lock:
+                        self._rounds_finished+=1
+                    self._finish("claim_acquired","retained",claim)
+                    return
+                if claim is not None:
+                    raise ValueError("unexpected idle claim")
+                with self._lock:
+                    self._rounds_finished+=1
+                if self._stop.is_set() or (index+1<self._max_rounds and self._stop.wait(self._interval)):
+                    self._finish("inspection_required","retained")
+                    return
+            # Only a fully confirmed idle limit permits a release. No renewal,
+            # replay, implicit takeover or release on a partial/uncertain run.
+            with self._lock:
+                self._lease_state="unknown"
+            self._host.release()
+            self._finish("poll_limit","released")
+        except BaseException:
+            self._finish("inspection_required","unknown")
+            raise
+
+    def _request_stop(self):
+        self._stop.set()

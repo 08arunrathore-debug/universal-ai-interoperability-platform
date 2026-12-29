@@ -1074,7 +1074,72 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             test.assertEqual(host.claim_next(["absent"])["state"],"idle")
             test.assertEqual(host.renew()["generation"],7)
             test.assertEqual(host.release()["generation"],8)
+
+            # Required isolated listener acceptance: real restricted role and
+            # verify-full PostgreSQL TLS with the actual ASGI lifespan gate.
+            import asyncio
+            import httpx
+            from platform_core.native_deployment import NativeDeployment, NativeEndpoint
+            from platform_core.native_isolated_lease_service import NativeIsolatedLeaseService
+            with database.transaction(read_only=True) as conn:
+                endpoint=NativeEndpoint(conn.info.host,int(conn.info.port))
+            deployment=NativeDeployment(endpoint,{"execution":roles["execution"]},
+                isolated_lease=True,isolated_lease_digest=CANDIDATE.digest)
+            test.assertEqual(deployment.verify_owner(database)["candidate_digest"],CANDIDATE.digest)
+            test.assertTrue(deployment.verify_runtime()["verified"])
+            with database.transaction() as conn:
+                conn.execute("ALTER TABLE uai_persistence.execution_claims DISABLE TRIGGER require_supervisor_claim_lease")
+            try:
+                with test.assertRaises(RuntimeRoleError):
+                    with deployment.runtime_database("execution").transaction(read_only=True):
+                        test.fail("guard drift must deny even ordinary transactions")
+            finally:
+                with database.transaction() as conn:
+                    conn.execute("ALTER TABLE uai_persistence.execution_claims ENABLE ALWAYS TRIGGER require_supervisor_claim_lease")
+
+            async def run_listener(ids,expected):
+                service=NativeIsolatedLeaseService(deployment,worker,lease_project,ids,max_rounds=1)
+                app=service.create_app()
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                              base_url="https://private.example") as client:
+                    test.assertEqual((await client.get("/readyz")).status_code,503)
+                    async with app.router.lifespan_context(app):
+                        async def until_terminal():
+                            while service.report() is None:
+                                await asyncio.sleep(0.01)
+                        await asyncio.wait_for(until_terminal(),timeout=30)
+                        reply=await client.get("/ops/lease-status")
+                        test.assertEqual(reply.status_code,200)
+                        test.assertEqual(reply.json()["state"],expected)
+                        test.assertFalse(reply.json()["dispatch_enabled"])
+                        test.assertNotIn("claim_id",reply.text)
+                        test.assertNotIn("private_lease_fence",reply.text)
+                        test.assertEqual((await client.get("/readyz")).status_code,503)
+                        test.assertEqual((await client.post("/ops/lease-status")).status_code,503)
+                return service.report()
+
+            test.assertEqual(asyncio.run(run_listener(["absent"],"poll_limit"))["lease_state"],"released")
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],10)
             capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
+
+            task=intents.submit(writer,lease_project,"agent","Lease listener fixture","lease-listener",
+                ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+            listener_id=task["task_id"]
+            intents.decide(reviewer,lease_project,listener_id,True,expected_revision=1,binding=task["binding"])
+            preview=direct_service.preview(reviewer,lease_project,listener_id,worker.user_id)
+            direct_service.approve(reviewer,lease_project,listener_id,worker.user_id,
+                binding=preview["binding"],consent=True)
+            report=asyncio.run(run_listener([listener_id],"claim_acquired"))
+            test.assertEqual(report["claim"]["task_id"],listener_id)
+            test.assertEqual(report["lease_state"],"retained")
+            test.assertNotIn("private_lease_fence",report["claim"])
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],12)
+            quarantine(listener_id,report["claim"]["claim_id"],scope=lease_project)
+            # Even terminal native reconciliation does not release the lease.
+            test.assertEqual(asyncio.run(run_listener(["absent"],"inspection_required"))["lease_state"],"unknown")
+            test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],12)
+            with test.assertRaises(RecoveryVerificationError):
+                capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
         finally:
             with database.transaction() as conn:
                 conn.execute("DROP TRIGGER require_supervisor_claim_lease ON uai_persistence.execution_claims")

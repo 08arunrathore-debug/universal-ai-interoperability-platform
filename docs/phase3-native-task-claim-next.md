@@ -767,3 +767,46 @@ checks disabled-trigger detection, and exercises the private host
 lifecycle. The existing stale snapshot and encrypted archive acceptance
 remain required. Listener/CLI activation, final production role/migration
 review, and indefinite operation remain outside this isolated implementation.
+
+## Controlled isolated task-claim listener
+
+The private `NativeIsolatedLeaseService` is an explicitly configured
+single-use ASGI listener, bound to one service principal, one project and
+1–32 ordered task IDs. A dedicated `NativeDeployment` requires
+`isolated_lease=True`, the current exact candidate DDL digest, v18 and
+exactly the execution role. It refuses v19/recovery activation and cannot
+be used by ordinary native listener factories. The separate read-only
+owner preflight verifies the ledger, catalog, guard and role inventory;
+no owner connection is retained by the service. Restricted-role startup
+and continuous readiness probes verify the lease profile. Each actual
+application transaction rechecks the pinned TLS endpoint, session role,
+recovery sidecars, quarantine, mandatory guard and candidate ACL.
+
+The listener runs at most ten rounds at 0.1–2-second intervals under
+the private lease host, with no automatic renewal. A fully confirmed
+idle limit is the only path that releases its lease. A confirmed claim
+stops the run with the lease retained, and a readiness loss, incomplete
+shutdown or uncertain operation never attempts release, recovery or
+retry. Startup and shutdown use the existing readiness gate; shutdown
+drains in-flight database work rather than cancelling a potentially
+committed claim. Durable lease history provides the cross-host restart
+barrier even after native claim reconciliation. Actual database
+authorization and claim constraints remain authoritative.
+
+Only GET health and aggregate `/ops/lease-status` are exposed. The
+trusted in-process report contains the claim receipt but not the lease
+token; HTTP exposes neither identity nor claim metadata. The optional
+programmatic listener preparation enforces one loopback Uvicorn
+worker, TLS 1.3, private certificate/key files, no proxy headers and
+mandatory lifespan. No HTTP mutation routes or docs are installed.
+The operator must still separately verify owner preflight and fence
+other writers on a disposable isolated target. This does not grant
+production activation, provide a CLI config/launcher, enable ordinary
+task/workflow listeners, recovery activation, or dispatch.
+
+The required PostgreSQL fixture exercises actual verify-full runtime
+connections, owner inspection, per-transaction disabled-trigger denial,
+clean idle release, a real claim through the isolated ASGI lifespan, and
+restart refusal after native reconciliation. The final unresolved
+lease is deliberately retained in the disposable fixture and proves
+offline checkpoint refusal.

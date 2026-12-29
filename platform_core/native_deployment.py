@@ -83,13 +83,14 @@ class NativeEndpoint:
 
 class _VerifiedRuntimeDatabase(PostgresDatabase):
     """Use the reviewed endpoint on every actual application transaction."""
-    def __init__(self,database,endpoint,schema_version=18,*,profile=None,recovery_activation=None):
+    def __init__(self,database,endpoint,schema_version=18,*,profile=None,recovery_activation=None,isolated_lease_digest=None):
         self.target=database.target
         self._base=database
         self._endpoint=endpoint
         self._schema_version=schema_version
         self._profile=profile
         self._recovery_activation=recovery_activation
+        self._isolated_lease_digest=isolated_lease_digest
 
     @contextmanager
     def transaction(self,*,read_only=False,migration=False):
@@ -101,6 +102,11 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
                 raise DeploymentError("runtime session identity mismatch")
             if conn.execute("SELECT pg_catalog.to_regnamespace(%s)",("uai_recovery_hold",)).fetchone()!=(None,):
                 raise DeploymentError("offline recovery hold")
+            if self._isolated_lease_digest is not None:
+                # Verify the candidate on every real transaction, not only
+                # the periodic probe. No schema/role mutation is allowed.
+                from .postgres_supervisor_lease_profile import _check_lease_runtime_connection
+                _check_lease_runtime_connection(conn,self.target.role)
             if self._schema_version==19:
                 if self._recovery_activation is not None:
                     from .postgres_v19_runtime_activation import verify_recovered_runtime
@@ -115,7 +121,8 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
 
 class NativeDeployment:
     """Fixed role inventory for one listener; no owner credentials retained."""
-    def __init__(self,endpoint,databases,*,schema_version=18,recovery_activation=None):
+    def __init__(self,endpoint,databases,*,schema_version=18,recovery_activation=None,
+                 isolated_lease_digest=None,isolated_lease=False):
         if (type(endpoint) is not NativeEndpoint or type(databases) is not dict or not databases
                 or not set(databases)<=set(_PROFILES)
                 or any(not isinstance(db,PostgresDatabase) for db in databases.values())
@@ -127,10 +134,20 @@ class NativeDeployment:
         if recovery_activation is not None and (schema_version!=19 or not isinstance(recovery_activation,str)
                 or not re.fullmatch(r"[a-f0-9]{64}",recovery_activation)):
             raise ValueError("explicit v19 activation digest required")
+        if type(isolated_lease) is not bool:
+            raise ValueError("explicit isolated lease consent required")
+        if isolated_lease or isolated_lease_digest is not None:
+            from .postgres_supervisor_lease_candidate import CANDIDATE
+            if (isolated_lease is not True or isolated_lease_digest!=CANDIDATE.digest
+                    or schema_version!=18 or recovery_activation is not None
+                    or set(databases)!={"execution"}):
+                raise ValueError("isolated lease listener requires exact candidate and execution-only v18 target")
+        self.isolated_lease_digest=isolated_lease_digest
         self.recovery_activation=recovery_activation
         self.endpoint=endpoint
         self.schema_version=schema_version
-        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint,schema_version,profile=name,recovery_activation=recovery_activation)
+        self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint,schema_version,profile=name,recovery_activation=recovery_activation,
+                                                                     isolated_lease_digest=isolated_lease_digest)
                                          for name,db in databases.items()})
 
     def runtime_database(self,profile):
@@ -150,6 +167,11 @@ class NativeDeployment:
                 self.endpoint.check(conn)
                 if conn.execute("SELECT session_user, current_user").fetchone()!=(owner.target.role,owner.target.role):
                     raise DeploymentError("owner session identity mismatch")
+                if self.isolated_lease_digest is not None:
+                    from .postgres_supervisor_lease_profile import verify_lease_owner_connection
+                    verify_lease_owner_connection(conn,owner,targets[0].target.role)
+                    return {"verified":True,"schema_version":18,"profiles":["execution"],
+                            "candidate_digest":self.isolated_lease_digest,"activation_enabled":False}
                 if self.schema_version==19:
                     from .postgres_v19_recovery_candidate import _verify_candidate_schema
                     _verify_candidate_schema(conn)
@@ -186,6 +208,11 @@ class NativeDeployment:
 
     def verify_runtime(self):
         """Fresh actual-role catalog and TLS checks, no migration owner needed."""
+        if self.isolated_lease_digest is not None:
+            from .postgres_supervisor_lease_profile import verify_lease_role
+            verify_lease_role(self.runtime_database("execution"))
+            return {"verified":True,"profiles":["execution"],"candidate_digest":self.isolated_lease_digest,
+                    "activation_enabled":False}
         for name,db in self.databases.items():
             profile=_PROFILES[name](db,db.target.role,runtime_only=True)
             if self.schema_version==19:
@@ -267,7 +294,7 @@ async def _run_supervision(state,service):
         await asyncio.to_thread(service._run)
     except Exception:
         # Do not place database errors or private claim metadata in logs.
-        _LOG.warning("native workflow supervision failed; operator inspection required")
+        _LOG.warning("native supervision failed; operator inspection required")
     finally:
         _close_readiness(state)
 
@@ -281,7 +308,7 @@ class _ReadinessGate:
             return await self.app(scope,receive,send)
         if scope["path"]=="/livez" and scope["method"]=="GET":
             return await JSONResponse({"status":"alive"},headers={"Cache-Control":"no-store"})(scope,receive,send)
-        if (scope["path"]=="/ops/workflow-status" and scope["method"]=="GET"
+        if (scope["path"]==self.state["status_path"] and scope["method"]=="GET"
                 and self.state.get("workflow_service") is not None):
             return await JSONResponse(self.state["workflow_service"].status(),
                 headers={"Cache-Control":"no-store"})(scope,receive,send)
@@ -315,7 +342,7 @@ class _ReadinessGate:
 
 
 def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=30,metrics=None,
-                          _workflow_service=None):
+                          _workflow_service=None,_lease_service=None):
     """Install before serving; operator must separately run owner preflight.
 
     Readiness failure latches the listener closed until controlled restart.
@@ -329,12 +356,24 @@ def guard_native_listener(app,deployment,*,monitor_interval=None,probe_deadline=
     if (monitor_interval is not None and (type(monitor_interval) is not int or not 1<=monitor_interval<=300)
             or type(probe_deadline) is not int or not 1<=probe_deadline<=60):
         raise ValueError("bounded readiness timing required")
+    if _lease_service is not None:
+        from .native_isolated_lease_service import NativeIsolatedLeaseService
+        if (type(_lease_service) is not NativeIsolatedLeaseService
+                or _workflow_service is not None or _lease_service.deployment is not deployment
+                or deployment.isolated_lease_digest is None or monitor_interval is None
+                or app.routes):
+            raise ValueError("isolated claim-only listener with continuous monitoring required")
+    elif deployment.isolated_lease_digest is not None:
+        raise ValueError("isolated lease deployment requires its dedicated listener")
     if _workflow_service is not None:
         from .native_workflow_service import NativeWorkflowService
         if (type(_workflow_service) is not NativeWorkflowService
                 or _workflow_service.deployment is not deployment or monitor_interval is None):
             raise ValueError("explicit continuously monitored workflow service required")
-    state={"ready":False,"lock":None,"interval":monitor_interval,
+    status_path="/ops/lease-status" if _lease_service is not None else "/ops/workflow-status"
+    if _lease_service is not None:
+        _workflow_service=_lease_service
+    state={"status_path":status_path,"ready":False,"lock":None,"interval":monitor_interval,
            "deadline":probe_deadline,"checked":0.0,"metrics":metrics,"workflow_service":_workflow_service}
     previous=app.router.lifespan_context
 
