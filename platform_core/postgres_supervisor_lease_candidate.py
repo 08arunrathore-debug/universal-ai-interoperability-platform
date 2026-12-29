@@ -4,6 +4,8 @@ Trusted callers only. A lease is a coordination fence, never claim, dispatch,
 or replay authority. Expiry requires independent human recovery, not takeover.
 """
 from dataclasses import dataclass, field
+import hashlib
+import json
 import math
 import re
 from uuid import uuid4
@@ -175,6 +177,7 @@ class PostgresSupervisorLeaseCandidate:
         if isolated_candidate is not True:
             raise ValueError("explicit isolated supervisor lease candidate required")
         self._tx=PostgresContextStore(database)._transaction
+        self._target=database.target
 
     @staticmethod
     def _worker(conn,principal,project):
@@ -262,6 +265,51 @@ class PostgresSupervisorLeaseCandidate:
             state="absent" if row is None else ("expired" if row[2] in _ACTIVE and now>=row[5] else row[2])
             return dict(state=state,generation=row[0] if row else None,
                 expires_at=row[5] if row else None,project_claim_pending=pending,dispatch_enabled=False)
+
+    def _review(self,conn,reviewer,key,principal,row,now):
+        pending=project_claim_pending(conn,principal,key[1])
+        state="absent" if row is None else ("expired" if row[2] in _ACTIVE and now>=row[5] else row[2])
+        eligible=state=="expired" and not pending
+        digest=None
+        if eligible:
+            # Bind the exact row, including the private random fence, without
+            # exposing it. Current clock time is deliberately not in the digest:
+            # expiry and pending claims are rechecked under the write lock.
+            evidence=["uaip-isolated-lease-recovery-v1",CANDIDATE.digest,
+                self._target.database,self._target.role,reviewer.user_id,list(key),list(row),pending]
+            digest="sha256:"+hashlib.sha256(json.dumps(evidence,separators=(",",":"),
+                ensure_ascii=True,allow_nan=False).encode("utf-8")).hexdigest()
+        return dict(state=state,generation=row[0] if row else None,
+            expires_at=row[5] if row else None,project_claim_pending=pending,
+            recovery_eligible=eligible,review_digest=digest,dispatch_enabled=False)
+
+    def preview_recovery(self,reviewer,project,worker):
+        """Read-only independent human review; no fence or task metadata returned."""
+        _identifier(worker,"worker")
+        with self._tx(read_only=True) as conn:
+            key,principal=self._reviewer(conn,reviewer,project,worker)
+            row=_latest(conn,key)
+            return self._review(conn,reviewer,key,principal,row,_now(conn,row))
+
+    def recover_reviewed(self,reviewer,project,worker,*,expected_generation,expected_review_digest,consent=False):
+        """Record only the explicitly reviewed expired lease transition."""
+        _identifier(worker,"worker")
+        _generation(expected_generation)
+        if (consent is not True or type(expected_review_digest) is not str
+                or not re.fullmatch(r"sha256:[a-f0-9]{64}",expected_review_digest)):
+            raise ValueError("explicit exact lease recovery review required")
+        with self._tx(read_only=False) as conn:
+            key,principal=self._reviewer(conn,reviewer,project,worker)
+            _acquire_project_supervision_lock(conn,principal,project)
+            row=_latest(conn,key)
+            now=_now(conn,row)
+            review=self._review(conn,reviewer,key,principal,row,now)
+            if (not review["recovery_eligible"] or review["generation"]!=expected_generation
+                    or review["review_digest"]!=expected_review_digest):
+                raise Conflict("expired supervisor lease review changed or unavailable")
+            generation=_append(conn,key,row,"recovered",reviewer.user_id,now,row[5],row[1])
+        return dict(state="recovered",generation=generation,review_digest=expected_review_digest,
+                    dispatch_enabled=False)
 
     def recover_expired(self,reviewer,project,worker,*,expected_generation,consent=False):
         _identifier(worker,"worker")

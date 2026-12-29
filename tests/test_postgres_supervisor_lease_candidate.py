@@ -246,3 +246,82 @@ class SupervisorLeaseTests(AttemptFixture,unittest.TestCase):
         with self.assertRaises(Conflict):
             self.leases.renew_idle(self.w,"p",fence)
         self.assertEqual(self.rows(),[("worker",1,"acquired")])
+
+    def test_reviewed_recovery_only_exact_expired_snapshot(self):
+        self.clear()
+        self.assertIsNone(self.leases.preview_recovery(self.r,"p",self.w.user_id)["review_digest"])
+        fence=self.leases.acquire(self.w,"p")
+        live=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        self.assertFalse(live["recovery_eligible"])
+        self.assertIsNone(live["review_digest"])
+        self.clock+=timedelta(seconds=30)
+        review=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        self.assertTrue(review["recovery_eligible"])
+        self.assertNotIn(fence.token,str(review))
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
+        self.clock+=timedelta(seconds=1)
+        self.assertEqual(self.leases.preview_recovery(self.r,"p",self.w.user_id),review)
+        for generation,digest,consent in ((2,review["review_digest"],True),(1,"sha256:"+"0"*64,True)):
+            with self.assertRaises(Conflict):
+                self.leases.recover_reviewed(self.r,"p",self.w.user_id,expected_generation=generation,
+                    expected_review_digest=digest,consent=consent)
+        with self.assertRaises(ValueError):
+            self.leases.recover_reviewed(self.r,"p",self.w.user_id,expected_generation=1,
+                expected_review_digest=review["review_digest"],consent=1)
+        result=self.leases.recover_reviewed(self.r,"p",self.w.user_id,expected_generation=1,
+            expected_review_digest=review["review_digest"],consent=True)
+        self.assertEqual(result,dict(state="recovered",generation=2,review_digest=review["review_digest"],
+                                    dispatch_enabled=False))
+        with self.assertRaises(Conflict):
+            self.leases.recover_reviewed(self.r,"p",self.w.user_id,expected_generation=1,
+                expected_review_digest=review["review_digest"],consent=True)
+        self.assertEqual(self.leases.acquire(self.w,"p").generation,3)
+
+    def test_reviewed_recovery_rechecks_pending_claim_and_reviewer(self):
+        self.clear()
+        self.leases.acquire(self.w,"p")
+        self.clock+=timedelta(seconds=30)
+        review=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        with self.assertRaises(AccessDenied):
+            self.leases.preview_recovery(self.w,"p",self.w.user_id)
+        ident=self.task("reviewed-recovery-pending")
+        admitted=self.admit(ident)
+        self.service.claim(self.w,"p",ident,binding=admitted["binding"])
+        blocked=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        self.assertTrue(blocked["project_claim_pending"])
+        self.assertFalse(blocked["recovery_eligible"])
+        self.assertIsNone(blocked["review_digest"])
+        with self.assertRaises(Conflict):
+            self.leases.recover_reviewed(self.r,"p",self.w.user_id,expected_generation=1,
+                expected_review_digest=review["review_digest"],consent=True)
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
+
+    def test_reviewed_recovery_fails_closed_on_write_error_or_revocation(self):
+        from platform_core.postgres_persistence import PersistenceError
+        self.clear()
+        self.leases.acquire(self.w,"p")
+        self.clock+=timedelta(seconds=30)
+        preview=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        options=dict(expected_generation=1,expected_review_digest=preview["review_digest"],consent=True)
+        self.f.fail=("INSERT INTO uai_persistence.supervisor_lease_events","08006")
+        with self.assertRaises(PersistenceError):
+            self.leases.recover_reviewed(self.r,"p",self.w.user_id,**options)
+        self.f.fail=None
+        self.f.db.execute("INSERT INTO uai_persistence.principal_suspensions VALUES ('t','reviewer')")
+        with self.assertRaises(AccessDenied):
+            self.leases.recover_reviewed(self.r,"p",self.w.user_id,**options)
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
+
+    def test_review_digest_changes_when_observed_fence_changes(self):
+        self.clear()
+        self.leases.acquire(self.w,"p")
+        self.clock+=timedelta(seconds=30)
+        review=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        # Simulate an inconsistent offline snapshot in the SQL-shaped fixture.
+        self.f.db.execute("UPDATE uai_persistence.supervisor_lease_events SET token=? WHERE generation=1",("f"*32,))
+        current=self.leases.preview_recovery(self.r,"p",self.w.user_id)
+        self.assertNotEqual(current["review_digest"],review["review_digest"])
+        with self.assertRaises(Conflict):
+            self.leases.recover_reviewed(self.r,"p",self.w.user_id,expected_generation=1,
+                expected_review_digest=review["review_digest"],consent=True)
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
