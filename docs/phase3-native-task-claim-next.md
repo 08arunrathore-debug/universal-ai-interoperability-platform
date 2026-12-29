@@ -939,3 +939,73 @@ increments, unchanged native evidence, expiry and pending-claim renewal
 denial. Unit tests cover the same transactional predicates, stale and
 uncertain outcomes, private fence adoption, strict config opt-in,
 stable order, default compatibility and cooperative stop.
+
+## Private reviewed expired-lease recovery
+
+The isolated operator can now preview an exact expired lease and explicitly
+record its recovery without using the service listener. The separate module
+`native_isolated_lease_recovery` is a private one-shot CLI, not an HTTP
+endpoint. It requires a version-one private JSON file containing exactly:
+
+```json
+{
+  "version": 1,
+  "isolated": true,
+  "writers_fenced": true,
+  "candidate_digest": "REPLACE_WITH_CURRENT_CANDIDATE_DIGEST",
+  "database": "isolated_database",
+  "host": "db.example",
+  "db_port": 5432,
+  "db_ca": "/private/db-ca.pem",
+  "execution_role": "restricted_execution_role",
+  "password_file": "/private/execution-password",
+  "tenant": "tenant-id",
+  "reviewer": "human-reviewer-id",
+  "worker": "service-worker-id",
+  "project": "project-id"
+}
+```
+
+The trusted operator independently confirms the exact isolated database,
+application identity binding and writer fencing; the local config assertions
+are not authentication or proof of fencing. The dedicated restricted
+execution role is verified before use and on every actual transaction,
+with verify-full PostgreSQL TLS and the existing guard/profile checks.
+No owner role, outbox role, additional grants, ambient PostgreSQL settings,
+service listener or schema change is required. The database revalidates
+the human reviewer and service worker and existing recovery authorization
+in the same transaction. Keep the config and credentials private.
+
+```sh
+python -m platform_core.native_isolated_lease_recovery preview --config /private/recovery.json
+python -m platform_core.native_isolated_lease_recovery recover --config /private/recovery.json \
+  --generation 1 --review-digest sha256:REPLACE_WITH_REVIEW_DIGEST --confirm-reviewed
+```
+
+Preview is read-only and returns the lease state, generation, expiry,
+pending-claim flag, eligibility and a review digest only when expired with
+no outstanding native claim. The digest binds the candidate, database and
+role names, reviewer, exact tenant/project/worker and observed lease
+fields, including a hash commitment to its private fence. It is neither
+a credential nor proof of remote endpoint identity. The token, task IDs,
+claim metadata and native outcomes are never returned. The operator must
+resolve pending claims through the separately authorized native recovery
+procedure, then obtain a fresh preview.
+
+Confirmation acquires the shared scope lock in a fresh serializable write
+transaction and recomputes the review, expiry, generation, current
+authorization and pending-claim predicate. Only an exact matching eligible
+review with explicit consent appends a recovery event. Replays and stale or
+changed reviews fail closed. An uncertain response requires fresh independent
+inspection, not retry. Recovery does not acquire a new lease, start a
+listener, requeue work, resolve task outcomes, authorize dispatch or create
+production activation. The existing explicit low-level recovery operation
+is retained for compatibility.
+
+Required real PostgreSQL acceptance tests the new guarded human review
+against the expired fixture, wrong and replayed digest rejection,
+unchanged preview and exact recovery generation before explicit
+reacquisition. SQL-shaped tests cover authorization loss, pending claims,
+stale snapshots, denied consent and rollback; launcher tests cover strict
+private configuration, TLS pinning, identity separation and no implicit
+confirmation.

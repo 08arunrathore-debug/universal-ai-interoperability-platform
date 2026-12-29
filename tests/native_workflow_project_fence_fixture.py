@@ -960,8 +960,29 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 candidate().renew(expired_worker,project,SupervisorLeaseFence(1,"a"*32))
             with test.assertRaises(Conflict):
                 candidate().renew_idle(expired_worker,project,SupervisorLeaseFence(1,"a"*32))
-            test.assertEqual(candidate().recover_expired(reviewer,project,expired_worker.user_id,
-                expected_generation=1,consent=True)["generation"],2)
+            # Independent operator review through the real isolated runtime
+            # wrapper, not the worker listener. Wrong/replayed reviews are inert.
+            from platform_core.native_deployment import NativeDeployment, NativeEndpoint
+            from platform_core.native_isolated_lease_recovery import NativeIsolatedLeaseReviewer
+            with database.transaction(read_only=True) as conn:
+                recovery_endpoint=NativeEndpoint(conn.info.host,int(conn.info.port))
+            recovery_deployment=NativeDeployment(recovery_endpoint,{"execution":roles["execution"]},
+                isolated_lease=True,isolated_lease_digest=CANDIDATE.digest)
+            test.assertTrue(recovery_deployment.verify_runtime()["verified"])
+            recovery=NativeIsolatedLeaseReviewer(recovery_deployment,reviewer,project,expired_worker.user_id)
+            review=recovery.preview()
+            test.assertTrue(review["recovery_eligible"])
+            test.assertFalse(review["project_claim_pending"])
+            test.assertEqual(review["generation"],1)
+            test.assertNotIn("token",review)
+            with test.assertRaises(Conflict):
+                recovery.recover(expected_generation=1,expected_review_digest="sha256:"+"0"*64,consent=True)
+            test.assertEqual(recovery.preview(),review)
+            result=recovery.recover(expected_generation=1,expected_review_digest=review["review_digest"],consent=True)
+            test.assertEqual(result["generation"],2)
+            test.assertFalse(result["dispatch_enabled"])
+            with test.assertRaises(Conflict):
+                recovery.recover(expected_generation=1,expected_review_digest=review["review_digest"],consent=True)
             next_fence=candidate().acquire(expired_worker,project)
             test.assertEqual(next_fence.generation,3)
             candidate().release(expired_worker,project,next_fence)
