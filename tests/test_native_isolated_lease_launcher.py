@@ -119,3 +119,29 @@ class LeaseLauncherTests(unittest.TestCase):
             self.assertEqual((args["host"],args["port"],args["dbname"],args["user"],args["sslmode"]),
                              ("db.example",5432,"fixture","execution","verify-full"))
             self.assertEqual(args["sslrootcert"],self.obj["db_ca"])
+
+    def test_explicit_workflow_cohort_configuration(self):
+        self.workflow()
+        self.obj["mode"]="workflow_cohort"
+        self.obj["workflows"]=[self.obj.pop("workflow"),
+            {"workflow_id":"second","digest":"sha256:"+"b"*64}]
+        config=load_config(self.config())
+        self.assertIsNone(config.workflow_pin)
+        self.assertEqual([p.workflow_id for p in config.workflow_pins],["workflow","second"])
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeIsolatedLeaseService,"prepare_listener"), \
+                patch("platform_core.postgres_supervisor_lease_host.IsolatedSupervisorLeaseHost.acquire") as acquire:
+            _,service=prepare(config)
+            self.assertEqual(service._workflow_pins,config.workflow_pins)
+            acquire.assert_not_called()
+        good=self.obj["workflows"]
+        for bad in ([],good*2,[good[0],dict(good[1],digest="wrong")],
+                    [dict(good[0],project="other")],
+                    [dict(good[0],workflow_id=f"graph-{i}") for i in range(33)]):
+            self.obj["workflows"]=bad
+            with self.assertRaises(DeploymentError):
+                load_config(self.config())
+        self.obj["workflows"]=good
+        self.obj["workflow"]=good[0]
+        with self.assertRaises(DeploymentError):
+            load_config(self.config())

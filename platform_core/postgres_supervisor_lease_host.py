@@ -108,11 +108,12 @@ class IsolatedSupervisorLeaseHost:
             self._task().claim_supervised(self._worker,self._project,task_ids,max_rounds=max_rounds,
                 interval_ms=interval_ms,max_batches=max_batches,cooldown_ms=cooldown_ms,stop=stop),nested=True))
 
-    def workflow_step(self,workflow_id,*,expected_digest):
+    def workflow_step(self,workflow_id,*,expected_digest,cohort=None):
         def run():
             service=PostgresWorkflowScheduler(self._database,outbox_database=self._outbox,
                 require_project_claim_fence=True,isolated_lease_fence=self._fence)
-            result=service.worker_step(self._worker,self._project,workflow_id,expected_digest=expected_digest)
+            options={"_cohort":cohort} if cohort is not None else {}
+            result=service.worker_step(self._worker,self._project,workflow_id,expected_digest=expected_digest,**options)
             if result["state"]=="inspection_required":
                 raise Conflict("workflow claim requires inspection")
             return self._receipt(result,claimed=result["state"]=="claim_acquired")

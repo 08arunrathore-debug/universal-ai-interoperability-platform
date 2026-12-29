@@ -1,4 +1,4 @@
-"""Opt-in isolated task or pinned workflow listener; no HTTP claim or activation API."""
+"""Opt-in isolated task or pinned workflow cohort listener; no HTTP claim or activation API."""
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,15 +24,15 @@ class _TLSFiles:
 
 
 class NativeIsolatedLeaseService:
-    """Single-use, bounded task cohort or one pinned workflow under a durable lease.
+    """Single-use, bounded task cohort or ordered pinned workflow cohort under a durable lease.
 
     Only aggregate readiness/status is exposed. No request can acquire, renew,
     release or recover a lease, change pins, authorize execution, or dispatch.
     A claim or uncertain shutdown retains the lease for independent review.
     """
 
-    def __init__(self,deployment,worker,project,task_ids=None,*,workflow_pin=None,max_rounds=1,interval_seconds=1.0):
-        workflow=workflow_pin is not None
+    def __init__(self,deployment,worker,project,task_ids=None,*,workflow_pin=None,workflow_pins=None,max_rounds=1,interval_seconds=1.0):
+        workflow=workflow_pin is not None or workflow_pins is not None
         profiles={"execution","outbox"} if workflow else {"execution"}
         if (type(deployment) is not NativeDeployment
                 or deployment.isolated_lease_digest!=CANDIDATE.digest
@@ -44,10 +44,18 @@ class NativeIsolatedLeaseService:
             raise ValueError("explicit isolated lease listener and bounded scope required")
         for value in (worker.tenant_id,worker.user_id,project):
             _identifier(value,"lease listener scope")
+        pins=()
         if workflow:
-            if (task_ids is not None or type(workflow_pin) is not WorkflowWorkerPin
-                    or workflow_pin.principal!=worker or workflow_pin.project!=project):
-                raise ValueError("one exact workflow pin for the configured scope required")
+            if workflow_pin is not None and workflow_pins is not None:
+                raise ValueError("choose a single workflow or an explicit cohort")
+            values=(workflow_pin,) if workflow_pin is not None else workflow_pins
+            if (task_ids is not None or type(values) not in (list,tuple)
+                    or not 1<=len(values)<=32
+                    or any(type(pin) is not WorkflowWorkerPin or pin.principal!=worker
+                           or pin.project!=project for pin in values)
+                    or len({pin.workflow_id for pin in values})!=len(values)):
+                raise ValueError("exact unique workflow pins for one configured scope required")
+            pins=tuple(values)
         else:
             if type(task_ids) not in (list,tuple) or not 1<=len(task_ids)<=MAX_CLAIM_COHORT:
                 raise ValueError("bounded ordered task pins required")
@@ -57,7 +65,8 @@ class NativeIsolatedLeaseService:
                 raise ValueError("duplicate task pin")
         self.deployment=deployment
         self._task_ids=tuple(task_ids) if not workflow else ()
-        self._workflow_pin=workflow_pin
+        self._workflow_pins=pins
+        self._cohort=tuple((pin.workflow_id,pin.expected_digest) for pin in pins)
         self._max_rounds=max_rounds
         self._interval=interval_seconds
         outbox=(_ServiceDatabase(deployment.runtime_database("outbox"),worker) if workflow else None)
@@ -123,12 +132,45 @@ class NativeIsolatedLeaseService:
                 raise RuntimeError("isolated lease listener cannot restart")
             self._started=True
 
-    def _finish(self,state,lease_state,claim=None):
+    def _finish(self,state,lease_state,claim=None,*,pin=None):
         with self._lock:
             self._state=state
             self._lease_state=lease_state
             self._report=dict(state=state,lease_state=lease_state,claim=claim,
                               rounds=self._rounds_finished,dispatch_enabled=False)
+            if pin is not None:
+                self._report.update(workflow_id=pin.workflow_id,content_hash=pin.expected_digest)
+
+    def _step(self,pin):
+        if pin is None:
+            result=self._host.claim_next(list(self._task_ids))
+        else:
+            options={"cohort":self._cohort} if len(self._cohort)>1 else {}
+            result=self._host.workflow_step(pin.workflow_id,expected_digest=pin.expected_digest,**options)
+        allowed=("idle","claim_acquired","completed") if pin is not None else ("idle","claim_acquired")
+        if (type(result) is not dict or result.get("dispatch_enabled") is not False
+                or result.get("state") not in allowed or "claim" not in result):
+            raise ValueError("invalid isolated claim receipt")
+        if pin is not None and (result.get("workflow_id"),result.get("content_hash"))!=(pin.workflow_id,pin.expected_digest):
+            raise ValueError("workflow receipt pin mismatch")
+        claim=result["claim"]
+        if result["state"]=="claim_acquired":
+            if pin is not None:
+                expected={"task_id","claim_id","task_status","event_id"}
+                valid=(type(claim) is dict and set(claim)==expected and claim["task_status"]=="claimed")
+            else:
+                expected={"task_id","claim_id","binding","reserved_tokens","dispatch_enabled"}
+                valid=(type(claim) is dict and set(claim)==expected and claim["task_id"] in self._task_ids
+                       and claim["dispatch_enabled"] is False)
+            if not valid:
+                raise ValueError("invalid isolated claim receipt")
+            _identifier(claim["claim_id"],"claim ID")
+            _identifier(claim["task_id"],"task ID")
+            if pin is not None:
+                _identifier(claim["event_id"],"admission event ID")
+        elif claim is not None:
+            raise ValueError("unexpected idle claim")
+        return result["state"],claim
 
     def _run(self):
         with self._lock:
@@ -150,42 +192,26 @@ class NativeIsolatedLeaseService:
                     return
                 with self._lock:
                     self._rounds_started+=1
-                pin=self._workflow_pin
-                result=(self._host.workflow_step(pin.workflow_id,expected_digest=pin.expected_digest)
-                        if pin is not None else self._host.claim_next(list(self._task_ids)))
-                allowed=("idle","claim_acquired","completed") if pin is not None else ("idle","claim_acquired")
-                if (type(result) is not dict or result.get("dispatch_enabled") is not False
-                        or result.get("state") not in allowed):
-                    raise ValueError("invalid isolated claim receipt")
-                if pin is not None and (result.get("workflow_id"),result.get("content_hash"))!=(pin.workflow_id,pin.expected_digest):
-                    raise ValueError("workflow receipt pin mismatch")
-                claim=result.get("claim")
-                if result["state"]=="claim_acquired":
-                    if pin is not None:
-                        expected={"task_id","claim_id","task_status","event_id"}
-                        valid=(type(claim) is dict and set(claim)==expected and claim["task_status"]=="claimed")
-                    else:
-                        expected={"task_id","claim_id","binding","reserved_tokens","dispatch_enabled"}
-                        valid=(type(claim) is dict and set(claim)==expected and claim["task_id"] in self._task_ids
-                               and claim["dispatch_enabled"] is False)
-                    if not valid:
-                        raise ValueError("invalid isolated claim receipt")
-                    _identifier(claim["claim_id"],"claim ID")
-                    _identifier(claim["task_id"],"task ID")
-                    if pin is not None:
-                        _identifier(claim["event_id"],"admission event ID")
-                    with self._lock:
-                        self._rounds_finished+=1
-                    self._finish("claim_acquired","retained",claim)
-                    return
-                if claim is not None:
-                    raise ValueError("unexpected idle claim")
+                all_completed=bool(self._workflow_pins)
+                # Keep every graph in the exact cohort on every step, including
+                # completed graphs. A round is a stable ordered sweep.
+                for pin in self._workflow_pins or (None,):
+                    if self._stop.is_set():
+                        self._finish("inspection_required","retained")
+                        return
+                    state,claim=self._step(pin)
+                    if state=="claim_acquired":
+                        with self._lock:
+                            self._rounds_finished+=1
+                        self._finish("claim_acquired","retained",claim,pin=pin)
+                        return
+                    all_completed=all_completed and state=="completed"
                 with self._lock:
                     self._rounds_finished+=1
                 if self._stop.is_set():
                     self._finish("inspection_required","retained")
                     return
-                if result["state"]=="completed":
+                if all_completed:
                     with self._lock:
                         self._lease_state="unknown"
                     self._host.release()
