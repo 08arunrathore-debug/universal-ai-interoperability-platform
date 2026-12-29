@@ -135,3 +135,79 @@ class SupervisorLeaseTests(AttemptFixture,unittest.TestCase):
         self.f.db.execute("INSERT INTO uai_persistence.principal_suspensions VALUES ('t','worker')")
         with self.assertRaises(AccessDenied):
             self.leases.renew(self.w,"p",fence)
+
+    def test_claim_rotates_atomically_and_stale_fence_cannot_write(self):
+        from platform_core.postgres_execution_admission import PostgresExecutionAdmission
+        from platform_core.postgres_persistence import PersistenceError
+        self.clear()
+        fence=self.leases.acquire(self.w,"p")
+        def service(f):
+            return PostgresExecutionAdmission(self.database,require_project_claim_fence=True,
+                                               isolated_lease_fence=f)
+        target=self.task("bound-claim")
+        admission=self.admit(target)
+        first=service(fence)
+        self.f.fail=("INSERT INTO uai_persistence.execution_claims","XX000")
+        with self.assertRaises(PersistenceError):
+            first.claim(self.w,"p",target,binding=admission["binding"])
+        self.f.fail=None
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
+        rotated=self.leases.renew(self.w,"p",fence)
+        with self.assertRaises(Conflict):
+            first.claim(self.w,"p",target,binding=admission["binding"])
+        result=service(rotated).claim(self.w,"p",target,binding=admission["binding"])
+        successor=result["private_lease_fence"]
+        self.assertEqual(successor.generation,3)
+        self.assertNotIn(successor.token,repr(result))
+        self.assertFalse(result["dispatch_enabled"])
+        self.assertEqual(self.rows(),[("worker",1,"acquired"),("worker",2,"renewed"),
+                                      ("worker",3,"renewed")])
+
+    def test_cohort_and_bounded_run_expired_fence_fails_closed(self):
+        from platform_core.postgres_execution_admission import PostgresExecutionAdmission
+        self.clear()
+        fence=self.leases.acquire(self.w,"p")
+        with self.assertRaises(ValueError):
+            PostgresExecutionAdmission(self.database,isolated_lease_fence=fence)
+        service=PostgresExecutionAdmission(self.database,require_project_claim_fence=True,
+                                           isolated_lease_fence=fence)
+        self.assertEqual(service.claim_next(self.w,"p",["missing"])["state"],"idle")
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
+        self.clock+=timedelta(seconds=30)
+        for call in (lambda:service.claim_next(self.w,"p",["missing"]),
+                     lambda:service.claim_supervised(self.w,"p",["missing"],max_rounds=1,
+                       interval_ms=100,max_batches=1,cooldown_ms=100)):
+            with self.assertRaises(Conflict):
+                call()
+        self.assertEqual(self.rows(),[("worker",1,"acquired")])
+
+    def test_workflow_claim_uses_same_native_fence(self):
+        from platform_core.postgres_workflow_registry import PostgresWorkflowRegistry
+        from platform_core.postgres_workflow_scheduler import PostgresWorkflowScheduler
+        from platform_core.postgres_persistence import PostgresDatabase, PostgresTarget
+        clock=patch("platform_core.postgres_workflow_planner._clock",side_effect=lambda conn:self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.clear()
+        ident=self.task("lease-workflow")
+        ctx=PostgresDatabase(PostgresTarget("db","context"),lambda:None)
+        ctx.transaction=self.f.transaction
+        pin=PostgresWorkflowRegistry(ctx,self.database).create(self.a,"p",{ident:[]})
+        scheduler=PostgresWorkflowScheduler(self.database)
+        preview=scheduler.preview(self.r,"p",pin["workflow_id"],self.w.user_id,
+                                  expected_digest=pin["content_hash"])
+        admitted=scheduler.approve(self.r,"p",pin["workflow_id"],self.w.user_id,
+                    expected_digest=pin["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+        fence=self.leases.acquire(self.w,"p")
+        guarded=PostgresWorkflowScheduler(self.database,require_project_claim_fence=True,
+                                           isolated_lease_fence=fence)
+        current=self.leases.renew(self.w,"p",fence)
+        with self.assertRaises(Conflict):
+            guarded.claim(self.w,"p",pin["workflow_id"],ident,expected_digest=pin["content_hash"],
+                          binding=admitted["binding"])
+        guarded=PostgresWorkflowScheduler(self.database,require_project_claim_fence=True,
+                                           isolated_lease_fence=current)
+        result=guarded.claim(self.w,"p",pin["workflow_id"],ident,expected_digest=pin["content_hash"],
+                             binding=admitted["binding"])
+        self.assertEqual(result["private_lease_fence"].generation,3)
+        self.assertFalse(result["dispatch_enabled"])

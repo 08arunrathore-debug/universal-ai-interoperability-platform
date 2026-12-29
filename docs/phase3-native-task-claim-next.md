@@ -689,3 +689,44 @@ hosted archive rehearsal verifies reference rejection, preserved leases,
 receipt and membership removal, historical INSERT/UPDATE/DELETE/TRUNCATE
 denial, legacy release refusal, repeat release denial and a fresh owner-only
 scope, without granting runtime privileges.
+
+## Transaction-bound isolated supervisor lease claim fence
+
+Trusted in-process candidate callers can explicitly construct
+`PostgresExecutionAdmission` or `PostgresWorkflowScheduler` with
+`require_project_claim_fence=True` and an exact
+`isolated_lease_fence=SupervisorLeaseFence(...)`. The supported migration
+chains and listener configuration are unchanged. Legacy callers do not
+automatically adopt the candidate; deployment-wide enforcement and private
+host/listener integration remain separate gates.
+
+After native authorization, current admission/graph binding, and
+project-wide claim exclusion, the common claim insert transaction holds
+the existing project/worker supervision advisory key and checks the latest
+lease generation, private token and database-clock expiry. A successful
+claim appends a renewed lease event at the next generation in the same
+transaction as the native claim, audit and transactional outbox event.
+This write is essential: even if a serializable snapshot was taken before
+a concurrent renewal and obtained the advisory key afterwards, both
+transactions compete for the same next-generation primary key and the
+stale writer cannot commit. Any failure rolls back both records; there
+is no retry or dispatch. The returned `private_lease_fence` is a trusted
+in-process object with a concealed token representation, not an HTTP or
+journal field. The caller must adopt that rotated fence after a successful
+commit, never assume it committed on an uncertain response.
+
+Direct claim, ordered cohort, bounded batch/run and workflow claim,
+claim-next and worker-step use the same final write path. Lease-mode
+idle polls check expiry without extending the lease; bounded runs use
+fresh transaction guards in each round rather than the separate
+connection-long advisory guard, which cannot be combined with this
+candidate. Existing workflow supervision guard explicitly refuses the
+candidate mode. No automatic renewal between idle rounds, dispatch,
+replay, new runtime permissions or indefinite operation is enabled.
+
+SQL-shaped tests cover stale and expired fences, rotation, rollback and
+workflow forwarding. Required disposable PostgreSQL acceptance pauses a
+real serializable direct claim before the supervision lock, renews on
+an independent connection, verifies rejection and unchanged native
+records, then exercises a valid cohort and workflow worker claim with
+rotated fences and terminal reconciliation.

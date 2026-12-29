@@ -164,9 +164,14 @@ def _admission_binding(key,item,reviewer,worker,deployment_binding,limit,*,revis
 
 class PostgresExecutionAdmission:
     """Trusted admission service; a claim is a durable fence, not dispatch."""
-    def __init__(self,database,*,require_project_claim_fence=False,provenance=None):
+    def __init__(self,database,*,require_project_claim_fence=False,provenance=None,isolated_lease_fence=None):
         if type(require_project_claim_fence) is not bool:
             raise ValueError("explicit project claim fence flag required")
+        if isolated_lease_fence is not None:
+            from .postgres_supervisor_lease_candidate import SupervisorLeaseFence
+            if not require_project_claim_fence or type(isolated_lease_fence) is not SupervisorLeaseFence:
+                raise ValueError("isolated lease requires an exact fence and project claim protection")
+        self._lease_fence=isolated_lease_fence
         self._provenance=native_policy(provenance)
         self._require_project_claim_fence=require_project_claim_fence
         self._intents=PostgresTaskIntentStore(database)
@@ -310,6 +315,24 @@ class PostgresExecutionAdmission:
                 raise Conflict("claim batch stopped; inspect current state")
 
         active()
+        if self._lease_fence is not None:
+            total_rounds=0
+            for batch in range(1,max_batches+1):
+                for round_index in range(1,max_rounds+1):
+                    active()
+                    result=self._claim_next(principal,project,ids,lease_check=active)
+                    total_rounds+=1
+                    if result["state"]=="claim_acquired":
+                        return dict(result,rounds=total_rounds,batches=batch)
+                    if result["state"]!="idle":
+                        raise IntegrityError("invalid claim batch state")
+                    active()
+                    if round_index<max_rounds:
+                        stop.wait(interval_ms/1000)
+                if batch<max_batches:
+                    stop.wait(cooldown_ms/1000)
+            return dict(state="batch_limit",claim=None,dispatch_enabled=False,
+                        rounds=total_rounds,batches=max_batches)
         with self._tx(read_only=True) as conn:
             authorize_project(conn,principal,project,operation="task.execution.claim")
             authorize_project(conn,principal,project,operation="task.read")
@@ -346,7 +369,7 @@ class PostgresExecutionAdmission:
             return dict(state="batch_limit",claim=None,dispatch_enabled=False,
                         rounds=total_rounds,batches=max_batches)
 
-    def _claim_next(self,principal,project,ids,*,supervision_check=None):
+    def _claim_next(self,principal,project,ids,*,supervision_check=None,lease_check=None):
         # Local import avoids the admission/attempt module dependency cycle.
         from .postgres_execution_attempts import PostgresExecutionAttempts, _claim, _clock
         with self._tx(read_only=False) as conn:
@@ -360,6 +383,11 @@ class PostgresExecutionAdmission:
                 _acquire_project_supervision_lock(conn,principal,project)
             else:
                 supervision_check()
+            if self._lease_fence is not None:
+                from .postgres_supervisor_lease_candidate import require_claim_lease
+                if supervision_check is not None:
+                    raise ValueError("isolated lease cannot share a separate connection guard")
+                require_claim_lease(conn,principal,project,self._lease_fence)
             if project_claim_pending(conn,principal,project):
                 raise ProjectClaimFenceConflict()
             selected=None
@@ -386,7 +414,7 @@ class PostgresExecutionAdmission:
             # Recompute exact current admission and repeat the fence in the
             # same write transaction, just like a known-ID claim.
             claim=self._claim_in_transaction(conn,principal,project,ident,binding,
-                supervision_check=supervision_check)
+                supervision_check=supervision_check,**({"lease_check":lease_check} if lease_check is not None else {}))
             return dict(state="claim_acquired",claim=claim,dispatch_enabled=False)
 
     def handoff(self,principal,project,task_id):
@@ -419,7 +447,7 @@ class PostgresExecutionAdmission:
             raise ProjectClaimFenceConflict()
         return key,stored,tokens
 
-    def _claim_in_transaction(self,conn,principal,project,task_id,binding,*,guard_project_claim=False,supervision_check=None):
+    def _claim_in_transaction(self,conn,principal,project,task_id,binding,*,guard_project_claim=False,supervision_check=None,lease_check=None):
         """Reuse the native task fence from a caller-owned serializable transaction."""
         if not isinstance(binding,str):
             raise ValueError("execution binding required")
@@ -438,10 +466,23 @@ class PostgresExecutionAdmission:
                 _acquire_project_supervision_lock(conn,principal,project)
             else:
                 supervision_check()
+        rotated=None
+        if self._lease_fence is not None:
+            from .postgres_supervisor_lease_candidate import require_claim_lease
+            if supervision_check is not None:
+                raise ValueError("isolated lease cannot share a separate connection guard")
+            if lease_check is not None:
+                lease_check()
+            rotated=require_claim_lease(conn,principal,project,self._lease_fence,advance=True)
+            if lease_check is not None:
+                lease_check()
         fence=str(uuid4())
         conn.execute("""INSERT INTO uai_persistence.execution_claims
             (tenant_id,project_id,task_id,worker,binding,claim_id,claimed_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s)""",(*key,task_id,principal.user_id,stored,fence,_now()))
         _audit(conn,key,principal.user_id,"execution.claim",task_id)
         result=dict(task_id=task_id,claim_id=fence,binding=stored,reserved_tokens=tokens,dispatch_enabled=False)
+        if rotated is not None:
+            # Trusted in-process receipt, never an HTTP field or journal token.
+            result["private_lease_fence"]=rotated
         return result
