@@ -57,6 +57,10 @@ flowchart LR
 - Meko failure/misconfiguration/quota must not weaken approvals, DLP, tenant isolation or grant execution. Fail closed for protected memory and explicitly report unavailable optional context; normal independent local operations retain existing behavior. No request-supplied URLs, secrets in prompts/logs, uncontrolled network, paid API fallbacks or new privileged execution. User chooses opt-in with explicit provider egress approval; synthetic fixture data for all public evidence.
 - Use Meko's legitimate context surfaces for project standards/ADRs, learned decisions, redacted conversation summaries, versioned artifact references and inspectable decision/usage traces. Do not claim all surfaces are used until live evidence exists. Minimize data sent, verify licensing and retention. Keep approval, authorization/audit and deletion source of truth native.
 
+## CC.02 scoped provider evidence
+
+See [optional scoped Meko provider](contextcon-cc02-provider.md) for an opt-in read-only adapter, native approved-revision enforcement, offline tests and the explicitly gated real datapack smoke. No live Meko acceptance, provider writes or coding-agent integration is asserted.
+
 ## Priority queue, dependencies and acceptance
 
 Dates are target windows in IST, subject to the eligibility/technical gates and CI. P0 = deadline critical within this milestone, P1 = supporting hardening. First finish any already-open PR and validate main; then schedule CC.01 and critical-path CC work before unrelated pending enhancements, without deferring security prerequisites. Each row is one independently reviewable PR (split only when necessary with linked dependencies). Resume the original order after submission readiness; no existing task removed or marked done. If safe integration cannot meet the date, reduce nonessential presentation scope or miss the contest, never bypass controls.
