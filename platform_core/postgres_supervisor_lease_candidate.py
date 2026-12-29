@@ -23,6 +23,38 @@ _SCOPE = "tenant_id=%s AND project_id=%s AND worker=%s"
 _ACTIVE = ("acquired", "renewed")
 _TERMINAL = ("released", "recovered")
 
+# A claim-specific renewal must refer to the unique native claim at commit.
+# This makes a precommitted renewal unusable for a future claim. The trigger
+# runs before the existing outbox trigger and is mandatory for every writer.
+_CLAIM_GUARD_BODY = """
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM uai_persistence.supervisor_lease_events e
+        JOIN uai_persistence.supervisor_lease_events prior
+          ON (prior.tenant_id,prior.project_id,prior.worker,prior.generation)
+           = (e.tenant_id,e.project_id,e.worker,e.generation-1)
+        WHERE (e.tenant_id,e.project_id,e.worker,e.claim_id)
+            = (NEW.tenant_id,NEW.project_id,NEW.worker,NEW.claim_id)
+          AND e.state='renewed' AND prior.state IN ('acquired','renewed')
+          AND e.token<>prior.token AND e.recorded_at>=prior.recorded_at
+          AND e.recorded_at<prior.expires_at
+          AND extract(epoch FROM pg_catalog.clock_timestamp()) >= e.recorded_at
+          AND extract(epoch FROM pg_catalog.clock_timestamp()) < e.expires_at
+          AND NOT EXISTS (
+              SELECT 1 FROM uai_persistence.supervisor_lease_events later
+              WHERE (later.tenant_id,later.project_id,later.worker)
+                  = (e.tenant_id,e.project_id,e.worker)
+                AND later.generation>e.generation)
+    ) THEN
+        RAISE EXCEPTION 'native claim requires a current claim-bound supervisor lease'
+            USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END;
+"""
+_CLAIM_GUARD_FUNCTION = "uai_persistence.require_supervisor_claim_lease"
+_CLAIM_GUARD_TRIGGER = "require_supervisor_claim_lease"
+
 # Deliberately not in either supported migration chain.
 CANDIDATE = Migration(20, (
     """CREATE TABLE uai_persistence.supervisor_lease_events (
@@ -33,12 +65,22 @@ CANDIDATE = Migration(20, (
         actor TEXT COLLATE "C" NOT NULL,
         recorded_at DOUBLE PRECISION NOT NULL CHECK(recorded_at>0 AND recorded_at<'Infinity'::float8),
         expires_at DOUBLE PRECISION NOT NULL CHECK(expires_at>0 AND expires_at<'Infinity'::float8),
+        claim_id TEXT COLLATE "C" UNIQUE,
+        CHECK(claim_id IS NULL OR state='renewed'),
+        FOREIGN KEY(claim_id) REFERENCES uai_persistence.execution_claims(claim_id)
+            DEFERRABLE INITIALLY DEFERRED,
         CHECK((state IN ('acquired','renewed') AND actor=worker AND expires_at=recorded_at+30)
             OR (state='released' AND actor=worker AND recorded_at<expires_at)
             OR (state='recovered' AND actor<>worker AND recorded_at>=expires_at)),
         PRIMARY KEY(tenant_id,project_id,worker,generation),
         FOREIGN KEY(tenant_id,project_id) REFERENCES uai_persistence.projects(tenant_id,project_id)
     )""",
+    "CREATE FUNCTION "+_CLAIM_GUARD_FUNCTION+"() RETURNS trigger LANGUAGE plpgsql "
+        "SET search_path=pg_catalog AS $guard$"+_CLAIM_GUARD_BODY+"$guard$",
+    "REVOKE ALL ON FUNCTION "+_CLAIM_GUARD_FUNCTION+"() FROM PUBLIC",
+    "CREATE TRIGGER "+_CLAIM_GUARD_TRIGGER+" BEFORE INSERT ON uai_persistence.execution_claims "
+        "FOR EACH ROW EXECUTE FUNCTION "+_CLAIM_GUARD_FUNCTION+"()",
+    "ALTER TABLE uai_persistence.execution_claims ENABLE ALWAYS TRIGGER "+_CLAIM_GUARD_TRIGGER,
 ))
 
 
@@ -97,17 +139,17 @@ def _now(conn,row):
     return now
 
 
-def _append(conn,key,row,state,actor,now,expires,token):
+def _append(conn,key,row,state,actor,now,expires,token,*,claim_id=None):
     generation=1 if row is None else row[0]+1
     if generation>_MAX_GENERATION:
         raise Conflict("supervisor lease generation exhausted")
     conn.execute("INSERT INTO "+_TABLE+
-        " (tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at)"
-        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",(*key,generation,token,state,actor,now,expires))
+        " (tenant_id,project_id,worker,generation,token,state,actor,recorded_at,expires_at,claim_id)"
+        " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(*key,generation,token,state,actor,now,expires,claim_id))
     return generation
 
 
-def require_claim_lease(conn,principal,project,fence,*,advance=False):
+def require_claim_lease(conn,principal,project,fence,*,claim_id=None):
     """Trusted claim transaction only; caller holds the shared supervision key.
 
     The append at the next generation is essential: a serializable snapshot
@@ -119,9 +161,9 @@ def require_claim_lease(conn,principal,project,fence,*,advance=False):
     row=_latest(conn,key)
     now=_now(conn,row)
     PostgresSupervisorLeaseCandidate._match(row,fence,now)
-    if advance:
+    if claim_id is not None:
         token=uuid4().hex
-        generation=_append(conn,key,row,"renewed",principal.user_id,now,now+LEASE_SECONDS,token)
+        generation=_append(conn,key,row,"renewed",principal.user_id,now,now+LEASE_SECONDS,token,claim_id=claim_id)
         return SupervisorLeaseFence(generation,token)
 
 
