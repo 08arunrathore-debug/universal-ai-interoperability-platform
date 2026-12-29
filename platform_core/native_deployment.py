@@ -83,7 +83,7 @@ class NativeEndpoint:
 
 class _VerifiedRuntimeDatabase(PostgresDatabase):
     """Use the reviewed endpoint on every actual application transaction."""
-    def __init__(self,database,endpoint,schema_version=18,*,profile=None,recovery_activation=None,isolated_lease_digest=None):
+    def __init__(self,database,endpoint,schema_version=18,*,profile=None,recovery_activation=None,isolated_lease_digest=None,lease_execution_role=None):
         self.target=database.target
         self._base=database
         self._endpoint=endpoint
@@ -91,10 +91,11 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
         self._profile=profile
         self._recovery_activation=recovery_activation
         self._isolated_lease_digest=isolated_lease_digest
+        self._lease_execution_role=lease_execution_role
 
     @contextmanager
     def transaction(self,*,read_only=False,migration=False):
-        if migration is not False:
+        if migration is not False or (self._lease_execution_role is not None and read_only is not True):
             raise DeploymentError("runtime migration forbidden")
         with self._base.transaction(read_only=read_only) as conn:
             self._endpoint.check(conn)
@@ -106,7 +107,7 @@ class _VerifiedRuntimeDatabase(PostgresDatabase):
                 # Verify the candidate on every real transaction, not only
                 # the periodic probe. No schema/role mutation is allowed.
                 from .postgres_supervisor_lease_profile import _check_lease_runtime_connection
-                _check_lease_runtime_connection(conn,self.target.role)
+                _check_lease_runtime_connection(conn,self.target.role,execution_role=self._lease_execution_role)
             if self._schema_version==19:
                 if self._recovery_activation is not None:
                     from .postgres_v19_runtime_activation import verify_recovered_runtime
@@ -140,14 +141,15 @@ class NativeDeployment:
             from .postgres_supervisor_lease_candidate import CANDIDATE
             if (isolated_lease is not True or isolated_lease_digest!=CANDIDATE.digest
                     or schema_version!=18 or recovery_activation is not None
-                    or set(databases)!={"execution"}):
-                raise ValueError("isolated lease listener requires exact candidate and execution-only v18 target")
+                    or set(databases) not in ({"execution"},{"execution","outbox"})):
+                raise ValueError("isolated lease listener requires exact candidate and dedicated v18 role inventory")
         self.isolated_lease_digest=isolated_lease_digest
         self.recovery_activation=recovery_activation
         self.endpoint=endpoint
         self.schema_version=schema_version
         self.databases=MappingProxyType({name:_VerifiedRuntimeDatabase(db,endpoint,schema_version,profile=name,recovery_activation=recovery_activation,
-                                                                     isolated_lease_digest=isolated_lease_digest)
+                                                                     isolated_lease_digest=isolated_lease_digest,
+                                                                     lease_execution_role=(databases["execution"].target.role if isolated_lease and name=="outbox" else None))
                                          for name,db in databases.items()})
 
     def runtime_database(self,profile):
@@ -169,8 +171,9 @@ class NativeDeployment:
                     raise DeploymentError("owner session identity mismatch")
                 if self.isolated_lease_digest is not None:
                     from .postgres_supervisor_lease_profile import verify_lease_owner_connection
-                    verify_lease_owner_connection(conn,owner,targets[0].target.role)
-                    return {"verified":True,"schema_version":18,"profiles":["execution"],
+                    verify_lease_owner_connection(conn,owner,self.databases["execution"].target.role,
+                        outbox_role=self.databases["outbox"].target.role if "outbox" in self.databases else None)
+                    return {"verified":True,"schema_version":18,"profiles":sorted(self.databases),
                             "candidate_digest":self.isolated_lease_digest,"activation_enabled":False}
                 if self.schema_version==19:
                     from .postgres_v19_recovery_candidate import _verify_candidate_schema
@@ -209,9 +212,12 @@ class NativeDeployment:
     def verify_runtime(self):
         """Fresh actual-role catalog and TLS checks, no migration owner needed."""
         if self.isolated_lease_digest is not None:
-            from .postgres_supervisor_lease_profile import verify_lease_role
-            verify_lease_role(self.runtime_database("execution"))
-            return {"verified":True,"profiles":["execution"],"candidate_digest":self.isolated_lease_digest,
+            from .postgres_supervisor_lease_profile import verify_lease_role, verify_lease_outbox_role
+            execution=self.runtime_database("execution")
+            verify_lease_role(execution)
+            if "outbox" in self.databases:
+                verify_lease_outbox_role(self.runtime_database("outbox"),execution_role=execution.target.role)
+            return {"verified":True,"profiles":sorted(self.databases),"candidate_digest":self.isolated_lease_digest,
                     "activation_enabled":False}
         for name,db in self.databases.items():
             profile=_PROFILES[name](db,db.target.role,runtime_only=True)

@@ -171,3 +171,50 @@ class IsolatedListenerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("secret",result.text)
             release.assert_not_called()
             step.assert_called_once()
+
+
+class IsolatedWorkflowListenerTests(unittest.IsolatedAsyncioTestCase):
+    setUp=IsolatedListenerTests.setUp
+    client=IsolatedListenerTests.client
+    until=IsolatedListenerTests.until
+    def workflow(self):
+        from platform_core.postgres_workflow_worker import WorkflowWorkerPin
+        outbox=PostgresDatabase(PostgresTarget("db","outbox"),lambda:None)
+        deployment=NativeDeployment(self.endpoint,{"execution":self.db,"outbox":outbox},
+            isolated_lease=True,isolated_lease_digest=CANDIDATE.digest)
+        pin=WorkflowWorkerPin(self.worker,"private-project","private-workflow","sha256:"+"a"*64)
+        return NativeIsolatedLeaseService(deployment,self.worker,pin.project,workflow_pin=pin,max_rounds=1),pin
+
+    async def test_pinned_workflow_claim_retention_and_redaction(self):
+        service,pin=self.workflow()
+        app=service.create_app()
+        result=dict(state="claim_acquired",workflow_id=pin.workflow_id,content_hash=pin.expected_digest,
+            dispatch_enabled=False,claim=dict(task_id="task",claim_id="claim",task_status="claimed",event_id="event"))
+        with patch.object(service.deployment,"verify_runtime"),patch.object(service._host,"acquire"), \
+                patch.object(service._host,"release") as release, \
+                patch.object(service._host,"workflow_step",return_value=result) as step:
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+                async with self.client(app) as client:
+                    status=await client.get("/ops/lease-status")
+                    self.assertEqual(status.json()["state"],"claim_acquired")
+                    self.assertEqual(status.json()["lease_state"],"retained")
+                    self.assertNotIn(pin.workflow_id,status.text)
+                    self.assertNotIn("claim_id",status.text)
+                    self.assertEqual(service.report()["claim"],result["claim"])
+            step.assert_called_once_with(pin.workflow_id,expected_digest=pin.expected_digest)
+            release.assert_not_called()
+
+    async def test_completed_releases_and_mismatched_pin_fails_closed(self):
+        for mismatch in (False,True):
+            service,pin=self.workflow()
+            app=service.create_app()
+            result=dict(state="completed",workflow_id="other" if mismatch else pin.workflow_id,
+                        content_hash=pin.expected_digest,claim=None,dispatch_enabled=False)
+            with patch.object(service.deployment,"verify_runtime"),patch.object(service._host,"acquire"), \
+                    patch.object(service._host,"release") as release, \
+                    patch.object(service._host,"workflow_step",return_value=result):
+                async with app.router.lifespan_context(app):
+                    await self.until(lambda:service.report() is not None)
+                    self.assertEqual(service.status()["state"],"inspection_required" if mismatch else "completed")
+                self.assertEqual(release.call_count,0 if mismatch else 1)

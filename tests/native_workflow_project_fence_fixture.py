@@ -1097,8 +1097,9 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 with database.transaction() as conn:
                     conn.execute("ALTER TABLE uai_persistence.execution_claims ENABLE ALWAYS TRIGGER require_supervisor_claim_lease")
 
-            async def run_listener(ids,expected):
-                service=NativeIsolatedLeaseService(deployment,worker,lease_project,ids,max_rounds=1)
+            async def run_listener(ids,expected,*,selected_deployment=deployment,selected_project=lease_project,workflow_pin=None):
+                service=NativeIsolatedLeaseService(selected_deployment,worker,selected_project,ids,
+                    workflow_pin=workflow_pin,max_rounds=1)
                 app=service.create_app()
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                               base_url="https://private.example") as client:
@@ -1140,6 +1141,57 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             test.assertEqual(candidate().inspect(reviewer,lease_project,worker.user_id)["generation"],12)
             with test.assertRaises(RecoveryVerificationError):
                 capture_lease_manifest(database,key=manifest_key,writers_fenced=True)
+
+            workflow_project="lease-workflow-listener"
+            workflow_key=(tenant,workflow_project)
+            with database.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.projects VALUES (%s,%s)",workflow_key)
+                for actor in (writer,reviewer,worker):
+                    conn.execute("INSERT INTO uai_persistence.memberships VALUES (%s,%s,%s,'writer')",
+                        (*workflow_key,actor.user_id))
+            admin.provision_model(*workflow_key,"model",LocalModelTarget("fixture:tag","a"*64,64))
+            admin.provision_agent(*workflow_key,"agent","model",["text.generate"])
+            ExecutionBudgetAdmin(database).provision(*workflow_key,64)
+            workflow_task=intents.submit(writer,workflow_project,"agent","Pinned listener workflow","lease-listener-workflow",
+                ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+            workflow_task_id=workflow_task["task_id"]
+            intents.decide(reviewer,workflow_project,workflow_task_id,True,expected_revision=1,
+                           binding=workflow_task["binding"])
+            graph=registry.create(writer,workflow_project,{workflow_task_id:[]},request_key="lease-listener-workflow")
+            workflow_pin=WorkflowWorkerPin(worker,workflow_project,graph["workflow_id"],graph["content_hash"])
+            workflow_deployment=NativeDeployment(endpoint,{"execution":roles["execution"],"outbox":roles["outbox"]},
+                isolated_lease=True,isolated_lease_digest=CANDIDATE.digest)
+            test.assertEqual(workflow_deployment.verify_owner(database)["profiles"],["execution","outbox"])
+            test.assertEqual(workflow_deployment.verify_runtime()["profiles"],["execution","outbox"])
+            with test.assertRaises(PersistenceError):
+                with workflow_deployment.runtime_database("outbox").transaction():
+                    test.fail("isolated outbox write must be denied")
+            outbox_role=roles["outbox"].target.role
+            with database.transaction() as conn:
+                conn.execute(f'GRANT SELECT ON TABLE {candidate_table} TO "{outbox_role}"')
+            try:
+                with test.assertRaises(RuntimeRoleError):
+                    workflow_deployment.verify_runtime()
+            finally:
+                with database.transaction() as conn:
+                    conn.execute(f'REVOKE SELECT ON TABLE {candidate_table} FROM "{outbox_role}"')
+            options=dict(selected_deployment=workflow_deployment,selected_project=workflow_project,
+                         workflow_pin=workflow_pin)
+            test.assertEqual(asyncio.run(run_listener(None,"poll_limit",**options))["lease_state"],"released")
+            plain=scheduler()
+            preview=plain.preview(reviewer,workflow_project,graph["workflow_id"],worker.user_id,
+                expected_digest=graph["content_hash"])
+            plain.approve(reviewer,workflow_project,graph["workflow_id"],worker.user_id,
+                expected_digest=graph["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
+            report=asyncio.run(run_listener(None,"claim_acquired",**options))
+            test.assertEqual(report["claim"]["task_id"],workflow_task_id)
+            test.assertEqual(report["lease_state"],"retained")
+            test.assertEqual(candidate().inspect(reviewer,workflow_project,worker.user_id)["generation"],4)
+            quarantine(workflow_task_id,report["claim"]["claim_id"],scope=workflow_project)
+            test.assertEqual(asyncio.run(run_listener(None,"inspection_required",**options))["lease_state"],"unknown")
+            final=snapshot(workflow_key)
+            for name in ("attempts","consents","leases","receipts"):
+                test.assertEqual(final[name],[])
         finally:
             with database.transaction() as conn:
                 conn.execute("DROP TRIGGER require_supervisor_claim_lease ON uai_persistence.execution_claims")
