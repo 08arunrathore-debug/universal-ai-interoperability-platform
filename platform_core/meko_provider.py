@@ -166,7 +166,7 @@ class MekoProvider:
     from trusted composition, never HTTP/MCP/model arguments.
     """
 
-    def __init__(self, config, store, *, token=None, transport=None):
+    def __init__(self, config, store, *, token=None, transport=None, mapping_guard=None):
         if not isinstance(config, MekoConfig):
             raise TypeError("trusted MekoConfig required")
         if config.enabled and (
@@ -176,6 +176,7 @@ class MekoProvider:
             raise ValueError("server-side Meko bearer required")
         self._config, self._store, self._token = config, store, token
         self._transport = transport
+        self._mapping_guard = mapping_guard
 
     def _authorize(self, principal, project):
         config = self._config
@@ -184,6 +185,8 @@ class MekoProvider:
             or principal.user_id not in config.principals
         ):
             raise AccessDenied("Meko scope denied")
+        if self._mapping_guard is not None and self._mapping_guard(config, principal) is not True:
+            raise AccessDenied("Meko synchronized mapping denied")
         records = {}
         for doc in config.documents:
             # Native promotion-aware get() verifies scope, source, approval,
