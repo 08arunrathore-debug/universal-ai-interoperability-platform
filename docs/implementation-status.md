@@ -386,3 +386,5 @@ Native supervisor lease transaction-bound claim candidate (partial): [shared nat
 ## Additional milestone: ContextCon Track 1 (planned, 2026-12-29)
 
 See [ContextCon Track 1 roadmap](contextcon-track1-roadmap.md) for current evidence, outstanding Meko integration, real-host acceptance, deadline sequencing, benchmarks and submission gates. No Meko completion or competition eligibility is asserted. CC.01–CC.08 and follow-up are additive and tracked separately from the original 82 tasks and federated KB work; existing status entries remain intact.
+
+CC.01 (partial): [feasibility record and reproducible CLI preflight](contextcon-cc01-feasibility.md) pin candidate clients and inventory installed versions without credentials or inference. Six offline tests passed; Meko, OpenCode and Ollama missing in the audited environment, actual local deployment and two-agent acceptance remain unverified. Organizer confirmation of pre-existing project and license eligibility and participant registration are outstanding.
