@@ -218,3 +218,111 @@ class IsolatedWorkflowListenerTests(unittest.IsolatedAsyncioTestCase):
                     await self.until(lambda:service.report() is not None)
                     self.assertEqual(service.status()["state"],"inspection_required" if mismatch else "completed")
                 self.assertEqual(release.call_count,0 if mismatch else 1)
+
+    def cohort(self,*,rounds=2):
+        from platform_core.postgres_workflow_worker import WorkflowWorkerPin
+        service,first=self.workflow()
+        pins=(first,WorkflowWorkerPin(self.worker,first.project,"second-workflow","sha256:"+"b"*64),
+              WorkflowWorkerPin(self.worker,first.project,"third-workflow","sha256:"+"c"*64))
+        service=NativeIsolatedLeaseService(service.deployment,self.worker,first.project,
+            workflow_pins=list(pins),max_rounds=rounds,interval_seconds=0.1)
+        return service,pins
+
+    def test_cohort_rejects_mixed_duplicate_and_out_of_scope_pins(self):
+        from platform_core.postgres_workflow_worker import WorkflowWorkerPin
+        service,pins=self.cohort()
+        args=(service.deployment,self.worker,pins[0].project)
+        wrong=WorkflowWorkerPin(self.worker,"other-project","other","sha256:"+"d"*64)
+        for options in (dict(workflow_pins=[]),dict(workflow_pins=[pins[0]]*2),
+                        dict(workflow_pins=[pins[0],wrong]),dict(workflow_pins=[None]),
+                        dict(workflow_pins=pins,workflow_pin=pins[0]),
+                        dict(workflow_pins=pins,task_ids=["task"]),
+                        dict(workflow_pins=[WorkflowWorkerPin(self.worker,pins[0].project,
+                            f"workflow-{i}","sha256:"+"d"*64) for i in range(33)])):
+            with self.subTest(options=options),self.assertRaises(ValueError):
+                NativeIsolatedLeaseService(*args,**options)
+
+    @staticmethod
+    def receipt(pin,state):
+        return dict(state=state,workflow_id=pin.workflow_id,content_hash=pin.expected_digest,
+                    claim=dict(task_id="task",claim_id="claim",task_status="claimed",event_id="event")
+                        if state=="claim_acquired" else None,dispatch_enabled=False)
+
+    async def test_cohort_order_claim_stops_and_redacts_identity(self):
+        from unittest.mock import call
+        service,pins=self.cohort()
+        cohort=tuple((p.workflow_id,p.expected_digest) for p in pins)
+        app=service.create_app()
+        with patch.object(service.deployment,"verify_runtime"),patch.object(service._host,"acquire"), \
+                patch.object(service._host,"release") as release, \
+                patch.object(service._host,"workflow_step",side_effect=[
+                    self.receipt(pins[0],"completed"),self.receipt(pins[1],"claim_acquired")]) as step:
+            async with app.router.lifespan_context(app):
+                await self.until(lambda:service.report() is not None)
+                self.assertEqual(service.report()["workflow_id"],pins[1].workflow_id)
+                self.assertEqual(service.report()["lease_state"],"retained")
+                async with self.client(app) as client:
+                    response=await client.get("/ops/lease-status")
+                    for pin in pins:
+                        self.assertNotIn(pin.workflow_id,response.text)
+                        self.assertNotIn(pin.expected_digest,response.text)
+            self.assertEqual(step.call_args_list,[call(p.workflow_id,expected_digest=p.expected_digest,
+                                                       cohort=cohort) for p in pins[:2]])
+            release.assert_not_called()
+
+    async def test_cohort_full_sweeps_and_release_only_after_all_complete_or_limit(self):
+        for states,expected in ((["completed","idle","completed"]*2,"poll_limit"),
+                                (["completed","idle","completed"]+["completed"]*3,"completed")):
+            service,pins=self.cohort()
+            app=service.create_app()
+            results=[self.receipt(pins[i%3],state) for i,state in enumerate(states)]
+            with patch.object(service.deployment,"verify_runtime"),patch.object(service._host,"acquire"), \
+                    patch.object(service._host,"release") as release, \
+                    patch.object(service._host,"workflow_step",side_effect=results) as step:
+                async with app.router.lifespan_context(app):
+                    await self.until(lambda:service.report() is not None)
+                    self.assertEqual(service.status()["state"],expected)
+                    self.assertEqual(service.status()["rounds_finished"],2)
+                self.assertEqual([c.args[0] for c in step.call_args_list],[p.workflow_id for p in pins]*2)
+                release.assert_called_once()
+
+    async def test_cohort_error_or_stop_does_not_advance_or_release(self):
+        for stop in (False,True):
+            service,pins=self.cohort()
+            app=service.create_app()
+            def step(*args,**kwargs):
+                if stop:
+                    service._request_stop()
+                    return self.receipt(pins[0],"idle")
+                # A different pin is never accepted as the selected response.
+                return self.receipt(pins[1],"idle")
+            with patch.object(service.deployment,"verify_runtime"),patch.object(service._host,"acquire"), \
+                    patch.object(service._host,"release") as release, \
+                    patch.object(service._host,"workflow_step",side_effect=step) as poll:
+                async with app.router.lifespan_context(app):
+                    await self.until(lambda:service.report() is not None)
+                    self.assertEqual(service.status()["state"],"inspection_required")
+                    self.assertEqual(service.status()["rounds_finished"],0)
+                poll.assert_called_once()
+                release.assert_not_called()
+
+    def test_host_passes_full_cohort_to_native_scheduler_and_adopts_fence(self):
+        from platform_core.postgres_supervisor_lease_candidate import SupervisorLeaseFence
+        service,pins=self.cohort()
+        host=service._host
+        cohort=tuple((p.workflow_id,p.expected_digest) for p in pins)
+        old=SupervisorLeaseFence(1,"a"*32)
+        new=SupervisorLeaseFence(2,"b"*32)
+        receipt=self.receipt(pins[1],"claim_acquired")
+        with patch("platform_core.postgres_supervisor_lease_host.verify_lease_role"), \
+                patch.object(host._lifecycle,"acquire",return_value=old), \
+                patch("platform_core.postgres_supervisor_lease_host.PostgresWorkflowScheduler") as scheduler:
+            host.acquire()
+            scheduler.return_value.worker_step.return_value=dict(receipt,private_lease_fence=new)
+            actual=host.workflow_step(pins[1].workflow_id,expected_digest=pins[1].expected_digest,cohort=cohort)
+            self.assertEqual(actual,receipt)
+            self.assertEqual(host._fence,new)
+            scheduler.assert_called_once_with(host._database,outbox_database=host._outbox,
+                require_project_claim_fence=True,isolated_lease_fence=old)
+            scheduler.return_value.worker_step.assert_called_once_with(self.worker,pins[1].project,
+                pins[1].workflow_id,expected_digest=pins[1].expected_digest,_cohort=cohort)

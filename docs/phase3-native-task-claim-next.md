@@ -851,3 +851,49 @@ claim-bound lease rotation, read-only outbox enforcement, excess grant
 denial and restart refusal following native reconciliation. This remains
 an isolated candidate, with no production activation, dispatch, automatic
 recovery, indefinite polling or multi-workflow cohort activation.
+
+## Bounded isolated multi-workflow cohort listener
+
+The private launcher additionally accepts `mode: "workflow_cohort"`
+and `workflows` instead of `workflow` or `task_ids`. Supply 1–32 unique
+ordered workflow identities with their independently obtained exact content
+digests; the shared tenant, service worker, project and execution/outbox
+role inventory are unchanged. Example mode-specific configuration:
+
+```json
+{
+  "mode": "workflow_cohort",
+  "workflows": [
+    {"workflow_id": "first", "digest": "sha256:REPLACE_WITH_64_HEX_DIGITS"},
+    {"workflow_id": "second", "digest": "sha256:REPLACE_WITH_64_HEX_DIGITS"}
+  ]
+}
+```
+
+All other required launcher fields and private file checks remain the same.
+In-process preparation accepts `workflow_pins` instead of `workflow_pin`.
+The immutable ordered cohort is passed into the existing native scheduler
+and checked in its initial observation, pending admission selection and
+final claim write transaction. Already completed graphs remain in that
+cohort. No new permission or admission is inferred from membership.
+
+A round is one ordered sweep; the existing 1–10 round limit bounds the
+run to at most 320 native steps. Each sweep rechecks all selected graphs,
+including previously completed graphs, until one claim, inspection
+barrier or failure stops the entire run. Only all-completed observations
+in one sweep or a fully observed idle/completed round limit may release
+the lease. The existing database-clock lease deadline is not extended
+for larger cohorts; expiry fails closed, without automatic renewal or
+retry. A stop between steps retains the lease. A claimed response ends
+the run immediately and rotates the fence in the claim transaction.
+Only the trusted process report includes the selected workflow ID and
+digest with its claim; HTTP and CLI stay identifier-free.
+
+The required disposable PostgreSQL fixture retains the single-pin idle
+test and exercises an idle cohort followed by a claim on the later
+admitted graph, exact lease generation and retained restart barrier.
+Unit coverage checks invalid/mixed pins, full cohort forwarding, fence
+rotation, stable sweep order, claim retention, receipt mismatch, stop,
+completion and redaction. This is still isolated candidate operation:
+no production activation, cross-project cohorts, automatic renewal,
+unbounded polling, dispatch or recovery.

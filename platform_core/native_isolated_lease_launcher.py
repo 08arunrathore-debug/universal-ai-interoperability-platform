@@ -37,6 +37,7 @@ class LeaseLaunchConfig:
     monitor_interval:int
     probe_deadline:int
     candidate_digest:str
+    workflow_pins:tuple | None = None
 
 
 def _bounded(value,minimum,maximum,*,fractional=False):
@@ -54,7 +55,7 @@ def load_config(path):
         if type(obj) is not dict:
             raise ValueError("private lease config object required")
         mode=obj.get("mode")
-        extra={"task_ids"} if mode=="tasks" else {"workflow"} if mode=="workflow" else None
+        extra={"task_ids"} if mode=="tasks" else {"workflow"} if mode=="workflow" else {"workflows"} if mode=="workflow_cohort" else None
         if (extra is None or set(obj)!=_FIELDS|extra or type(obj["version"]) is not int
                 or obj["version"]!=1 or obj["isolated"] is not True or obj["writers_fenced"] is not True
                 or obj["candidate_digest"]!=CANDIDATE.digest):
@@ -78,7 +79,7 @@ def load_config(path):
         identities={(path.stat().st_dev,path.stat().st_ino) for path in paths}
         if len(identities)!=len(paths):
             raise ValueError("distinct private files required")
-        tasks=pin=None
+        tasks=pin=pins=None
         if mode=="tasks":
             values=obj["task_ids"]
             if type(values) is not list or not 1<=len(values)<=MAX_CLAIM_COHORT:
@@ -87,14 +88,24 @@ def load_config(path):
             if len(set(tasks))!=len(tasks):
                 raise ValueError("duplicate task ID")
         else:
-            value=obj["workflow"]
-            if type(value) is not dict or set(value)!={"workflow_id","digest"}:
-                raise ValueError("one exact workflow pin required")
-            pin=WorkflowWorkerPin(worker,project,value["workflow_id"],value["digest"])
+            values=[obj["workflow"]] if mode=="workflow" else obj["workflows"]
+            if type(values) is not list or not 1<=len(values)<=32:
+                raise ValueError("bounded ordered workflow pins required")
+            parsed=[]
+            for value in values:
+                if type(value) is not dict or set(value)!={"workflow_id","digest"}:
+                    raise ValueError("exact workflow pin required")
+                parsed.append(WorkflowWorkerPin(worker,project,value["workflow_id"],value["digest"]))
+            if len({p.workflow_id for p in parsed})!=len(parsed):
+                raise ValueError("duplicate workflow ID")
+            if mode=="workflow":
+                pin=parsed[0]
+            else:
+                pins=tuple(parsed)
         return LeaseLaunchConfig(_bounded(obj["port"],1024,65535),endpoint,ca,tuple(roles),cert,key,
             worker,project,tasks,pin,_bounded(obj["max_rounds"],1,10),
             _bounded(obj["interval_seconds"],0.1,2,fractional=True),
-            _bounded(obj["monitor_interval"],1,300),_bounded(obj["probe_deadline"],1,60),CANDIDATE.digest)
+            _bounded(obj["monitor_interval"],1,300),_bounded(obj["probe_deadline"],1,60),CANDIDATE.digest,workflow_pins=pins)
     except Exception:
         raise DeploymentError("invalid or unavailable private isolated lease configuration") from None
 
@@ -122,7 +133,7 @@ def prepare(config):
     """Read-only preflight and unstarted loopback TLS server; never acquires."""
     deployment=_deployment(config)
     service=NativeIsolatedLeaseService(deployment,config.worker,config.project,config.task_ids,
-        workflow_pin=config.workflow_pin,max_rounds=config.max_rounds,interval_seconds=config.interval_seconds)
+        workflow_pin=config.workflow_pin,workflow_pins=config.workflow_pins,max_rounds=config.max_rounds,interval_seconds=config.interval_seconds)
     server=service.prepare_listener(port=config.port,certificate=str(config.certificate),key=str(config.key),
         monitor_interval=config.monitor_interval,probe_deadline=config.probe_deadline)
     return server,service

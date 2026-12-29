@@ -1097,9 +1097,9 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 with database.transaction() as conn:
                     conn.execute("ALTER TABLE uai_persistence.execution_claims ENABLE ALWAYS TRIGGER require_supervisor_claim_lease")
 
-            async def run_listener(ids,expected,*,selected_deployment=deployment,selected_project=lease_project,workflow_pin=None):
+            async def run_listener(ids,expected,*,selected_deployment=deployment,selected_project=lease_project,workflow_pin=None,workflow_pins=None):
                 service=NativeIsolatedLeaseService(selected_deployment,worker,selected_project,ids,
-                    workflow_pin=workflow_pin,max_rounds=1)
+                    workflow_pin=workflow_pin,workflow_pins=workflow_pins,max_rounds=1)
                 app=service.create_app()
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                               base_url="https://private.example") as client:
@@ -1159,6 +1159,15 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                            binding=workflow_task["binding"])
             graph=registry.create(writer,workflow_project,{workflow_task_id:[]},request_key="lease-listener-workflow")
             workflow_pin=WorkflowWorkerPin(worker,workflow_project,graph["workflow_id"],graph["content_hash"])
+            # A second, approved but unadmitted graph is first in the cohort.
+            # The listener must pass its full ordered cohort through every
+            # native worker step and claim only the admitted later graph.
+            idle_task=intents.submit(writer,workflow_project,"agent","Idle cohort workflow","lease-listener-idle",
+                ["text.generate"],[],max_tokens=16,max_runtime_seconds=1)
+            intents.decide(reviewer,workflow_project,idle_task["task_id"],True,expected_revision=1,
+                           binding=idle_task["binding"])
+            idle_graph=registry.create(writer,workflow_project,{idle_task["task_id"]:[]},request_key="lease-listener-idle")
+            idle_pin=WorkflowWorkerPin(worker,workflow_project,idle_graph["workflow_id"],idle_graph["content_hash"])
             workflow_deployment=NativeDeployment(endpoint,{"execution":roles["execution"],"outbox":roles["outbox"]},
                 isolated_lease=True,isolated_lease_digest=CANDIDATE.digest)
             test.assertEqual(workflow_deployment.verify_owner(database)["profiles"],["execution","outbox"])
@@ -1175,8 +1184,10 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
             finally:
                 with database.transaction() as conn:
                     conn.execute(f'REVOKE SELECT ON TABLE {candidate_table} FROM "{outbox_role}"')
+            test.assertEqual(asyncio.run(run_listener(None,"poll_limit",selected_deployment=workflow_deployment,
+                selected_project=workflow_project,workflow_pin=workflow_pin))["lease_state"],"released")
             options=dict(selected_deployment=workflow_deployment,selected_project=workflow_project,
-                         workflow_pin=workflow_pin)
+                         workflow_pins=(idle_pin,workflow_pin))
             test.assertEqual(asyncio.run(run_listener(None,"poll_limit",**options))["lease_state"],"released")
             plain=scheduler()
             preview=plain.preview(reviewer,workflow_project,graph["workflow_id"],worker.user_id,
@@ -1185,11 +1196,15 @@ def verify_project_claim_race(test,database,roles,*,schema_version=18,recovery_a
                 expected_digest=graph["content_hash"],schedule_binding=preview["schedule_binding"],consent=True)
             report=asyncio.run(run_listener(None,"claim_acquired",**options))
             test.assertEqual(report["claim"]["task_id"],workflow_task_id)
+            test.assertEqual(report["workflow_id"],workflow_pin.workflow_id)
+            test.assertEqual(report["content_hash"],workflow_pin.expected_digest)
             test.assertEqual(report["lease_state"],"retained")
-            test.assertEqual(candidate().inspect(reviewer,workflow_project,worker.user_id)["generation"],4)
+            test.assertEqual(candidate().inspect(reviewer,workflow_project,worker.user_id)["generation"],6)
             quarantine(workflow_task_id,report["claim"]["claim_id"],scope=workflow_project)
             test.assertEqual(asyncio.run(run_listener(None,"inspection_required",**options))["lease_state"],"unknown")
             final=snapshot(workflow_key)
+            test.assertEqual(len(final["claims"]),1)
+            test.assertEqual(len(final["admissions"]),1)
             for name in ("attempts","consents","leases","receipts"):
                 test.assertEqual(final[name],[])
         finally:
