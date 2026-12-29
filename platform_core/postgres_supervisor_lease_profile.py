@@ -11,7 +11,7 @@ import re
 
 from .context_store import IntegrityError, _identifier
 from .postgres_persistence import LOCK_KEY, PostgresDatabase, SchemaMigrator
-from .postgres_runtime_role import ExecutionAdmissionRuntimeRole, RuntimeRoleError
+from .postgres_runtime_role import ExecutionAdmissionRuntimeRole, OutboxRuntimeRole, RuntimeRoleError
 from .postgres_recovery_verification import RecoveryVerificationError, _capture_rows, _tables
 from .postgres_supervisor_lease_candidate import (
     CANDIDATE, LEASE_SECONDS, _TABLE, _ACTIVE, _TERMINAL, _generation, _stamp, _token,
@@ -38,6 +38,22 @@ class _LeaseRole(ExecutionAdmissionRuntimeRole):
 
     def verify_runtime(self, **kwargs):
         raise RuntimeRoleError("lease candidate is not a listener profile")
+
+
+class _LeaseOutboxRole(OutboxRuntimeRole):
+    """Existing v18 outbox inventory; no authority on candidate lease rows."""
+    def _profile(self,version):
+        if version!=18:
+            raise RuntimeRoleError("isolated v18 outbox required")
+        tables,sequence=super()._profile(version)
+        tables[_RELATION]=()
+        return tables,sequence
+
+    def configure(self,**kwargs):
+        raise RuntimeRoleError("isolated outbox is inspection-only")
+
+    def verify_runtime(self,**kwargs):
+        raise RuntimeRoleError("use isolated deployment inspection")
 
 
 def _offline(conn, *, held=False):
@@ -151,7 +167,7 @@ def install_lease_rehearsal(database, role, *, expected_digest, isolated=False, 
             "activation_enabled": False}
 
 
-def _check_lease_runtime_connection(conn,role):
+def _check_lease_runtime_connection(conn,role,*,execution_role=None):
     """Catalog and recovery checks in the actual application transaction."""
     if conn.execute("SELECT session_user,current_user").fetchone() != (role, role):
         raise RuntimeRoleError("runtime session identity mismatch")
@@ -159,13 +175,15 @@ def _check_lease_runtime_connection(conn,role):
         if conn.execute("SELECT pg_catalog.to_regnamespace(%s)", (schema,)).fetchone() != (None,):
             raise RuntimeRoleError("lease rehearsal refuses recovery or billing sidecars")
     _check_claim_guard(conn)
-    _check_candidate_acl(conn, role)
-    if conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
+    _check_candidate_acl(conn, execution_role if execution_role is not None else role)
+    # The existing outbox role cannot read audit_events; owner and every
+    # execution transaction check quarantine. Outbox access is read-only.
+    if execution_role is None and conn.execute("SELECT 1 FROM uai_persistence.audit_events WHERE operation=%s LIMIT 1",
                     ("recovery.quarantined",)).fetchone():
         raise RuntimeRoleError("quarantined database cannot run lease rehearsal")
 
 
-def verify_lease_owner_connection(conn,owner,role):
+def verify_lease_owner_connection(conn,owner,role,*,outbox_role=None):
     """Separate read-only owner preflight; no grants or activation receipt."""
     _offline(conn)
     _inventory(conn, True)
@@ -173,6 +191,8 @@ def verify_lease_owner_connection(conn,owner,role):
     _check_candidate_acl(conn, role)
     if _LeaseRole(owner,role)._inspect(conn,version=18):
         raise RuntimeRoleError("candidate privileges incomplete")
+    if outbox_role is not None and _LeaseOutboxRole(owner,outbox_role)._inspect(conn,version=18):
+        raise RuntimeRoleError("isolated outbox privileges incomplete")
 
 
 def verify_lease_role(database):
@@ -185,6 +205,18 @@ def verify_lease_role(database):
         if _LeaseRole(database, role, runtime_only=True)._inspect(conn, version=18):
             raise RuntimeRoleError("candidate privileges incomplete")
     return {"verified": True, "activation_enabled": False}
+
+
+def verify_lease_outbox_role(database,*,execution_role):
+    """Read-only role inspection; no candidate token or audit-row access."""
+    if not isinstance(database,PostgresDatabase) or database.target.role==execution_role:
+        raise ValueError("separate outbox role required")
+    role=database.target.role
+    with database.transaction(read_only=True) as conn:
+        _check_lease_runtime_connection(conn,role,execution_role=execution_role)
+        if _LeaseOutboxRole(database,role,runtime_only=True)._inspect(conn,version=18):
+            raise RuntimeRoleError("isolated outbox privileges incomplete")
+    return {"verified":True,"activation_enabled":False}
 
 
 @dataclass(frozen=True)

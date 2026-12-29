@@ -810,3 +810,44 @@ clean idle release, a real claim through the isolated ASGI lifespan, and
 restart refusal after native reconciliation. The final unresolved
 lease is deliberately retained in the disposable fixture and proves
 offline checkpoint refusal.
+
+## Private launcher and pinned isolated workflow listener
+
+Use `python -m platform_core.native_isolated_lease_launcher check --config /private/config.json`
+for read-only verification and `serve` for an explicitly authorized
+single-use isolated listener. The version-one JSON config requires
+`isolated: true`, `writers_fenced: true`, the exact current
+`candidate_digest`, private database CA, loopback certificate/key, and
+distinct restricted-role password files. It rejects ambient PostgreSQL
+settings, duplicate/unknown fields, arbitrary profiles, mixed scopes,
+invalid pins and unsafe file permissions. `check` prepares the TLS
+listener without starting lifespan or acquiring a lease. The operator
+must separately perform owner preflight and independently fence other
+writers; the file assertions are not proof of isolation.
+
+Task mode uses exactly the execution role and `task_ids` (1–32). Workflow
+mode uses exactly the execution and outbox roles and a single `workflow`
+object with `workflow_id` and exact content `digest`. Common fields:
+`version`, `isolated`, `writers_fenced`, `candidate_digest`, `mode`
+(`tasks` or `workflow`), `port`, `database`, `host`, `db_port`,
+`db_ca`, `roles` (each with `role` and `password_file`), `certificate`,
+`key`, `tenant`, `worker`, `project`, `max_rounds` (1–10),
+`interval_seconds` (0.1–2), `monitor_interval` and `probe_deadline`.
+
+The workflow deployment extends only the isolated inspection inventory:
+the pre-existing outbox role receives no candidate lease privileges.
+Its wrapper admits read-only transactions exclusively and checks the
+exact guard, execution-role ACL and recovery sidecars; owner and execution
+transactions additionally inspect quarantine. No extra grant or migration
+is installed. The workflow listener delegates one pinned step at a time
+to the private host, validates the graph receipt, and stops on the first
+claim or completed workflow. A confirmed idle limit or clean completion
+releases the lease; claims, readiness loss, mismatched receipts and
+uncertain operations stop without retry or release. HTTP remains aggregate
+status only; the CLI emits no private receipt or token.
+
+The required real PostgreSQL fixture exercises workflow idle release,
+claim-bound lease rotation, read-only outbox enforcement, excess grant
+denial and restart refusal following native reconciliation. This remains
+an isolated candidate, with no production activation, dispatch, automatic
+recovery, indefinite polling or multi-workflow cohort activation.

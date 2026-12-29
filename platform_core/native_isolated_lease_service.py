@@ -1,4 +1,4 @@
-"""Opt-in isolated execution-only listener; no HTTP claim or activation API."""
+"""Opt-in isolated task or pinned workflow listener; no HTTP claim or activation API."""
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +14,7 @@ from .postgres_execution_admission import MAX_CLAIM_COHORT
 from .postgres_supervisor_lease_candidate import CANDIDATE
 from .postgres_supervisor_lease_host import IsolatedSupervisorLeaseHost
 from .postgres_workload_api import _ServiceDatabase
+from .postgres_workflow_worker import WorkflowWorkerPin
 
 
 @dataclass(frozen=True)
@@ -23,34 +24,46 @@ class _TLSFiles:
 
 
 class NativeIsolatedLeaseService:
-    """Single-use, bounded, host-configured task cohort under a durable lease.
+    """Single-use, bounded task cohort or one pinned workflow under a durable lease.
 
     Only aggregate readiness/status is exposed. No request can acquire, renew,
     release or recover a lease, change pins, authorize execution, or dispatch.
     A claim or uncertain shutdown retains the lease for independent review.
     """
 
-    def __init__(self,deployment,worker,project,task_ids,*,max_rounds=1,interval_seconds=1.0):
+    def __init__(self,deployment,worker,project,task_ids=None,*,workflow_pin=None,max_rounds=1,interval_seconds=1.0):
+        workflow=workflow_pin is not None
+        profiles={"execution","outbox"} if workflow else {"execution"}
         if (type(deployment) is not NativeDeployment
                 or deployment.isolated_lease_digest!=CANDIDATE.digest
-                or set(deployment.databases)!={"execution"}
+                or set(deployment.databases)!=profiles
                 or type(worker) is not Principal
-                or type(task_ids) not in (list,tuple) or not 1<=len(task_ids)<=MAX_CLAIM_COHORT
                 or type(max_rounds) is not int or not 1<=max_rounds<=10
                 or type(interval_seconds) not in (int,float) or not math.isfinite(interval_seconds)
                 or not 0.1<=interval_seconds<=2):
-            raise ValueError("explicit isolated lease listener and bounded task cohort required")
-        for value in (worker.tenant_id,worker.user_id,project,*task_ids):
+            raise ValueError("explicit isolated lease listener and bounded scope required")
+        for value in (worker.tenant_id,worker.user_id,project):
             _identifier(value,"lease listener scope")
-        if len(set(task_ids))!=len(task_ids):
-            raise ValueError("duplicate task pin")
+        if workflow:
+            if (task_ids is not None or type(workflow_pin) is not WorkflowWorkerPin
+                    or workflow_pin.principal!=worker or workflow_pin.project!=project):
+                raise ValueError("one exact workflow pin for the configured scope required")
+        else:
+            if type(task_ids) not in (list,tuple) or not 1<=len(task_ids)<=MAX_CLAIM_COHORT:
+                raise ValueError("bounded ordered task pins required")
+            for value in task_ids:
+                _identifier(value,"task pin")
+            if len(set(task_ids))!=len(task_ids):
+                raise ValueError("duplicate task pin")
         self.deployment=deployment
-        self._task_ids=tuple(task_ids)
+        self._task_ids=tuple(task_ids) if not workflow else ()
+        self._workflow_pin=workflow_pin
         self._max_rounds=max_rounds
         self._interval=interval_seconds
+        outbox=(_ServiceDatabase(deployment.runtime_database("outbox"),worker) if workflow else None)
         self._host=IsolatedSupervisorLeaseHost(
             _ServiceDatabase(deployment.runtime_database("execution"),worker),worker,project,
-            isolated=True,expected_digest=CANDIDATE.digest)
+            outbox_database=outbox,isolated=True,expected_digest=CANDIDATE.digest)
         self._lock=Lock()
         self._stop=Event()
         self._app_built=False
@@ -137,17 +150,30 @@ class NativeIsolatedLeaseService:
                     return
                 with self._lock:
                     self._rounds_started+=1
-                result=self._host.claim_next(list(self._task_ids))
+                pin=self._workflow_pin
+                result=(self._host.workflow_step(pin.workflow_id,expected_digest=pin.expected_digest)
+                        if pin is not None else self._host.claim_next(list(self._task_ids)))
+                allowed=("idle","claim_acquired","completed") if pin is not None else ("idle","claim_acquired")
                 if (type(result) is not dict or result.get("dispatch_enabled") is not False
-                        or result.get("state") not in ("idle","claim_acquired")):
+                        or result.get("state") not in allowed):
                     raise ValueError("invalid isolated claim receipt")
+                if pin is not None and (result.get("workflow_id"),result.get("content_hash"))!=(pin.workflow_id,pin.expected_digest):
+                    raise ValueError("workflow receipt pin mismatch")
                 claim=result.get("claim")
                 if result["state"]=="claim_acquired":
-                    expected={"task_id","claim_id","binding","reserved_tokens","dispatch_enabled"}
-                    if (type(claim) is not dict or set(claim)!=expected or claim["task_id"] not in self._task_ids
-                            or claim["dispatch_enabled"] is not False):
+                    if pin is not None:
+                        expected={"task_id","claim_id","task_status","event_id"}
+                        valid=(type(claim) is dict and set(claim)==expected and claim["task_status"]=="claimed")
+                    else:
+                        expected={"task_id","claim_id","binding","reserved_tokens","dispatch_enabled"}
+                        valid=(type(claim) is dict and set(claim)==expected and claim["task_id"] in self._task_ids
+                               and claim["dispatch_enabled"] is False)
+                    if not valid:
                         raise ValueError("invalid isolated claim receipt")
                     _identifier(claim["claim_id"],"claim ID")
+                    _identifier(claim["task_id"],"task ID")
+                    if pin is not None:
+                        _identifier(claim["event_id"],"admission event ID")
                     with self._lock:
                         self._rounds_finished+=1
                     self._finish("claim_acquired","retained",claim)
@@ -156,7 +182,16 @@ class NativeIsolatedLeaseService:
                     raise ValueError("unexpected idle claim")
                 with self._lock:
                     self._rounds_finished+=1
-                if self._stop.is_set() or (index+1<self._max_rounds and self._stop.wait(self._interval)):
+                if self._stop.is_set():
+                    self._finish("inspection_required","retained")
+                    return
+                if result["state"]=="completed":
+                    with self._lock:
+                        self._lease_state="unknown"
+                    self._host.release()
+                    self._finish("completed","released")
+                    return
+                if index+1<self._max_rounds and self._stop.wait(self._interval):
                     self._finish("inspection_required","retained")
                     return
             # Only a fully confirmed idle limit permits a release. No renewal,
