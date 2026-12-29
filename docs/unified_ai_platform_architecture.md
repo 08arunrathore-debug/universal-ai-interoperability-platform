@@ -1304,6 +1304,10 @@ Indicative development timeline for a small experienced engineering team. Time i
 
 Planning ranges, not delivery commitments. A solo-founder implementation is likely to require substantially more time. The chart is an indicative overlapping workstream plan, not a precise sum of the phase estimates below.
 
+## Additional deadline-driven milestone — ContextCon Track 1
+
+The [ContextCon Track 1 roadmap](contextcon-track1-roadmap.md) adds an optional governed Meko shared-memory integration for at least two real coding agents, paired benchmark evidence, tests and a competition demonstration. Prioritize its deadline-critical work after any in-flight PR and required security prerequisites; the official cutoff is 17 January 2027 at 23:00 IST, with 15 January as the internal submission target. This extension preserves every Phase 0–4 item, KB workstream, security boundary and exit criterion; it is not an alternative implementation or a production acceptance claim.
+
 ## Phase 0 — Architecture validation and technical proof of concept
 
 **Estimated duration: 1–2 weeks**
