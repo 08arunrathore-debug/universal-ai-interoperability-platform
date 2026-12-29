@@ -16,6 +16,10 @@ Eligibility/submission gates (CC.01, CC.08):
 - Free entry and free Meko starting access are published. Check limits, eligibility of local versus hosted Meko/YugabyteDB, actual storage/trace features and credits; use supported free/local models, no paid APIs or unapproved external data. If quota is exhausted, request free credits or use verified eligible local deployment; no automatic billing.
 - Record confirmation links/dates, explicit organizer responses, submission receipt, exact public commit/tag, video duration and signed-off checklist. Do not assert submission or eligibility until evidence exists.
 
+## CC.01 feasibility gate (2026-12-29)
+
+See [eligibility and runtime feasibility evidence](contextcon-cc01-feasibility.md) and the reproducible CLI inventory. Documentary review and offline tests are complete; actual Meko/OpenCode/Ollama availability, local binary pin, deployment eligibility, organizer clarification and participant registration remain outstanding. CC.02 offline implementation can proceed without enabling provider egress; do not mark CC.01 fully accepted until live and eligibility gates are verified.
+
 ## Gap analysis and reuse
 
 | Area | Current evidence on audited main | Gap for CC |
