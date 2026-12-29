@@ -221,12 +221,21 @@ class PostgresSupervisorLeaseCandidate:
         return result
 
     def renew(self,principal,project,fence):
+        return self._renew(principal,project,fence,idle_only=False)
+
+    def renew_idle(self,principal,project,fence):
+        """Rotate only while the current fence is live and no native claim is pending."""
+        return self._renew(principal,project,fence,idle_only=True)
+
+    def _renew(self,principal,project,fence,*,idle_only):
         with self._tx(read_only=False) as conn:
             key=self._worker(conn,principal,project)
             _acquire_project_supervision_lock(conn,principal,project)
             row=_latest(conn,key)
             now=_now(conn,row)
             self._match(row,fence,now)
+            if idle_only:
+                self._clear(conn,principal,project)
             token=uuid4().hex
             generation=_append(conn,key,row,"renewed",principal.user_id,now,now+LEASE_SECONDS,token)
             result=SupervisorLeaseFence(generation,token)

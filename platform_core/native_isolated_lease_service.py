@@ -31,13 +31,14 @@ class NativeIsolatedLeaseService:
     A claim or uncertain shutdown retains the lease for independent review.
     """
 
-    def __init__(self,deployment,worker,project,task_ids=None,*,workflow_pin=None,workflow_pins=None,max_rounds=1,interval_seconds=1.0):
+    def __init__(self,deployment,worker,project,task_ids=None,*,workflow_pin=None,workflow_pins=None,max_rounds=1,interval_seconds=1.0,renew_between_rounds=False):
         workflow=workflow_pin is not None or workflow_pins is not None
         profiles={"execution","outbox"} if workflow else {"execution"}
         if (type(deployment) is not NativeDeployment
                 or deployment.isolated_lease_digest!=CANDIDATE.digest
                 or set(deployment.databases)!=profiles
                 or type(worker) is not Principal
+                or type(renew_between_rounds) is not bool
                 or type(max_rounds) is not int or not 1<=max_rounds<=10
                 or type(interval_seconds) not in (int,float) or not math.isfinite(interval_seconds)
                 or not 0.1<=interval_seconds<=2):
@@ -69,6 +70,8 @@ class NativeIsolatedLeaseService:
         self._cohort=tuple((pin.workflow_id,pin.expected_digest) for pin in pins)
         self._max_rounds=max_rounds
         self._interval=interval_seconds
+        self._renew_between_rounds=renew_between_rounds
+        self._idle_renewals=0
         outbox=(_ServiceDatabase(deployment.runtime_database("outbox"),worker) if workflow else None)
         self._host=IsolatedSupervisorLeaseHost(
             _ServiceDatabase(deployment.runtime_database("execution"),worker),worker,project,
@@ -118,8 +121,11 @@ class NativeIsolatedLeaseService:
 
     def status(self):
         with self._lock:
-            return dict(state=self._state,lease_state=self._lease_state,rounds_started=self._rounds_started,
+            status=dict(state=self._state,lease_state=self._lease_state,rounds_started=self._rounds_started,
                         rounds_finished=self._rounds_finished,dispatch_enabled=False)
+            if self._renew_between_rounds:
+                status["idle_renewals"]=self._idle_renewals
+            return status
 
     def report(self):
         """Trusted process-only claim receipt; never served over HTTP."""
@@ -138,6 +144,8 @@ class NativeIsolatedLeaseService:
             self._lease_state=lease_state
             self._report=dict(state=state,lease_state=lease_state,claim=claim,
                               rounds=self._rounds_finished,dispatch_enabled=False)
+            if self._renew_between_rounds:
+                self._report["idle_renewals"]=self._idle_renewals
             if pin is not None:
                 self._report.update(workflow_id=pin.workflow_id,content_hash=pin.expected_digest)
 
@@ -217,11 +225,23 @@ class NativeIsolatedLeaseService:
                     self._host.release()
                     self._finish("completed","released")
                     return
-                if index+1<self._max_rounds and self._stop.wait(self._interval):
-                    self._finish("inspection_required","retained")
-                    return
-            # Only a fully confirmed idle limit permits a release. No renewal,
-            # replay, implicit takeover or release on a partial/uncertain run.
+                if index+1<self._max_rounds:
+                    if self._stop.wait(self._interval) or self._stop.is_set():
+                        self._finish("inspection_required","retained")
+                        return
+                    if self._renew_between_rounds:
+                        # A serial, explicit checkpoint after an entire idle sweep.
+                        # The durable transaction rechecks the active fence,
+                        # database clock and project-wide pending-claim predicate.
+                        result=self._host.renew_idle()
+                        if (type(result) is not dict or set(result)!={"state","generation","dispatch_enabled"}
+                                or result["state"]!="active" or result["dispatch_enabled"] is not False
+                                or type(result["generation"]) is not int or result["generation"]<1):
+                            raise ValueError("invalid isolated renewal receipt")
+                        with self._lock:
+                            self._idle_renewals+=1
+            # Only a fully confirmed idle limit permits release. No replay,
+            # implicit takeover or release on a partial/uncertain run.
             with self._lock:
                 self._lease_state="unknown"
             self._host.release()

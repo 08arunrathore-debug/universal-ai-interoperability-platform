@@ -71,6 +71,13 @@ class IsolatedSupervisorLeaseHost:
             return dict(state="active",generation=self._fence.generation,dispatch_enabled=False)
         return self._operation("active",run)
 
+    def renew_idle(self):
+        """Bounded listener checkpoint; fail closed on any pending claim or uncertainty."""
+        def run():
+            self._adopt(self._lifecycle.renew_idle(self._worker,self._project,self._fence))
+            return dict(state="active",generation=self._fence.generation,dispatch_enabled=False)
+        return self._operation("active",run)
+
     def release(self):
         def run():
             result=self._lifecycle.release(self._worker,self._project,self._fence)

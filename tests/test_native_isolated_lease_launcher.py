@@ -145,3 +145,19 @@ class LeaseLauncherTests(unittest.TestCase):
         self.obj["workflow"]=good[0]
         with self.assertRaises(DeploymentError):
             load_config(self.config())
+
+    def test_optional_idle_renewal_strict_boolean_and_preflight_no_write(self):
+        self.assertFalse(load_config(self.config()).renew_between_rounds)
+        for bad in (1,None,"true",[],{}):
+            self.obj["renew_between_rounds"]=bad
+            with self.assertRaises(DeploymentError):
+                load_config(self.config())
+        self.obj["renew_between_rounds"]=True
+        config=load_config(self.config())
+        self.assertTrue(config.renew_between_rounds)
+        with patch.dict("os.environ",{},clear=True), \
+                patch.object(NativeIsolatedLeaseService,"prepare_listener"), \
+                patch("platform_core.postgres_supervisor_lease_host.IsolatedSupervisorLeaseHost.renew_idle") as renew:
+            _,service=prepare(config)
+            self.assertEqual(service.status()["idle_renewals"],0)
+            renew.assert_not_called()

@@ -326,3 +326,104 @@ class IsolatedWorkflowListenerTests(unittest.IsolatedAsyncioTestCase):
                 require_project_claim_fence=True,isolated_lease_fence=old)
             scheduler.return_value.worker_step.assert_called_once_with(self.worker,pins[1].project,
                 pins[1].workflow_id,expected_digest=pins[1].expected_digest,_cohort=cohort)
+
+    def test_idle_renewals_only_between_complete_cohort_rounds(self):
+        service,pins=self.cohort()
+        service=NativeIsolatedLeaseService(service.deployment,self.worker,pins[0].project,
+            workflow_pins=pins,max_rounds=3,interval_seconds=0.1,renew_between_rounds=True)
+        calls=[]
+        def step(workflow_id,**kwargs):
+            calls.append(workflow_id)
+            pin=next(p for p in pins if p.workflow_id==workflow_id)
+            return self.receipt(pin,"idle")
+        def renew():
+            calls.append("renew")
+            return dict(state="active",generation=len(calls),dispatch_enabled=False)
+        with patch.object(service._host,"acquire"),patch.object(service._host,"release") as release, \
+                patch.object(service._host,"workflow_step",side_effect=step), \
+                patch.object(service._host,"renew_idle",side_effect=renew) as renewal:
+            service._begin()
+            service._run()
+        order=[p.workflow_id for p in pins]
+        self.assertEqual(calls,(order+["renew"])*2+order)
+        self.assertEqual(service.status()["idle_renewals"],2)
+        self.assertEqual(service.report()["idle_renewals"],2)
+        self.assertEqual(service.status()["state"],"poll_limit")
+        release.assert_called_once()
+        self.assertEqual(renewal.call_count,2)
+
+    def test_idle_renewal_failure_malformed_receipt_and_stop_never_continue(self):
+        for mode in ("error","malformed","stop"):
+            service,pins=self.cohort()
+            service=NativeIsolatedLeaseService(service.deployment,self.worker,pins[0].project,
+                workflow_pins=pins,max_rounds=3,interval_seconds=0.1,renew_between_rounds=True)
+            def renew():
+                if mode=="error":
+                    raise RuntimeError("uncertain")
+                if mode=="malformed":
+                    return dict(state="active",generation=1,dispatch_enabled=True)
+                service._request_stop()
+                return dict(state="active",generation=2,dispatch_enabled=False)
+            with patch.object(service._host,"acquire"),patch.object(service._host,"release") as release, \
+                    patch.object(service._host,"workflow_step",side_effect=[self.receipt(p,"idle") for p in pins]) as step, \
+                    patch.object(service._host,"renew_idle",side_effect=renew) as renewal:
+                service._begin()
+                if mode=="stop":
+                    service._run()
+                else:
+                    with self.assertRaises((RuntimeError,ValueError)):
+                        service._run()
+            self.assertEqual(step.call_count,len(pins))
+            renewal.assert_called_once()
+            release.assert_not_called()
+            self.assertEqual(service.status()["state"],"inspection_required")
+            self.assertEqual(service.status()["idle_renewals"],1 if mode=="stop" else 0)
+
+    def test_idle_renewal_skipped_on_claim_completion_and_default(self):
+        for state,enabled in (("claim_acquired",True),("completed",True),("idle",False)):
+            service,pin=self.workflow()
+            service=NativeIsolatedLeaseService(service.deployment,self.worker,pin.project,
+                workflow_pin=pin,max_rounds=2,interval_seconds=0.1,renew_between_rounds=enabled)
+            with patch.object(service._host,"acquire"),patch.object(service._host,"release") as release, \
+                    patch.object(service._host,"workflow_step",return_value=self.receipt(pin,state)), \
+                    patch.object(service._host,"renew_idle") as renew:
+                service._begin()
+                service._run()
+            renew.assert_not_called()
+            self.assertEqual(release.call_count,0 if state=="claim_acquired" else 1)
+            self.assertEqual(service.status().get("idle_renewals"),0 if enabled else None)
+
+    def test_task_claim_after_idle_renewal_retains_lease(self):
+        service=NativeIsolatedLeaseService(self.deployment,self.worker,"private-project",["task"],
+            max_rounds=3,interval_seconds=0.1,renew_between_rounds=True)
+        claim=dict(task_id="task",claim_id="claim",binding="binding",reserved_tokens=16,dispatch_enabled=False)
+        with patch.object(service._host,"acquire"),patch.object(service._host,"release") as release, \
+                patch.object(service._host,"claim_next",side_effect=[
+                    dict(state="idle",claim=None,dispatch_enabled=False),
+                    dict(state="claim_acquired",claim=claim,dispatch_enabled=False)]) as step, \
+                patch.object(service._host,"renew_idle",return_value=dict(state="active",generation=2,dispatch_enabled=False)) as renew:
+            service._begin()
+            service._run()
+        self.assertEqual(service.report()["claim"],claim)
+        self.assertEqual(service.status()["lease_state"],"retained")
+        self.assertEqual(service.status()["idle_renewals"],1)
+        self.assertEqual(step.call_count,2)
+        renew.assert_called_once()
+        release.assert_not_called()
+
+    def test_stop_after_idle_step_prevents_renewal(self):
+        service,pin=self.workflow()
+        service=NativeIsolatedLeaseService(service.deployment,self.worker,pin.project,workflow_pin=pin,
+            max_rounds=3,interval_seconds=0.1,renew_between_rounds=True)
+        def step(*args,**kwargs):
+            service._request_stop()
+            return self.receipt(pin,"idle")
+        with patch.object(service._host,"acquire"),patch.object(service._host,"release") as release, \
+                patch.object(service._host,"workflow_step",side_effect=step), \
+                patch.object(service._host,"renew_idle") as renew:
+            service._begin()
+            service._run()
+        renew.assert_not_called()
+        release.assert_not_called()
+        self.assertEqual(service.status()["state"],"inspection_required")
+        self.assertEqual(service.status()["lease_state"],"retained")

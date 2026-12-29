@@ -38,6 +38,7 @@ class LeaseLaunchConfig:
     probe_deadline:int
     candidate_digest:str
     workflow_pins:tuple | None = None
+    renew_between_rounds:bool = False
 
 
 def _bounded(value,minimum,maximum,*,fractional=False):
@@ -56,7 +57,10 @@ def load_config(path):
             raise ValueError("private lease config object required")
         mode=obj.get("mode")
         extra={"task_ids"} if mode=="tasks" else {"workflow"} if mode=="workflow" else {"workflows"} if mode=="workflow_cohort" else None
-        if (extra is None or set(obj)!=_FIELDS|extra or type(obj["version"]) is not int
+        renew=obj.get("renew_between_rounds",False)
+        optional={"renew_between_rounds"} if "renew_between_rounds" in obj else set()
+        if (extra is None or set(obj)!=_FIELDS|extra|optional or type(renew) is not bool
+                or type(obj["version"]) is not int
                 or obj["version"]!=1 or obj["isolated"] is not True or obj["writers_fenced"] is not True
                 or obj["candidate_digest"]!=CANDIDATE.digest):
             raise ValueError("explicit isolated candidate and writer fencing required")
@@ -105,7 +109,7 @@ def load_config(path):
         return LeaseLaunchConfig(_bounded(obj["port"],1024,65535),endpoint,ca,tuple(roles),cert,key,
             worker,project,tasks,pin,_bounded(obj["max_rounds"],1,10),
             _bounded(obj["interval_seconds"],0.1,2,fractional=True),
-            _bounded(obj["monitor_interval"],1,300),_bounded(obj["probe_deadline"],1,60),CANDIDATE.digest,workflow_pins=pins)
+            _bounded(obj["monitor_interval"],1,300),_bounded(obj["probe_deadline"],1,60),CANDIDATE.digest,workflow_pins=pins,renew_between_rounds=renew)
     except Exception:
         raise DeploymentError("invalid or unavailable private isolated lease configuration") from None
 
@@ -133,7 +137,8 @@ def prepare(config):
     """Read-only preflight and unstarted loopback TLS server; never acquires."""
     deployment=_deployment(config)
     service=NativeIsolatedLeaseService(deployment,config.worker,config.project,config.task_ids,
-        workflow_pin=config.workflow_pin,workflow_pins=config.workflow_pins,max_rounds=config.max_rounds,interval_seconds=config.interval_seconds)
+        workflow_pin=config.workflow_pin,workflow_pins=config.workflow_pins,max_rounds=config.max_rounds,
+        interval_seconds=config.interval_seconds,renew_between_rounds=config.renew_between_rounds)
     server=service.prepare_listener(port=config.port,certificate=str(config.certificate),key=str(config.key),
         monitor_interval=config.monitor_interval,probe_deadline=config.probe_deadline)
     return server,service
