@@ -1,6 +1,6 @@
 # ContextCon Track 1 — One Memory, Every Coding Agent
 
-**Status:** Planned, not implemented or submitted. Reviewed 2026-12-29 against main `472b69b9256f967b3c63f13e3a75678a860ef7c3`. This additive milestone (CC.01–CC.08) does not replace the original 82 tasks, KB.01–KB.08, recovery engineering, or any phase exit requirements. Do not count competition deliverables as completed architecture tasks without their own acceptance evidence.
+**Status:** Partial offline implementation (CC.01–CC.03); live acceptance and submission not complete. Reviewed 2026-12-29 against main `472b69b9256f967b3c63f13e3a75678a860ef7c3`. This additive milestone (CC.01–CC.08) does not replace the original 82 tasks, KB.01–KB.08, recovery engineering, or any phase exit requirements. Do not count competition deliverables as completed architecture tasks without their own acceptance evidence.
 
 ## Official requirements and deadline
 
@@ -63,7 +63,9 @@ See [optional scoped Meko provider](contextcon-cc02-provider.md) for an opt-in r
 
 ## CC.03a synchronization evidence
 
-See [durable reviewed synchronization](contextcon-cc03-sync.md) for the offline journal, scoped mapping guard and receipt/recovery/deletion lifecycle. CC.03b has an opt-in [candidate MCP write gateway](contextcon-cc03-write-gateway.md) with bounded upload, status and deletion receipt checks, durable metadata and immediate review rechecks. Installed-provider contract verification, authoritative review/audit integration and live acceptance remain open.
+See [durable reviewed synchronization](contextcon-cc03-sync.md) for the offline journal, scoped mapping guard and receipt/recovery/deletion lifecycle. CC.03b has an opt-in [candidate MCP write gateway](contextcon-cc03-write-gateway.md) with bounded upload, status and deletion receipt checks, durable metadata and immediate review rechecks. Installed-provider contract verification and live acceptance remain open.
+
+CC.03c adds a [native local review authority](contextcon-cc03-native-review.md): exact human egress and deletion review, live approver validation, retention/hold revision checks, revocation and native scoped review audit. Provider contract/live acceptance, recovery authority, PostgreSQL/authenticated control-plane composition and distributed audit remain gated.
 
 ## Priority queue, dependencies and acceptance
 
