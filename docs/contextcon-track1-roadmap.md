@@ -75,6 +75,8 @@ CC.03e adds [durable local lifecycle audit catch-up](contextcon-cc03-lifecycle-a
 
 CC.03f adds [optional authenticated human control routes](contextcon-cc03-authenticated-control.md) for native export, deletion and recovery review, revocation and bounded lifecycle audit import. The routes are disabled by default, pinned to the configured managed journal and do not dispatch or contact Meko. PostgreSQL/distributed integration and live acceptance remain gated.
 
+CC.03g adds [bounded native retention/revocation maintenance](contextcon-cc03-retention-sweep.md) with authenticated preview and explicitly executed local quarantine, complete managed-journal scan, current native review binding checks, hold-aware deletion-review dispositions, and durable audit evidence. No automatic provider deletion, remote reconciliation or scheduler; live/distributed acceptance remains gated.
+
 ## Priority queue, dependencies and acceptance
 
 Dates are target windows in IST, subject to the eligibility/technical gates and CI. P0 = deadline critical within this milestone, P1 = supporting hardening. First finish any already-open PR and validate main; then schedule CC.01 and critical-path CC work before unrelated pending enhancements, without deferring security prerequisites. Each row is one independently reviewable PR (split only when necessary with linked dependencies). Resume the original order after submission readiness; no existing task removed or marked done. If safe integration cannot meet the date, reduce nonessential presentation scope or miss the contest, never bypass controls.

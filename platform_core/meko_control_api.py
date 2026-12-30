@@ -15,6 +15,7 @@ from .context_store import AccessDenied, Conflict, NotFound
 from .meko_lifecycle_audit import MekoLifecycleAudit
 from .meko_provider import MekoUnavailable
 from .meko_review import NativeMekoReview
+from .meko_retention import MekoRetentionSweep
 from .meko_sync import MekoSync, _HASH, _hash, _json
 
 
@@ -54,6 +55,11 @@ class AuditBatch(BaseModel):
     limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 50
 
 
+class RetentionSweepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    execute: Annotated[bool, Field(strict=True)]
+
+
 class MekoControlPlane:
     """Trusted composition only; requires native callbacks and managed fencing."""
 
@@ -67,6 +73,7 @@ class MekoControlPlane:
             raise ValueError("matching enabled managed journal and native review required")
         self.review, self.sync = review, sync
         self.audit = MekoLifecycleAudit(review, sync)
+        self.retention = MekoRetentionSweep(review, sync)
 
     @property
     def store(self):
@@ -175,3 +182,10 @@ def register_meko_control_routes(app, control, principal_for):
     async def import_audit(project_id: str, namespace_id: str, body: AuditBatch,
                            authorization: Authorization = None):
         return await call(authorization, project_id, namespace_id, control.audit.import_batch, limit=body.limit)
+
+
+    @app.post(root + "/retention/sweep")
+    async def retention_sweep(project_id: str, namespace_id: str, body: RetentionSweepRequest,
+                              authorization: Authorization = None):
+        return await call(authorization, project_id, namespace_id, control.retention.sweep,
+                          execute=body.execute)

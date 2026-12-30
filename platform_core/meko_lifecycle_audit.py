@@ -34,7 +34,7 @@ _RULES = {
     "claimed": ("exporting", ("queued",)),
     "reviewed_deletion": ("deleting", ("quarantined",)),
     "verified_indexed": ("active", ("exporting", "reconciling")),
-    "authorization_changed": ("quarantined", ("exporting", "reconciling", "active")),
+    "authorization_changed": ("quarantined", ("queued", "exporting", "reconciling", "active")),
     "upload_unverified": ("uncertain", ("exporting",)),
     "interrupted_worker_reviewed": ("uncertain", ("exporting", "deleting", "reconciling")),
     "reconcile_requested": ("reconciling", ("uncertain",)),
