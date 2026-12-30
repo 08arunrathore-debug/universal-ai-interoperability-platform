@@ -8,7 +8,7 @@ from uuid import uuid4
 from .context_store import AccessDenied, Conflict, Principal, _identifier
 from .content_policy import check_content
 from .knowledge_store import KnowledgeStore
-from .meko_sync import ExportScope, MekoSync, _export_envelope, _hash, _json
+from .meko_sync import ExportScope, MekoSync, _export_envelope, _hash, _json, _INTERRUPTED
 
 
 _SCHEMA = """
@@ -20,6 +20,15 @@ CREATE TABLE IF NOT EXISTS meko_native_reviews (
     target_binding TEXT NOT NULL,
     journal_revision INTEGER,
     retention_revision INTEGER,
+    approver_revision INTEGER NOT NULL,
+    active INTEGER NOT NULL CHECK(active IN (0,1)),
+    revision INTEGER NOT NULL CHECK(revision>=1)
+);
+CREATE TABLE IF NOT EXISTS meko_native_recovery_reviews (
+    review_id TEXT PRIMARY KEY,
+    scope_binding TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    target_binding TEXT NOT NULL,
     approver_revision INTEGER NOT NULL,
     active INTEGER NOT NULL CHECK(active IN (0,1)),
     revision INTEGER NOT NULL CHECK(revision>=1)
@@ -36,7 +45,7 @@ class NativeMekoReview:
         self.kb, self.scope = kb, scope
         self.key = (scope.tenant, scope.project, scope.namespace)
         with kb.store._connect() as db:
-            db.execute(_SCHEMA)
+            db.executescript(_SCHEMA)
 
     def _reviewer(self, db, principal):
         s = self.scope
@@ -129,6 +138,68 @@ class NativeMekoReview:
             grant = self._reviewer(db, principal)
             retention = self._retention(db)
             return self._insert(db, principal, "delete", row, grant, expected_revision, retention)
+
+    @staticmethod
+    def _recovery_binding(row):
+        fields = ("worker_fence_binding", "operation", "knowledge_id", "content_hash",
+                  "promotion_binding", "payload_hash", "reviewer", "review_id",
+                  "state", "revision", "document_id", "delete_reviewer", "delete_review_id")
+        return _hash(_json([row[name] for name in fields]))
+
+    def review_recovery(self, principal, sync, operation, *, expected_revision, expected_state, consent):
+        """Approve a local state repair only while the managed worker lock is free."""
+        if (consent is not True or not isinstance(sync, MekoSync) or sync.scope != self.scope
+                or sync._store is not self.kb):
+            raise AccessDenied("trusted journal and explicit recovery consent required")
+        # No native transaction is open while acquiring the journal fence.
+        # Keep the lock through issuance so a live managed worker cannot race.
+        with sync._worker_fence(require=True) as binding:
+            row = sync.status(operation)
+            if (expected_state not in _INTERRUPTED or row["state"] != expected_state
+                    or type(expected_revision) is not int or row["revision"] != expected_revision):
+                raise Conflict("recovery preview changed")
+            row["worker_fence_binding"] = binding
+            with self.kb.store._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                grant = self._reviewer(db, principal)
+                review_id = str(uuid4())
+                db.execute("INSERT INTO meko_native_recovery_reviews VALUES (?,?,?,?,?,1,1)",
+                           (review_id, self.scope.binding, principal.user_id,
+                            self._recovery_binding(row), grant))
+                self.kb._audit(db, self.key, principal.user_id, "meko.review.recovery", review_id, 1)
+                return review_id
+
+    def authorize_recovery(self, scope, row):
+        """Only invoked for the exact managed journal state under its worker fence."""
+        try:
+            if scope != self.scope or row["state"] not in _INTERRUPTED:
+                return False
+            reviewer = row["recovery_reviewer"]
+            with self.kb.store._connect() as db:
+                db.execute("BEGIN")
+                review = db.execute("""SELECT * FROM meko_native_recovery_reviews
+                    WHERE review_id=? AND scope_binding=? AND reviewer=? AND active=1""",
+                    (row["recovery_review_id"], scope.binding, reviewer)).fetchone()
+                return bool(review and review["target_binding"] == self._recovery_binding(row)
+                            and self._reviewer(db, Principal(scope.tenant, reviewer)) == review["approver_revision"])
+        except Exception:
+            return False
+
+    def revoke_recovery(self, principal, review_id, *, expected_revision):
+        """Revoke independently reviewed local recovery authorization."""
+        _identifier(review_id, "recovery review")
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("positive review revision required")
+        with self.kb.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._reviewer(db, principal)
+            result = db.execute("""UPDATE meko_native_recovery_reviews SET active=0,revision=revision+1
+                WHERE review_id=? AND scope_binding=? AND active=1 AND revision=?""",
+                (review_id, self.scope.binding, expected_revision))
+            if result.rowcount != 1:
+                raise Conflict("recovery review changed or unavailable")
+            self.kb._audit(db, self.key, principal.user_id, "meko.review.recovery_revoked",
+                           review_id, expected_revision+1)
 
     def revoke(self, principal, review_id, *, expected_revision):
         """Independent current native reviewer can revoke a scope-bound review."""

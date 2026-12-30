@@ -6,6 +6,7 @@ indexing/deletion and be independently configured for the isolated datapack.
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 
 from .content_policy import check_content
 from .context_store import AccessDenied, Principal, _identifier
@@ -21,6 +23,7 @@ from .meko_provider import MekoConfig, MekoDocument, MekoUnavailable
 _MAX_PAYLOAD = 64 * 1024
 _MAX_EXPORTS = 100
 _HASH = r"sha256:[a-f0-9]{64}"
+_INTERRUPTED = ("exporting", "deleting", "reconciling")
 
 
 def _hash(data):
@@ -95,6 +98,9 @@ class DeletedReceipt:
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meko_scope (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meko_fence_mode (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    binding TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meko_exports (
     operation TEXT PRIMARY KEY, knowledge_id TEXT NOT NULL UNIQUE,
     content_hash TEXT NOT NULL, promotion_binding TEXT NOT NULL,
@@ -110,6 +116,14 @@ CREATE TABLE IF NOT EXISTS meko_events (
 """
 
 
+def _fenced_dispatch(method):
+    @wraps(method)
+    async def invoke(self, *args, **kwargs):
+        with self._worker_fence():
+            return await method(self, *args, **kwargs)
+    return invoke
+
+
 class MekoSync:
     """One durable scope, no stored content or token; gateway is trusted composition.
 
@@ -120,38 +134,102 @@ class MekoSync:
     and delete(scope, operation, document_id) must return verified receipts.
     """
 
-    def __init__(self, path, scope, store, *, approve_export, approve_delete, approve_recovery=None, gateway=None, gateway_factory=None):
+    def __init__(self, path, scope, store, *, approve_export, approve_delete, approve_recovery=None, gateway=None, gateway_factory=None, worker_fencing=False):
         if not isinstance(scope, ExportScope):
             raise TypeError("trusted export scope required")
         if gateway is not None and gateway_factory is not None:
             raise ValueError("choose one trusted gateway")
+        if type(worker_fencing) is not bool:
+            raise ValueError("explicit worker fencing boolean required")
+        if worker_fencing and sys.platform != "linux":
+            raise ValueError("managed worker fencing requires local Linux")
         self.scope, self._store, self._gateway = scope, store, gateway
         self._approve_export, self._approve_delete = approve_export, approve_delete
         self._approve_recovery = approve_recovery
-        self._path = Path(path)
+        self._path = Path(path).absolute()
+        self._fence_binding = None
+        self._fence_identity = None
         # Trusted operator directory; reject symlinks and world/group-readable
         # journals. No provider data, raw content or secrets are persisted.
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        created = False
         try:
             fd = os.open(self._path, flags, 0o600)
         except FileExistsError:
             pass
         else:
+            created = True
             os.close(fd)
         info = self._path.lstat()
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
             raise ValueError("journal must be an owner-only regular file")
+        if worker_fencing:
+            if info.st_uid != os.geteuid() or info.st_nlink != 1:
+                raise ValueError("managed journal must be owned and unaliased")
+            self._fence_identity = (info.st_dev, info.st_ino)
+            self._fence_binding = _hash(_json([scope.binding, *self._fence_identity]))
         with self._db() as db:
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT OR IGNORE INTO meko_scope VALUES (1,?)", (scope.binding,))
             if db.execute("SELECT binding FROM meko_scope").fetchone()[0] != scope.binding:
                 raise AccessDenied("journal scope mismatch")
+            mode = db.execute("SELECT binding FROM meko_fence_mode WHERE singleton=1").fetchone()
+            if mode is None:
+                # Existing journals cannot be upgraded: their in-flight operations
+                # may have been started by an unfenced worker.
+                if worker_fencing and not created:
+                    raise AccessDenied("managed recovery requires a fresh journal")
+                db.execute("INSERT INTO meko_fence_mode VALUES (1,?)", (self._fence_binding or "legacy",))
+            elif mode["binding"] != (self._fence_binding or "legacy"):
+                raise AccessDenied("journal worker fence mode or identity mismatch")
         if gateway_factory is not None:
             self._gateway = gateway_factory(self)
 
+    def _check_fence_file(self, info):
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077
+                or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != self._fence_identity):
+            raise AccessDenied("managed journal identity changed")
+
+    @contextmanager
+    def _worker_fence(self, *, require=False):
+        """Nonblocking Linux flock on the pinned journal inode, not a remote fence.
+
+        Every managed dispatch holds the lock from before its claim until its
+        coroutine exits, including cancellation. Never infer provider completion.
+        """
+        if self._fence_binding is None:
+            if require:
+                raise AccessDenied("managed worker fencing required")
+            yield None
+            return
+        import fcntl
+        fd = None
+        try:
+            try:
+                fd = os.open(self._path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                self._check_fence_file(os.fstat(fd))
+                self._check_fence_file(self._path.lstat())
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._check_fence_file(self._path.lstat())
+            except BlockingIOError:
+                raise MekoUnavailable("managed worker is still active") from None
+            except OSError:
+                raise MekoUnavailable("managed worker fence unavailable") from None
+            yield self._fence_binding
+        finally:
+            # Closing the descriptor releases the lock, including on exception.
+            if fd is not None:
+                os.close(fd)
+
     @contextmanager
     def _db(self):
+        if self._fence_identity is not None:
+            try:
+                self._check_fence_file(self._path.lstat())
+            except OSError:
+                raise MekoUnavailable("managed journal unavailable") from None
         db = sqlite3.connect(self._path, timeout=5, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
@@ -293,6 +371,7 @@ class MekoSync:
         return self._transition(row["operation"], expected, state, reason,
                                 document_id=receipt.document_id, revision=row["revision"])
 
+    @_fenced_dispatch
     async def export(self, operation):
         """Exactly one local claim; remote uncertainty never triggers blind retry."""
         self._gate(dispatch=True)
@@ -316,12 +395,16 @@ class MekoSync:
             _identifier(value, "recovery review")
         if reviewer == self.scope.worker:
             raise AccessDenied("independent recovery review required")
-        row = self.status(operation)
-        row.update(recovery_reviewer=reviewer, recovery_review_id=review_id)
-        self._approved(self._approve_recovery, row)
-        return self._transition(operation, ("exporting", "deleting", "reconciling"),
-                                "uncertain", "interrupted_worker_reviewed", revision=row["revision"])
+        with self._worker_fence() as binding:
+            row = self.status(operation)
+            row.update(recovery_reviewer=reviewer, recovery_review_id=review_id)
+            if binding is not None:
+                row["worker_fence_binding"] = binding
+            self._approved(self._approve_recovery, row)
+            return self._transition(operation, _INTERRUPTED, "uncertain",
+                                    "interrupted_worker_reviewed", revision=row["revision"])
 
+    @_fenced_dispatch
     async def reconcile_export(self, operation):
         """Only verified positive indexing evidence can resolve an uncertain upload."""
         self._gate(dispatch=True)
@@ -336,6 +419,7 @@ class MekoSync:
             self._transition(operation, ("reconciling",), "uncertain", "reconcile_unverified", revision=row["revision"])
             raise MekoUnavailable("Meko reconciliation unverified") from None
 
+    @_fenced_dispatch
     async def reconcile_delete(self, operation):
         """Check deletion evidence without retrying a provider deletion."""
         self._gate(dispatch=True)
@@ -385,6 +469,7 @@ class MekoSync:
         self._gate()
         return self._transition(operation, ("active", "queued"), "quarantined", "operator_quarantine")
 
+    @_fenced_dispatch
     async def delete(self, operation, *, reviewer, review_id):
         """Only confirmed isolated document, fresh independent delete/hold authority."""
         self._gate(dispatch=True)
