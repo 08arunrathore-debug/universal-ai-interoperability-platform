@@ -31,6 +31,15 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _export_envelope(scope, knowledge_id, title, content, content_hash, binding):
+    """Canonical immutable public export bytes shared by preview and dispatch."""
+    operation = _hash(_json([scope.binding, knowledge_id, 1, title, content_hash, binding]))
+    payload = _json({"operation": operation, "title": title, "content": content})
+    if len(payload) > _MAX_PAYLOAD:
+        raise AccessDenied("export payload exceeds budget")
+    return operation, payload, content_hash, binding
+
+
 @dataclass(frozen=True)
 class ExportScope:
     tenant: str
@@ -221,13 +230,8 @@ class MekoSync:
 
     def _envelope(self, knowledge_id):
         title, content, content_hash, binding = self._native(knowledge_id)
-        operation = _hash(_json([self.scope.binding, knowledge_id, 1, title, content_hash, binding]))
-        # Opaque operation and public approved content only; do not send tenant,
-        # project, namespace, private source ID, reviewer or native principal.
-        payload = _json({"operation": operation, "title": title, "content": content})
-        if len(payload) > _MAX_PAYLOAD:
-            raise AccessDenied("export payload exceeds budget")
-        return operation, payload, content_hash, binding
+        # Opaque operation and public approved content only.
+        return _export_envelope(self.scope, knowledge_id, title, content, content_hash, binding)
 
     def _approved(self, callback, row):
         try:
