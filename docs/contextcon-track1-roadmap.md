@@ -65,7 +65,10 @@ See [optional scoped Meko provider](contextcon-cc02-provider.md) for an opt-in r
 
 See [durable reviewed synchronization](contextcon-cc03-sync.md) for the offline journal, scoped mapping guard and receipt/recovery/deletion lifecycle. CC.03b has an opt-in [candidate MCP write gateway](contextcon-cc03-write-gateway.md) with bounded upload, status and deletion receipt checks, durable metadata and immediate review rechecks. Installed-provider contract verification and live acceptance remain open.
 
-CC.03c adds a [native local review authority](contextcon-cc03-native-review.md): exact human egress and deletion review, live approver validation, retention/hold revision checks, revocation and native scoped review audit. Provider contract/live acceptance, recovery authority, PostgreSQL/authenticated control-plane composition and distributed audit remain gated.
+CC.03c adds a [native local review authority](contextcon-cc03-native-review.md): exact human egress and deletion review, live approver validation, retention/hold revision checks, revocation and native scoped review audit. Provider contract/live acceptance, PostgreSQL/authenticated control-plane composition and distributed audit remain gated.
+
+
+CC.03d adds [local managed-worker fencing and independently reviewed recovery](contextcon-cc03-reviewed-recovery.md) for fresh Linux SQLite journals. It excludes live cooperative dispatch before issuing or applying exact recovery review, and only returns interrupted rows to uncertain for receipt reconciliation. Distributed/production fencing and live acceptance remain open.
 
 ## Priority queue, dependencies and acceptance
 
