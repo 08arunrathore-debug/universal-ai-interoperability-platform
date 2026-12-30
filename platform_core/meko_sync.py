@@ -113,7 +113,15 @@ CREATE TABLE IF NOT EXISTS meko_exports (
 CREATE TABLE IF NOT EXISTS meko_events (
     seq INTEGER PRIMARY KEY, operation TEXT NOT NULL, state TEXT NOT NULL,
     reason TEXT NOT NULL, FOREIGN KEY(operation) REFERENCES meko_exports(operation));
+CREATE TABLE IF NOT EXISTS meko_event_evidence (
+    seq INTEGER PRIMARY KEY REFERENCES meko_events(seq),
+    revision INTEGER NOT NULL CHECK(revision>=1),
+    review_ref TEXT, previous_hash TEXT, event_hash TEXT NOT NULL);
 """
+
+
+def _event_digest(binding, seq, operation, state, reason, revision, review_ref, previous_hash):
+    return _hash(_json([binding, seq, operation, state, reason, revision, review_ref, previous_hash]))
 
 
 def _fenced_dispatch(method):
@@ -251,9 +259,23 @@ class MekoSync:
             raise MekoUnavailable("Meko synchronization disabled")
 
     @staticmethod
-    def _event(db, operation, state, reason):
-        db.execute("INSERT INTO meko_events(operation,state,reason) VALUES (?,?,?)",
-                   (operation, state, reason))
+    def _event(db, operation, state, reason, *, review_ref=None):
+        # Evidence lands in the same transaction as the journal transition.
+        row = db.execute("SELECT revision,review_id,delete_review_id FROM meko_exports WHERE operation=?",
+                         (operation,)).fetchone()
+        if reason == "reviewed_export":
+            review_ref = row["review_id"]
+        elif reason == "reviewed_deletion":
+            review_ref = row["delete_review_id"]
+        cursor = db.execute("INSERT INTO meko_events(operation,state,reason) VALUES (?,?,?)",
+                            (operation, state, reason))
+        seq = cursor.lastrowid
+        previous = db.execute("SELECT event_hash FROM meko_event_evidence WHERE seq=?", (seq-1,)).fetchone()
+        previous_hash = previous["event_hash"] if previous else None
+        binding = db.execute("SELECT binding FROM meko_fence_mode").fetchone()["binding"]
+        digest = _event_digest(binding, seq, operation, state, reason, row["revision"], review_ref, previous_hash)
+        db.execute("INSERT INTO meko_event_evidence VALUES (?,?,?,?,?)",
+                   (seq, row["revision"], review_ref, previous_hash, digest))
 
     @staticmethod
     def _read(db, operation):
@@ -266,7 +288,7 @@ class MekoSync:
         with self._db() as db:
             return self._read(db, operation)
 
-    def _transition(self, operation, expected, state, reason, *, document_id=None, revision=None):
+    def _transition(self, operation, expected, state, reason, *, document_id=None, revision=None, review_ref=None):
         with self._db() as db:
             row = self._read(db, operation)
             if row["state"] not in expected or (revision is not None and row["revision"] != revision):
@@ -281,7 +303,7 @@ class MekoSync:
                     state, reason, document_id = "collision", "provider_id_collision", None
             db.execute("UPDATE meko_exports SET state=?,document_id=COALESCE(?,document_id),revision=revision+1 WHERE operation=?",
                        (state, document_id, operation))
-            self._event(db, operation, state, reason)
+            self._event(db, operation, state, reason, review_ref=review_ref)
             return self._read(db, operation)
 
     def _native(self, knowledge_id):
@@ -402,7 +424,7 @@ class MekoSync:
                 row["worker_fence_binding"] = binding
             self._approved(self._approve_recovery, row)
             return self._transition(operation, _INTERRUPTED, "uncertain",
-                                    "interrupted_worker_reviewed", revision=row["revision"])
+                                    "interrupted_worker_reviewed", revision=row["revision"], review_ref=review_id)
 
     @_fenced_dispatch
     async def reconcile_export(self, operation):
