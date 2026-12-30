@@ -70,6 +70,9 @@ CC.03c adds a [native local review authority](contextcon-cc03-native-review.md):
 
 CC.03d adds [local managed-worker fencing and independently reviewed recovery](contextcon-cc03-reviewed-recovery.md) for fresh Linux SQLite journals. It excludes live cooperative dispatch before issuing or applying exact recovery review, and only returns interrupted rows to uncertain for receipt reconciliation. Distributed/production fencing and live acceptance remain open.
 
+
+CC.03e adds [durable local lifecycle audit catch-up](contextcon-cc03-lifecycle-audit.md): transaction-bound journal event evidence, exact review linkage, bounded native scoped audit imports and retry-safe checkpoints. Distributed audit, authentication/control-plane integration and live acceptance remain open.
+
 ## Priority queue, dependencies and acceptance
 
 Dates are target windows in IST, subject to the eligibility/technical gates and CI. P0 = deadline critical within this milestone, P1 = supporting hardening. First finish any already-open PR and validate main; then schedule CC.01 and critical-path CC work before unrelated pending enhancements, without deferring security prerequisites. Each row is one independently reviewable PR (split only when necessary with linked dependencies). Resume the original order after submission readiness; no existing task removed or marked done. If safe integration cannot meet the date, reduce nonessential presentation scope or miss the contest, never bypass controls.
