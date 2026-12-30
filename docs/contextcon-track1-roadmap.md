@@ -71,7 +71,9 @@ CC.03c adds a [native local review authority](contextcon-cc03-native-review.md):
 CC.03d adds [local managed-worker fencing and independently reviewed recovery](contextcon-cc03-reviewed-recovery.md) for fresh Linux SQLite journals. It excludes live cooperative dispatch before issuing or applying exact recovery review, and only returns interrupted rows to uncertain for receipt reconciliation. Distributed/production fencing and live acceptance remain open.
 
 
-CC.03e adds [durable local lifecycle audit catch-up](contextcon-cc03-lifecycle-audit.md): transaction-bound journal event evidence, exact review linkage, bounded native scoped audit imports and retry-safe checkpoints. Distributed audit, authentication/control-plane integration and live acceptance remain open.
+CC.03e adds [durable local lifecycle audit catch-up](contextcon-cc03-lifecycle-audit.md): transaction-bound journal event evidence, exact review linkage, bounded native scoped audit imports and retry-safe checkpoints. Distributed audit and live acceptance remain open. The next increment addresses local authentication/control-plane integration.
+
+CC.03f adds [optional authenticated human control routes](contextcon-cc03-authenticated-control.md) for native export, deletion and recovery review, revocation and bounded lifecycle audit import. The routes are disabled by default, pinned to the configured managed journal and do not dispatch or contact Meko. PostgreSQL/distributed integration and live acceptance remain gated.
 
 ## Priority queue, dependencies and acceptance
 

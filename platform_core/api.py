@@ -126,7 +126,7 @@ class HandoffWrite(BaseModel):
 
 
 def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVerifier, *, memory=None, gateway=None,
-               orchestrator=None, actions=None, workloads=None, knowledge_memory=None) -> FastAPI:
+               orchestrator=None, actions=None, workloads=None, knowledge_memory=None, meko_control=None) -> FastAPI:
     """Construct an app only with trusted, explicitly configured dependencies.
 
     Each request re-introspects the token, maps its issuer and subject, and then
@@ -236,6 +236,11 @@ def create_app(store: ContextStore, identities: IdentityMap, verifier: TokenVeri
                                          or knowledge_memory.store is not store):
         raise ValueError("knowledge semantic memory must use this context store")
     register_knowledge_routes(app, store, principal_for, semantic=knowledge_memory)
+    if meko_control is not None:
+        from .meko_control_api import MekoControlPlane, register_meko_control_routes
+        if not isinstance(meko_control, MekoControlPlane) or meko_control.store is not store:
+            raise ValueError("Meko control plane must use this context store")
+        register_meko_control_routes(app, meko_control, principal_for)
 
     @app.get("/healthz")
     async def health():
