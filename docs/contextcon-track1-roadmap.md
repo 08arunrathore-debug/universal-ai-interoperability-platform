@@ -63,7 +63,7 @@ See [optional scoped Meko provider](contextcon-cc02-provider.md) for an opt-in r
 
 ## CC.03a synchronization evidence
 
-See [durable reviewed synchronization](contextcon-cc03-sync.md) for the offline journal, scoped mapping guard and receipt/recovery/deletion lifecycle. CC.03b verified provider gateway, authoritative review/audit integration and live acceptance remain open.
+See [durable reviewed synchronization](contextcon-cc03-sync.md) for the offline journal, scoped mapping guard and receipt/recovery/deletion lifecycle. CC.03b has an opt-in [candidate MCP write gateway](contextcon-cc03-write-gateway.md) with bounded upload, status and deletion receipt checks, durable metadata and immediate review rechecks. Installed-provider contract verification, authoritative review/audit integration and live acceptance remain open.
 
 ## Priority queue, dependencies and acceptance
 

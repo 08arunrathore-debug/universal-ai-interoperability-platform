@@ -1,6 +1,6 @@
 """Durable, opt-in Meko export journal and trusted gateway orchestration.
 
-No network implementation or external entry point. A gateway must prove upload
+No default network implementation or external entry point. A gateway must prove upload
 indexing/deletion and be independently configured for the isolated datapack.
 """
 
@@ -111,9 +111,11 @@ class MekoSync:
     and delete(scope, operation, document_id) must return verified receipts.
     """
 
-    def __init__(self, path, scope, store, *, approve_export, approve_delete, approve_recovery=None, gateway=None):
+    def __init__(self, path, scope, store, *, approve_export, approve_delete, approve_recovery=None, gateway=None, gateway_factory=None):
         if not isinstance(scope, ExportScope):
             raise TypeError("trusted export scope required")
+        if gateway is not None and gateway_factory is not None:
+            raise ValueError("choose one trusted gateway")
         self.scope, self._store, self._gateway = scope, store, gateway
         self._approve_export, self._approve_delete = approve_export, approve_delete
         self._approve_recovery = approve_recovery
@@ -136,6 +138,8 @@ class MekoSync:
             db.execute("INSERT OR IGNORE INTO meko_scope VALUES (1,?)", (scope.binding,))
             if db.execute("SELECT binding FROM meko_scope").fetchone()[0] != scope.binding:
                 raise AccessDenied("journal scope mismatch")
+        if gateway_factory is not None:
+            self._gateway = gateway_factory(self)
 
     @contextmanager
     def _db(self):
