@@ -216,29 +216,35 @@ class NativeMekoReview:
                 raise Conflict("review changed or unavailable")
             self.kb._audit(db, self.key, principal.user_id, "meko.review.revoked", review_id, expected_revision+1)
 
-    def _authorize(self, scope, row, kind):
+    def _authorize_in(self, db, scope, row, kind):
+        """Evaluate exact native review in a caller-owned native transaction."""
         if scope != self.scope:
             return False
         prefix = "" if kind == "export" else "delete_"
         reviewer = row[prefix + "reviewer"]
         review_id = row[prefix + "review_id"]
         principal = Principal(scope.tenant, reviewer)
+        review = db.execute("""SELECT * FROM meko_native_reviews WHERE review_id=?
+            AND scope_binding=? AND kind=? AND reviewer=? AND active=1""",
+                            (review_id, scope.binding, kind, reviewer)).fetchone()
+        if not review or review["target_binding"] != self._binding(kind, row):
+            return False
+        if self._reviewer(db, principal) != review["approver_revision"]:
+            return False
+        if kind == "export":
+            current = self._native_export(db, row["knowledge_id"], principal)
+            return self._binding(kind, current) == review["target_binding"]
+        revision = review["journal_revision"]
+        return (self._retention(db) == review["retention_revision"]
+                and ((row["state"], row["revision"]) in
+                     (("quarantined", revision), ("deleting", revision+1))))
+
+    def _authorize(self, scope, row, kind):
+        if scope != self.scope:
+            return False
         with self.kb.store._connect() as db:
             db.execute("BEGIN")
-            review = db.execute("""SELECT * FROM meko_native_reviews WHERE review_id=?
-                AND scope_binding=? AND kind=? AND reviewer=? AND active=1""",
-                                (review_id, scope.binding, kind, reviewer)).fetchone()
-            if not review or review["target_binding"] != self._binding(kind, row):
-                return False
-            if self._reviewer(db, principal) != review["approver_revision"]:
-                return False
-            if kind == "export":
-                current = self._native_export(db, row["knowledge_id"], principal)
-                return self._binding(kind, current) == review["target_binding"]
-            revision = review["journal_revision"]
-            return (self._retention(db) == review["retention_revision"]
-                    and ((row["state"], row["revision"]) in
-                         (("quarantined", revision), ("deleting", revision+1))))
+            return self._authorize_in(db, scope, row, kind)
 
     def authorize_export(self, scope, row):
         try:

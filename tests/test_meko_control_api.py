@@ -177,3 +177,26 @@ class ControlAPITests(unittest.IsolatedAsyncioTestCase):
         self.identities.revoke("issuer", "human")
         response = await self.request("GET", self.export + "/preview")
         self.assertEqual(response.status_code, 403)
+
+    async def test_retention_sweep_authenticated_preview_and_execute(self):
+        _, row = self.approve(self.review, self.sync)
+        self.review.revoke(self.h, row["review_id"], expected_revision=1)
+        route = self.root + "/retention/sweep"
+        for token, status in ((None, 401), ("read-only", 403), ("a", 404), ("foreign", 404)):
+            response = await self.request("POST", route, token, json={"execute": True})
+            self.assertEqual(response.status_code, status, response.text)
+        for body in ({}, {"execute": "true"}, {"execute": True, "path": "private-secret"}):
+            response = await self.request("POST", route, json=body)
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertNotIn("private-secret", response.text)
+        preview = await self.request("POST", route, json={"execute": False})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertTrue(preview.json()["items"][0]["would_quarantine"])
+        self.assertEqual(preview.headers["cache-control"], "no-store")
+        self.assertEqual(self.sync.status(row["operation"])["state"], "queued")
+        result = await self.request("POST", route, json={"execute": True})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["quarantined"], 1)
+        self.assertEqual(self.sync.status(row["operation"])["state"], "quarantined")
+        self.assertEqual(self.gateway.uploads, [])
+        self.assertEqual(self.gateway.deletes, [])
