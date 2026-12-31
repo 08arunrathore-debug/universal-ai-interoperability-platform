@@ -188,10 +188,11 @@ class MekoProvider:
         if self._mapping_guard is not None and self._mapping_guard(config, principal) is not True:
             raise AccessDenied("Meko synchronized mapping denied")
         records = {}
+        native = self._native_records(principal, project)
         for doc in config.documents:
             # Native promotion-aware get() verifies scope, source, approval,
             # retention and revocation; query no private namespace or old version.
-            record = self._store.get(principal, project, config.namespace, doc.knowledge_id)
+            record = native[doc.knowledge_id]
             if (
                 record.get("namespace_id") != config.namespace
                 or record.get("knowledge_id") != doc.knowledge_id
@@ -219,6 +220,12 @@ class MekoProvider:
                 "trust_level": "untrusted",
             }
         return records
+
+    def _native_records(self, principal, project):
+        """Trusted backend hook; the common mapping/content checks still apply."""
+        config = self._config
+        return {doc.knowledge_id: self._store.get(principal, project, config.namespace, doc.knowledge_id)
+                for doc in config.documents}
 
     async def _lookup(self):
         config = self._config

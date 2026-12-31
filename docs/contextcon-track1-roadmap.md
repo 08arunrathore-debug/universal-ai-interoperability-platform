@@ -79,6 +79,8 @@ CC.03g adds [bounded native retention/revocation maintenance](contextcon-cc03-re
 
 CC.03h adds [explicitly delegated local scheduled maintenance](contextcon-cc03-maintenance-schedule.md): a short-lived, revisioned independent human grant to a distinct service, persistent managed-journal due checkpoint, bounded foreground polling, and aggregate results. No implicit startup, approval delegation or provider dispatch. Deployment supervisor, PostgreSQL/distributed integration and live acceptance remain gated.
 
+CC.03i adds [PostgreSQL promotion-backed Meko authority](contextcon-cc03-postgres-authority.md): read-only human export preview and guarded candidate retrieval with serializable native snapshots, current distinct service/reader checks and exact binding verification. Durable PostgreSQL egress reviews, synchronized mapping authority, distributed lifecycle and live acceptance remain gated.
+
 ## Priority queue, dependencies and acceptance
 
 Dates are target windows in IST, subject to the eligibility/technical gates and CI. P0 = deadline critical within this milestone, P1 = supporting hardening. First finish any already-open PR and validate main; then schedule CC.01 and critical-path CC work before unrelated pending enhancements, without deferring security prerequisites. Each row is one independently reviewable PR (split only when necessary with linked dependencies). Resume the original order after submission readiness; no existing task removed or marked done. If safe integration cannot meet the date, reduce nonessential presentation scope or miss the contest, never bypass controls.
