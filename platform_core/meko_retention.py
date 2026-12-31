@@ -51,53 +51,57 @@ class MekoRetentionSweep:
                 with self.review.kb.store._connect() as native:
                     native.execute("BEGIN IMMEDIATE")
                     self.review._reviewer(native, principal)
-                    rows = journal.execute("SELECT * FROM meko_exports ORDER BY operation LIMIT ?",
-                                           (_MAX_EXPORTS+1,)).fetchall()
-                    if len(rows) > _MAX_EXPORTS:
-                        raise Conflict("journal capacity exceeded")
-                    try:
-                        self.review._retention(native)
-                        may_review_delete = True
-                    except AccessDenied:
-                        may_review_delete = False
-                    items, changed = [], 0
-                    for original in rows:
-                        row = dict(original)
-                        if not re.fullmatch(_HASH, row["operation"]):
-                            raise Conflict("invalid journal operation")
-                        item = {k: row[k] for k in ("operation", "state", "revision")}
-                        state = row["state"]
-                        if state in ("queued", "active"):
-                            if self._allowed(native, row):
-                                item["disposition"] = "current"
-                                items.append(item)
-                                continue
-                            item["would_quarantine"] = True
-                            if execute:
-                                journal.execute("""UPDATE meko_exports
-                                    SET state='quarantined',revision=revision+1 WHERE operation=?""",
-                                                (row["operation"],))
-                                self.sync._event(journal, row["operation"], "quarantined",
-                                                 "authorization_changed")
-                                item.update(state="quarantined", revision=row["revision"]+1)
-                                changed += 1
-                            state = "quarantined"  # projected state for preview
-                        if state == "quarantined":
-                            if not row["document_id"]:
-                                disposition = "no_verified_document"
-                            elif may_review_delete:
-                                disposition = "independent_delete_review_required"
-                            else:
-                                disposition = "retention_policy_blocks_delete"
-                        elif state == "deleted":
-                            disposition = "verified_deleted"
-                        else:
-                            # Never infer what happened remotely or change these
-                            # states; use existing recovery/reconciliation gates.
-                            disposition = "manual_reconciliation_required"
-                        item["disposition"] = disposition
-                        items.append(item)
-                    return {"executed": execute, "checked": len(items),
-                            "quarantined": changed, "items": items}
+                    return self._scan(native, journal, execute=execute)
         except sqlite3.Error:
             raise MekoUnavailable("retention sweep unavailable") from None
+
+    def _scan(self, native, journal, *, execute):
+        """Trusted internal helper; caller holds both locks and authorizes actor."""
+        rows = journal.execute("SELECT * FROM meko_exports ORDER BY operation LIMIT ?",
+                               (_MAX_EXPORTS+1,)).fetchall()
+        if len(rows) > _MAX_EXPORTS:
+            raise Conflict("journal capacity exceeded")
+        try:
+            self.review._retention(native)
+            may_review_delete = True
+        except AccessDenied:
+            may_review_delete = False
+        items, changed = [], 0
+        for original in rows:
+            row = dict(original)
+            if not re.fullmatch(_HASH, row["operation"]):
+                raise Conflict("invalid journal operation")
+            item = {k: row[k] for k in ("operation", "state", "revision")}
+            state = row["state"]
+            if state in ("queued", "active"):
+                if self._allowed(native, row):
+                    item["disposition"] = "current"
+                    items.append(item)
+                    continue
+                item["would_quarantine"] = True
+                if execute:
+                    journal.execute("""UPDATE meko_exports
+                        SET state='quarantined',revision=revision+1 WHERE operation=?""",
+                                    (row["operation"],))
+                    self.sync._event(journal, row["operation"], "quarantined",
+                                     "authorization_changed")
+                    item.update(state="quarantined", revision=row["revision"]+1)
+                    changed += 1
+                state = "quarantined"  # projected state for preview
+            if state == "quarantined":
+                if not row["document_id"]:
+                    disposition = "no_verified_document"
+                elif may_review_delete:
+                    disposition = "independent_delete_review_required"
+                else:
+                    disposition = "retention_policy_blocks_delete"
+            elif state == "deleted":
+                disposition = "verified_deleted"
+            else:
+                # Never infer what happened remotely or change these
+                # states; use existing recovery/reconciliation gates.
+                disposition = "manual_reconciliation_required"
+            item["disposition"] = disposition
+            items.append(item)
+        return {"executed": execute, "checked": len(items),
+                "quarantined": changed, "items": items}
