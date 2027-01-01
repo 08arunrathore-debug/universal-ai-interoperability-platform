@@ -159,6 +159,22 @@ jobs:
               print("Unexpected skip in required disposable PostgreSQL job", file=sys.stderr)
           sys.exit(0 if result.wasSuccessful() and not result.skipped and result.testsRun > 0 else 1)
           PY
+          # Candidate rehearsal uses a separate fresh database in this disposable
+          # container, not the supported-migration/backup fixture database.
+          docker exec uai-postgres-ci psql -X -v ON_ERROR_STOP=1 -U uai_ci_owner -d uai_ci_test -c 'CREATE DATABASE uai_ci_meko_review TEMPLATE template0'
+          export UAI_TEST_POSTGRES_MEKO_REHEARSAL=1
+          original_dsn="$UAI_TEST_POSTGRES_DSN"
+          export UAI_TEST_POSTGRES_DSN="host=127.0.0.1 port=$port dbname=uai_ci_meko_review user=uai_ci_owner password=$POSTGRES_PASSWORD sslmode=verify-full sslrootcert=$tls_dir/ca.pem connect_timeout=5"
+          echo "::add-mask::$UAI_TEST_POSTGRES_DSN"
+          python - <<'PYTHON'
+          import sys
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests", pattern="test_postgres_meko_rehearsal.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and not result.skipped and result.testsRun == 1 else 1)
+          PYTHON
+          export UAI_TEST_POSTGRES_DSN="$original_dsn"
+          unset UAI_TEST_POSTGRES_MEKO_REHEARSAL original_dsn
 
   docker-runtime-integration:
     # Disposable GitHub-hosted VM only. Never run this on shared/self-hosted
