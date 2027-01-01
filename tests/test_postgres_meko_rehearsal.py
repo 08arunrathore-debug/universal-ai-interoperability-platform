@@ -606,3 +606,87 @@ class RealMekoReviewTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             worker_service.reconcile(worker, rid, evidence)
         self.assertEqual(migrator.status()["version"], 18)
+
+        # HTTP control uses a distinct maintenance login, not the worker.
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        import httpx
+        from platform_core.context_store import ContextStore
+        from platform_core.postgres_api import NativeHumanBindings
+        from platform_core.postgres_meko_control_api import create_postgres_meko_control_app
+        from test_postgres_meko_control_api import verifier
+
+        maintenance_role = "uai_ci_meko_maintenance"
+        maintenance_password = secrets.token_hex(24)
+        with owner.transaction() as conn:
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                 "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}").format(
+                                     sql.Identifier(maintenance_role), sql.Literal(maintenance_password)))
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA uai_persistence TO {}").format(
+                sql.Identifier(maintenance_role)))
+            for table in (*READ, *CANDIDATE, *journal_tables, *deletion_tables, "knowledge_audit"):
+                privileges = ("SELECT, INSERT" if table == "meko_sync_events" else
+                              "INSERT" if table == "knowledge_audit" else "SELECT")
+                conn.execute(sql.SQL("GRANT "+privileges+" ON {} TO {}").format(
+                    sql.Identifier("uai_persistence", table), sql.Identifier(maintenance_role)))
+        maintenance_dsn = make_conninfo(dsn, user=maintenance_role, password=maintenance_password)
+        maintenance = PostgresDatabase(PostgresTarget(DB, maintenance_role),
+                                       lambda: psycopg.connect(maintenance_dsn, autocommit=True))
+        for db, table in ((runtime, "meko_sync_events"), (maintenance, "meko_export_reviews"),
+                          (maintenance, "meko_delete_reviews"), (maintenance, "meko_sync_receipts"),
+                          (maintenance, "meko_delete_receipts"), (maintenance, "meko_sync_operations")):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with db.transaction() as conn:
+                    conn.execute(sql.SQL("INSERT INTO {} SELECT * FROM {} WHERE false").format(
+                        sql.Identifier("uai_persistence", table), sql.Identifier("uai_persistence", table)))
+
+        control_scope = replace(claim_scope, datapack="http-control-pack", dispatch_enabled=False)
+        control_worker = PostgresMekoJournal(PostgresMekoExportReviews(
+            PostgresMekoAuthority(journal_db, replace(control_scope, dispatch_enabled=True))))
+        control_delete = PostgresMekoDeletion(control_worker, verify_deleted=lambda *_: False)
+        bindings = NativeHumanBindings({("issuer", "human"): human, ("issuer", "worker"): worker})
+        root = f"/v1/projects/p/knowledge/{shared}/meko"
+
+        async def exercise(audit):
+            app = create_postgres_meko_control_app(runtime, maintenance, control_scope,
+                                                   bindings, verifier(), audit_store=audit)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="https://native.example") as client:
+                async def call(method, path, status=200, token="human", **kwargs):
+                    response = await client.request(method, root+path,
+                        headers={"Authorization": "Bearer "+token}, **kwargs)
+                    self.assertEqual(response.status_code, status, response.text)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    return response.json()
+
+                export = "/exports/"+ident
+                await call("GET", export+"/preview", 404, token="worker")
+                preview = await call("GET", export+"/preview")
+                body = dict(expected_payload_hash=preview["payload_hash"], consent=True, request_key="http-export")
+                review = await call("POST", export+"/reviews", 201, json=body)
+                self.assertEqual(review, await call("POST", export+"/reviews", 201, json=body))
+                staged = control_worker.stage(worker, review["review_id"])
+                op = staged["operation"]
+                token = control_worker.claim(worker, op)
+                control_worker.accept_indexed(worker, op, token, IndexedReceipt(
+                    op, control_scope.datapack, "http-document", staged["payload_hash"], True))
+                path = "/operations/"+op
+                self.assertEqual((await call("GET", path+"/preview"))["state"], "active")
+                await call("POST", path+"/quarantine", json={"expected_revision": 3})
+                target = await call("GET", path+"/preview")
+                self.assertNotIn("http-document", repr(target))
+                body = dict(expected_revision=4, expected_document_binding=target["document_binding"],
+                            consent=True, request_key="http-delete")
+                review = await call("POST", path+"/delete-reviews", 201, json=body)
+                await call("POST", "/delete-reviews/"+review["review_id"]+"/revoke")
+                with self.assertRaises(AccessDenied):
+                    control_delete.claim(worker, review["review_id"])
+                result = await call("POST", "/retention/sweep", json={"execute": False})
+                self.assertEqual(result["items"][0]["disposition"], "independent_delete_review_required")
+                self.assertEqual(control_worker.status(worker, op)["state"], "quarantined")
+                await call("POST", path+"/claim", 404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(exercise(ContextStore(Path(tmp)/"http-audit.sqlite")))
+        self.assertEqual(migrator.status()["version"], 18)
