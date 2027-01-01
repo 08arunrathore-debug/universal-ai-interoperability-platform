@@ -91,7 +91,9 @@ CC.03m adds [independently reviewed positive-receipt recovery](contextcon-cc03-p
 
 CC.03n adds [native retention quarantine and reviewed deletion](contextcon-cc03-postgres-deletion.md), explicit unheld retention policy pins, single-use deletion claims and verified receipt tombstones. PR #349 merged with all 14 checks successful, including PostgreSQL.
 
-CC.03o adds [reviewed deletion reconciliation and permanent collision retirement](contextcon-cc03-postgres-reconciliation.md) with exact original claim/evidence and retention pins, single-use consumption, persisted collision ownership and permanently fenced datapack retirement. Required live rehearsal uses synthetic evidence; actual provider gateway and external fencing remain gated.
+CC.03o adds [reviewed deletion reconciliation and permanent collision retirement](contextcon-cc03-postgres-reconciliation.md) with exact original claim/evidence and retention pins, single-use consumption, persisted collision ownership and permanently fenced datapack retirement. PR #350 merged with all 14 checks successful, including the mandatory PostgreSQL rehearsal using synthetic evidence; actual provider gateway and external fencing remain gated.
+
+CC.03p adds a [private authenticated native human Meko control listener](contextcon-cc03-postgres-control.md) for export review/revocation, redacted operation preview, retention quarantine/sweep and exact deletion review/revocation. Distinct review and maintenance role targets, dispatch disabled, no default mount. Evidence-bound recovery/reconciliation review, actual gateway/fencing and deployment remain next gates.
 
 ## Priority queue, dependencies and acceptance
 
