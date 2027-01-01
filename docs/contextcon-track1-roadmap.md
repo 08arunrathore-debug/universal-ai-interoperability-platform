@@ -89,7 +89,9 @@ CC.03l adds an [isolated PostgreSQL synchronization journal and durable receipt 
 
 CC.03m adds [independently reviewed positive-receipt recovery](contextcon-cc03-postgres-recovery.md) for interrupted/uncertain operations, exact evidence and native grant pins, single-use consumption and audit rollback. PR #348 merged with all 14 checks successful, including PostgreSQL; actual evidence provenance and external fencing remain gated.
 
-CC.03n adds [native retention quarantine and reviewed deletion](contextcon-cc03-postgres-deletion.md), explicit unheld retention policy pins, single-use deletion claims and verified receipt tombstones. Required real PostgreSQL rehearsal uses synthetic evidence; unknown deletion/collision reconciliation and actual gateway integration remain gated.
+CC.03n adds [native retention quarantine and reviewed deletion](contextcon-cc03-postgres-deletion.md), explicit unheld retention policy pins, single-use deletion claims and verified receipt tombstones. PR #349 merged with all 14 checks successful, including PostgreSQL.
+
+CC.03o adds [reviewed deletion reconciliation and permanent collision retirement](contextcon-cc03-postgres-reconciliation.md) with exact original claim/evidence and retention pins, single-use consumption, persisted collision ownership and permanently fenced datapack retirement. Required live rehearsal uses synthetic evidence; actual provider gateway and external fencing remain gated.
 
 ## Priority queue, dependencies and acceptance
 

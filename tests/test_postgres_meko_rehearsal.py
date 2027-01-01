@@ -251,7 +251,7 @@ class RealMekoReviewTests(unittest.TestCase):
         from platform_core.postgres_meko_journal import JOURNAL_SCHEMA, PostgresMekoJournal
 
         journal_tables = ("meko_sync_scopes", "meko_sync_operations",
-                          "meko_sync_events", "meko_sync_receipts")
+                          "meko_sync_events", "meko_sync_receipts", "meko_sync_collisions")
         journal_role = "uai_ci_meko_journal_runtime"
         journal_password = secrets.token_hex(24)
         with owner.transaction() as conn:
@@ -522,4 +522,87 @@ class RealMekoReviewTests(unittest.TestCase):
         with owner.transaction(read_only=True) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.meko_delete_receipts").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.knowledge_items").fetchone()[0], 2)
+        self.assertEqual(migrator.status()["version"], 18)
+
+        # Reviewed reconciliation: collision retirement is permanent and
+        # uncertain deletion requires independently verified positive evidence.
+        from platform_core.postgres_meko_reconciliation import (
+            RECONCILIATION_SCHEMA, PostgresMekoReconciliation, ReconciliationEvidence,
+        )
+        reconcile_tables = ("meko_reconcile_reviews", "meko_reconcile_revocations", "meko_reconcile_consumptions")
+        with owner.transaction() as conn:
+            for statement in RECONCILIATION_SCHEMA:
+                conn.execute(statement)
+            for table in reconcile_tables:
+                for role, writable in ((ROLE, table in reconcile_tables[:2]),
+                                       (journal_role, table == reconcile_tables[2])):
+                    conn.execute(sql.SQL("GRANT "+("SELECT, INSERT" if writable else "SELECT")+" ON {} TO {}").format(
+                        sql.Identifier("uai_persistence", table), sql.Identifier(role)))
+        for db, statement in (
+            (runtime, "INSERT INTO uai_persistence.meko_reconcile_consumptions SELECT * FROM uai_persistence.meko_reconcile_consumptions WHERE false"),
+            (journal_db, "INSERT INTO uai_persistence.meko_reconcile_reviews SELECT * FROM uai_persistence.meko_reconcile_reviews WHERE false"),
+            (journal_db, "DELETE FROM uai_persistence.meko_sync_collisions WHERE false"),
+        ):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with db.transaction() as conn:
+                    conn.execute(statement)
+
+        collision_evidence = ReconciliationEvidence(_hash(b"fixture-fenced"), _hash(b"fixture-isolated"))
+        def verify_collision(s, kind, snapshot, supplied):
+            return (s == claim_scope and kind == "collision" and supplied == collision_evidence
+                    and bool(snapshot[1]))
+        collision_reviewer = PostgresMekoReconciliation(PostgresMekoDeletion(
+            PostgresMekoJournal(PostgresMekoExportReviews(PostgresMekoAuthority(runtime, claim_scope))),
+            verify_deleted=lambda *_: False), verify_evidence=verify_collision)
+        collision_worker = PostgresMekoReconciliation(PostgresMekoDeletion(
+            journal, verify_deleted=lambda *_: False), verify_evidence=verify_collision)
+        collision_op = winner["operation"]
+        collision_row = journal.status(worker, collision_op)
+        collision_id = collision_reviewer.review(human, collision_op, kind="collision",
+            expected_revision=collision_row["revision"], evidence=collision_evidence, request_key="retire", consent=True)
+        self.assertEqual(collision_worker.reconcile(worker, collision_id, collision_evidence)["state"], "collision_retired")
+        self.assertEqual(journal.status(worker, loser["operation"])["state"], "collision_retired")
+        self.assertFalse(journal.mapping_guard(config, worker))
+        with self.assertRaises(AccessDenied):
+            journal.stage(worker, first_id)
+
+        # Separate isolated pack for uncertain positive deletion reconciliation.
+        reconcile_scope = replace(claim_scope, datapack="uncertain-delete-pack")
+        rr = PostgresMekoExportReviews(PostgresMekoAuthority(runtime, reconcile_scope))
+        preview = rr.authority.preview_export(human, ident)
+        export_id = rr.review_export(human, ident, expected_payload_hash=preview["payload_hash"],
+                                     request_key="uncertain-export", consent=True)
+        rj = PostgresMekoJournal(PostgresMekoExportReviews(PostgresMekoAuthority(journal_db, reconcile_scope)))
+        target = rj.stage(worker, export_id)
+        uncertain_op = target["operation"]
+        claim = rj.claim(worker, uncertain_op)
+        indexed = IndexedReceipt(uncertain_op, reconcile_scope.datapack, "uncertain-document", target["payload_hash"], True)
+        rj.accept_indexed(worker, uncertain_op, claim, indexed)
+        dr = PostgresMekoDeletion(PostgresMekoJournal(rr), verify_deleted=lambda *_: False)
+        dw = PostgresMekoDeletion(rj, verify_deleted=lambda *_: False)
+        dw.quarantine(human, uncertain_op, expected_revision=3)
+        deletion_id = dr.review(human, uncertain_op, expected_revision=4, expected_document_id="uncertain-document",
+                                request_key="uncertain-delete", consent=True)
+        claim = dw.claim(worker, deletion_id)
+        dw.mark_uncertain(worker, uncertain_op, claim)
+        evidence = ReconciliationEvidence(_hash(b"fixture-stopped"), _hash(b"fixture-positive"),
+            DeletedReceipt(uncertain_op, reconcile_scope.datapack, "uncertain-document", True))
+        def verify_uncertain(s, kind, snapshot, supplied):
+            return s == reconcile_scope and kind == "deletion" and snapshot[4] == _hash(claim.encode()) and supplied == evidence
+        human_service = PostgresMekoReconciliation(dr, verify_evidence=verify_uncertain)
+        worker_service = PostgresMekoReconciliation(dw, verify_evidence=verify_uncertain)
+        rid = human_service.review(human, uncertain_op, kind="deletion", expected_revision=6, evidence=evidence,
+                                   request_key="reconcile", consent=True)
+        with owner.transaction() as conn:
+            conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(sql.Identifier(journal_role)))
+        try:
+            with self.assertRaises(PersistenceError):
+                worker_service.reconcile(worker, rid, evidence)
+        finally:
+            with owner.transaction() as conn:
+                conn.execute(sql.SQL("GRANT INSERT ON uai_persistence.knowledge_audit TO {}").format(sql.Identifier(journal_role)))
+        self.assertEqual(rj.status(worker, uncertain_op)["state"], "delete_uncertain")
+        self.assertEqual(worker_service.reconcile(worker, rid, evidence)["state"], "deleted")
+        with self.assertRaises(Conflict):
+            worker_service.reconcile(worker, rid, evidence)
         self.assertEqual(migrator.status()["version"], 18)
