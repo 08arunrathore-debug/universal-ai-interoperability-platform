@@ -59,20 +59,24 @@ class PostgresMekoAuthority:
 
     def preview_export(self, principal, knowledge_id):
         """Human-only immutable metadata preview, not an export approval."""
-        s = self.scope
         with self._promotion._transaction(read_only=True) as conn:
-            key = self._public_target(conn, principal)
-            self._promotion._reviewer(conn, principal, s.project, s.namespace, s.worker)
-            worker, _ = self._worker(conn)
-            record = self._record(conn, worker, key, knowledge_id)
-            if self._record(conn, principal, key, knowledge_id) != record:
-                raise AccessDenied("Meko promotion changed")
-            operation, payload, content_hash, binding = _export_envelope(
-                s, knowledge_id, record["title"], record["content"], record["content_hash"],
-                record["promotion_binding"])
-            return {"operation": operation, "knowledge_id": knowledge_id,
-                    "content_hash": content_hash, "promotion_binding": binding,
-                    "payload_hash": _hash(payload)}
+            return self._preview_in(conn, principal, knowledge_id)
+
+    def _preview_in(self, conn, principal, knowledge_id):
+        """Trusted internal helper in an already-open native transaction."""
+        s = self.scope
+        key = self._public_target(conn, principal)
+        self._promotion._reviewer(conn, principal, s.project, s.namespace, s.worker)
+        worker, _ = self._worker(conn)
+        record = self._record(conn, worker, key, knowledge_id)
+        if self._record(conn, principal, key, knowledge_id) != record:
+            raise AccessDenied("Meko promotion changed")
+        operation, payload, content_hash, binding = _export_envelope(
+            s, knowledge_id, record["title"], record["content"], record["content_hash"],
+            record["promotion_binding"])
+        return {"operation": operation, "knowledge_id": knowledge_id,
+                "content_hash": content_hash, "promotion_binding": binding,
+                "payload_hash": _hash(payload)}
 
     def records(self, principal, project, knowledge_ids):
         """One serializable read snapshot for every pinned document in a lookup."""
