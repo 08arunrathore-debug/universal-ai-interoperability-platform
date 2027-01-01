@@ -1,7 +1,7 @@
 """Isolated append-only PostgreSQL export journal candidate.
 
 Trusted internal service only: no gateway, network I/O, automatic DDL,
-production role grants, recovery, or deletion. The raw claim is never stored.
+production role grants, or deletion. The raw claim is never stored.
 """
 import re
 import secrets
@@ -42,7 +42,7 @@ JOURNAL_SCHEMA = (
     """CREATE TABLE uai_persistence.meko_sync_events (
         tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
         namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
-        operation TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 4),
+        operation TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 5),
         state TEXT COLLATE "C" NOT NULL CHECK(state IN ('queued','exporting','active','uncertain','quarantined','collision')),
         claim_hash TEXT COLLATE "C" CHECK(claim_hash ~ '^sha256:[a-f0-9]{64}$'),
         CHECK((state='exporting' AND claim_hash IS NOT NULL) OR
@@ -65,6 +65,7 @@ JOURNAL_SCHEMA = (
 _COLUMNS = (*_FIELDS, "reviewer", "review_id")
 _EDGES = {None: ("queued",), "queued": ("exporting",),
           "exporting": ("active", "quarantined", "uncertain", "collision"),
+          "uncertain": ("active", "quarantined", "collision"),
           "active": ("collision",), "quarantined": ("collision",)}
 _BLOCKED = ("exporting", "uncertain", "collision")
 
@@ -205,26 +206,34 @@ class PostgresMekoJournal:
         """Trusted positive receipt ingestion; caller is responsible for provenance."""
         with self._transaction(read_only=False) as conn:
             row = self._claimed(conn, principal, operation, claim)
-            if (not isinstance(receipt, IndexedReceipt) or receipt.indexed is not True
-                    or (receipt.operation, receipt.datapack, receipt.payload_hash) !=
-                    (operation, self.scope.datapack, row["payload_hash"])):
-                raise AccessDenied("unverified indexed receipt")
-            _identifier(receipt.document_id, "provider document")
-            other = conn.execute("SELECT operation FROM uai_persistence.meko_sync_receipts WHERE " +
-                                 _SCOPE + " AND document_id=%s",
-                                 (*self._binding, receipt.document_id)).fetchone()
-            if other:
-                prior = self._read(conn, other[0])
-                if prior["state"] not in ("active", "quarantined"):
-                    raise Conflict("provider collision requires review")
-                self._append(conn, other[0], "collision", prior["revision"]+1)
-                state = "collision"
-            else:
-                state = "active" if self.reviews._authorize_in(conn, row) else "quarantined"
-                conn.execute("INSERT INTO uai_persistence.meko_sync_receipts VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                             (*self._binding, operation, receipt.document_id, receipt.payload_hash))
-            self._append(conn, operation, state, 3)
-            return self._public(self._read(conn, operation))
+            return self._accept_in(conn, row, receipt)
+
+    def _validate_receipt(self, row, receipt):
+        if (not isinstance(receipt, IndexedReceipt) or receipt.indexed is not True
+                or (receipt.operation, receipt.datapack, receipt.payload_hash) !=
+                (row["operation"], self.scope.datapack, row["payload_hash"])):
+            raise AccessDenied("unverified indexed receipt")
+        _identifier(receipt.document_id, "provider document")
+
+    def _accept_in(self, conn, row, receipt):
+        """Shared trusted receipt transition in the caller's transaction."""
+        self._validate_receipt(row, receipt)
+        operation = row["operation"]
+        other = conn.execute("SELECT operation FROM uai_persistence.meko_sync_receipts WHERE " +
+                             _SCOPE + " AND document_id=%s",
+                             (*self._binding, receipt.document_id)).fetchone()
+        if other:
+            prior = self._read(conn, other[0])
+            if prior["state"] not in ("active", "quarantined"):
+                raise Conflict("provider collision requires review")
+            self._append(conn, other[0], "collision", prior["revision"]+1)
+            state = "collision"
+        else:
+            state = "active" if self.reviews._authorize_in(conn, row) else "quarantined"
+            conn.execute("INSERT INTO uai_persistence.meko_sync_receipts VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                         (*self._binding, operation, receipt.document_id, receipt.payload_hash))
+        self._append(conn, operation, state, row["revision"]+1)
+        return self._public(self._read(conn, operation))
 
     def mapping_guard(self, config, principal):
         """Fail closed for stale reviews, unresolved claims, collisions or DB errors."""
