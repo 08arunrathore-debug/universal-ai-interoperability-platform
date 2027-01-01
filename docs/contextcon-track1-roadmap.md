@@ -85,7 +85,9 @@ CC.03j adds [isolated PostgreSQL native export-review candidate](contextcon-cc03
 
 CC.03k adds a [required disposable PostgreSQL schema/role rehearsal](contextcon-cc03-postgres-review.md#cc03k-mandatory-disposable-postgresql-rehearsal) with real constraints, isolated restricted login, concurrent replay, audit rollback and grant-reissue fencing. PR #346 merged with all 14 checks successful; supported migration activation remains gated.
 
-CC.03l adds an [isolated PostgreSQL synchronization journal and durable receipt mapping](contextcon-cc03-postgres-journal.md) with append-only scope/operation/event/receipt records, same-transaction review checks, single outstanding claim, collision/uncertainty fencing and read-only mapping guard. Live rehearsal is required; distributed recovery, deletion/retention and gateway integration remain next.
+CC.03l adds an [isolated PostgreSQL synchronization journal and durable receipt mapping](contextcon-cc03-postgres-journal.md) with append-only scope/operation/event/receipt records, same-transaction review checks, single outstanding claim, collision/uncertainty fencing and read-only mapping guard. PR #347 merged with all 14 checks successful, including PostgreSQL.
+
+CC.03m adds [independently reviewed positive-receipt recovery](contextcon-cc03-postgres-recovery.md) for interrupted/uncertain operations, exact evidence and native grant pins, single-use consumption and audit rollback. Required live rehearsal uses synthetic evidence; distributed external fencing, collision repair, deletion/retention and real gateway integration remain gated.
 
 ## Priority queue, dependencies and acceptance
 

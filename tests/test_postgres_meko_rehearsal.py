@@ -360,3 +360,85 @@ class RealMekoReviewTests(unittest.TestCase):
         self.assertEqual(journal.status(worker, winner["operation"])["state"], "collision")
         self.assertFalse(journal.mapping_guard(config, worker))
         self.assertEqual(migrator.status()["version"], 18)
+
+        # Recovery review and consumption are separately restricted. The
+        # verifier is deliberately synthetic in this disposable CI fixture.
+        from platform_core.meko_sync import _hash
+        from platform_core.postgres_meko_recovery import RECOVERY_SCHEMA, PostgresMekoRecovery, RecoveryEvidence
+
+        recovery_tables = ("meko_recovery_reviews", "meko_recovery_revocations", "meko_recovery_consumptions")
+        with owner.transaction() as conn:
+            for table in recovery_tables:
+                self.assertEqual(conn.execute("SELECT to_regclass(%s)",
+                                              ("uai_persistence."+table,)).fetchone(), (None,))
+            for statement in RECOVERY_SCHEMA:
+                conn.execute(statement)
+            for table in (*journal_tables, *recovery_tables):
+                privileges = "SELECT, INSERT" if table in recovery_tables[:2] else "SELECT"
+                conn.execute(sql.SQL("GRANT "+privileges+" ON {} TO {}").format(
+                    sql.Identifier("uai_persistence", table), sql.Identifier(ROLE)))
+            for table in recovery_tables:
+                privileges = "SELECT, INSERT" if table == recovery_tables[2] else "SELECT"
+                conn.execute(sql.SQL("GRANT "+privileges+" ON {} TO {}").format(
+                    sql.Identifier("uai_persistence", table), sql.Identifier(journal_role)))
+        for db, statement in (
+            (runtime, "INSERT INTO uai_persistence.meko_recovery_consumptions SELECT * FROM uai_persistence.meko_recovery_consumptions WHERE false"),
+            (runtime, "INSERT INTO uai_persistence.meko_sync_events SELECT * FROM uai_persistence.meko_sync_events WHERE false"),
+            (journal_db, "INSERT INTO uai_persistence.meko_recovery_reviews SELECT * FROM uai_persistence.meko_recovery_reviews WHERE false"),
+            (journal_db, "INSERT INTO uai_persistence.meko_recovery_revocations SELECT * FROM uai_persistence.meko_recovery_revocations WHERE false"),
+            (journal_db, "DELETE FROM uai_persistence.meko_recovery_consumptions WHERE false"),
+        ):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with db.transaction() as conn:
+                    conn.execute(statement)
+
+        recovery_scope = replace(claim_scope, datapack="recovery-pack")
+        review_service = PostgresMekoExportReviews(PostgresMekoAuthority(runtime, recovery_scope))
+        preview = review_service.authority.preview_export(human, ident)
+        export_review = review_service.review_export(human, ident, expected_payload_hash=preview["payload_hash"],
+                                                     request_key="recovery-export", consent=True)
+        recovery_journal = PostgresMekoJournal(PostgresMekoExportReviews(
+            PostgresMekoAuthority(journal_db, recovery_scope)))
+        target = recovery_journal.stage(worker, export_review)
+        op = target["operation"]
+        original_token = recovery_journal.claim(worker, op)
+        evidence = RecoveryEvidence(IndexedReceipt(op, recovery_scope.datapack, "recovered",
+            target["payload_hash"], True), _hash(b"fixture-stopped"), _hash(b"fixture-indexed"))
+        def verify(scope, operation, claim_hash, supplied):
+            return (scope == recovery_scope and operation == op
+                    and claim_hash == _hash(original_token.encode()) and supplied == evidence)
+        recovery_reviewer = PostgresMekoRecovery(PostgresMekoJournal(review_service), verify_evidence=verify)
+        recovery_id = recovery_reviewer.review(human, op, expected_revision=2, expected_state="exporting",
+                                               evidence=evidence, request_key="recovery", consent=True)
+        recovery_worker = PostgresMekoRecovery(recovery_journal, verify_evidence=verify)
+        with owner.transaction() as conn:
+            conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(
+                sql.Identifier(journal_role)))
+        try:
+            with self.assertRaises(PersistenceError):
+                recovery_worker.reconcile(worker, recovery_id, evidence)
+        finally:
+            with owner.transaction() as conn:
+                conn.execute(sql.SQL("GRANT INSERT ON uai_persistence.knowledge_audit TO {}").format(
+                    sql.Identifier(journal_role)))
+        self.assertEqual(recovery_journal.status(worker, op)["state"], "exporting")
+        barrier = Barrier(2, timeout=10)
+        def reconcile_one():
+            db, _ = compose_journal()
+            service = PostgresMekoRecovery(PostgresMekoJournal(PostgresMekoExportReviews(
+                PostgresMekoAuthority(db, recovery_scope))), verify_evidence=verify)
+            barrier.wait()
+            try:
+                return service.reconcile(worker, recovery_id, evidence)
+            except Conflict:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            recoveries = list(pool.map(lambda _: reconcile_one(), range(2)))
+        self.assertEqual(sum(result is not None for result in recoveries), 1)
+        result = recovery_journal.status(worker, op)
+        self.assertEqual((result["state"], result["revision"], result["document_id"]), ("active", 4, "recovered"))
+        with self.assertRaises(Conflict):
+            recovery_journal.accept_indexed(worker, op, original_token, evidence.receipt)
+        with owner.transaction(read_only=True) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.meko_recovery_consumptions").fetchone()[0], 1)
+        self.assertEqual(migrator.status()["version"], 18)
