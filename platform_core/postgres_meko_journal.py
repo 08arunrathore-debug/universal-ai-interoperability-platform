@@ -1,7 +1,7 @@
 """Isolated append-only PostgreSQL export journal candidate.
 
 Trusted internal service only: no gateway, network I/O, automatic DDL,
-production role grants, or deletion. The raw claim is never stored.
+or production role grants. The raw claim is never stored.
 """
 import re
 import secrets
@@ -42,11 +42,11 @@ JOURNAL_SCHEMA = (
     """CREATE TABLE uai_persistence.meko_sync_events (
         tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
         namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
-        operation TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 5),
-        state TEXT COLLATE "C" NOT NULL CHECK(state IN ('queued','exporting','active','uncertain','quarantined','collision')),
+        operation TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 7),
+        state TEXT COLLATE "C" NOT NULL CHECK(state IN ('queued','exporting','active','uncertain','quarantined','collision','deleting','deleted','delete_uncertain')),
         claim_hash TEXT COLLATE "C" CHECK(claim_hash ~ '^sha256:[a-f0-9]{64}$'),
-        CHECK((state='exporting' AND claim_hash IS NOT NULL) OR
-              (state<>'exporting' AND claim_hash IS NULL)),
+        CHECK((state IN ('exporting','deleting') AND claim_hash IS NOT NULL) OR
+              (state NOT IN ('exporting','deleting') AND claim_hash IS NULL)),
         PRIMARY KEY(tenant_id,project_id,namespace_id,scope_binding,operation,revision),
         FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation)
             REFERENCES uai_persistence.meko_sync_operations(tenant_id,project_id,namespace_id,scope_binding,operation)
@@ -63,11 +63,12 @@ JOURNAL_SCHEMA = (
     )""",
 )
 _COLUMNS = (*_FIELDS, "reviewer", "review_id")
-_EDGES = {None: ("queued",), "queued": ("exporting",),
+_EDGES = {None: ("queued",), "queued": ("exporting", "quarantined"),
           "exporting": ("active", "quarantined", "uncertain", "collision"),
           "uncertain": ("active", "quarantined", "collision"),
-          "active": ("collision",), "quarantined": ("collision",)}
-_BLOCKED = ("exporting", "uncertain", "collision")
+          "active": ("collision", "quarantined"), "quarantined": ("collision", "deleting"),
+          "deleting": ("deleted", "delete_uncertain")}
+_BLOCKED = ("exporting", "uncertain", "collision", "deleting", "delete_uncertain")
 
 
 class PostgresMekoJournal:
@@ -114,7 +115,7 @@ class PostgresMekoJournal:
         state = None
         for revision, next_state, fence in events:
             if (revision != result.get("revision", 0)+1 or next_state not in _EDGES.get(state, ())
-                    or (next_state == "exporting") != bool(fence)
+                    or (next_state in ("exporting", "deleting")) != bool(fence)
                     or (fence is not None and not re.fullmatch(_HASH, fence))):
                 raise AccessDenied("invalid journal history")
             result.update(revision=revision, state=next_state, claim_hash=fence)
@@ -123,17 +124,24 @@ class PostgresMekoJournal:
             raise AccessDenied("invalid journal history")
         receipt = conn.execute("SELECT document_id,payload_hash FROM uai_persistence.meko_sync_receipts WHERE "
                                + _SCOPE + " AND operation=%s", (*self._binding, operation)).fetchone()
-        if ((state in ("active", "quarantined") and not receipt)
+        if (((state in ("active", "deleting", "deleted", "delete_uncertain")
+              or (state == "quarantined" and any(event[1] == "exporting" for event in events))) and not receipt)
+                or (state == "quarantined" and not any(event[1] == "exporting" for event in events) and receipt)
                 or (state in ("queued", "exporting", "uncertain") and receipt)
                 or (receipt and receipt[1] != result["payload_hash"])):
             raise AccessDenied("invalid journal receipt")
+        if state == "deleted":
+            proof = conn.execute("SELECT result_revision,evidence_hash FROM uai_persistence.meko_delete_receipts WHERE "
+                                 + _SCOPE + " AND operation=%s", (*self._binding, operation)).fetchone()
+            if not proof or proof[0] != result["revision"] or not re.fullmatch(_HASH, proof[1]):
+                raise AccessDenied("invalid deletion receipt")
         result["document_id"] = receipt[0] if receipt else None
         return result
 
-    def _append(self, conn, operation, state, revision, *, claim_hash=None):
+    def _append(self, conn, operation, state, revision, *, claim_hash=None, actor=None):
         conn.execute("INSERT INTO uai_persistence.meko_sync_events VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
                      (*self._binding, operation, revision, state, claim_hash))
-        _audit_actor(conn, self.key, self.scope.worker, "meko.sync."+state, operation, revision)
+        _audit_actor(conn, self.key, actor or self.scope.worker, "meko.sync."+state, operation, revision)
 
     def _operations(self, conn):
         rows = conn.execute("SELECT operation FROM uai_persistence.meko_sync_operations WHERE " +
@@ -224,9 +232,10 @@ class PostgresMekoJournal:
                              (*self._binding, receipt.document_id)).fetchone()
         if other:
             prior = self._read(conn, other[0])
-            if prior["state"] not in ("active", "quarantined"):
+            if prior["state"] in ("active", "quarantined"):
+                self._append(conn, other[0], "collision", prior["revision"]+1)
+            elif prior["state"] != "deleted":
                 raise Conflict("provider collision requires review")
-            self._append(conn, other[0], "collision", prior["revision"]+1)
             state = "collision"
         else:
             state = "active" if self.reviews._authorize_in(conn, row) else "quarantined"

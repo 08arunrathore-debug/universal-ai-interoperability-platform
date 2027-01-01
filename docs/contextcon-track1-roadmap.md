@@ -87,7 +87,9 @@ CC.03k adds a [required disposable PostgreSQL schema/role rehearsal](contextcon-
 
 CC.03l adds an [isolated PostgreSQL synchronization journal and durable receipt mapping](contextcon-cc03-postgres-journal.md) with append-only scope/operation/event/receipt records, same-transaction review checks, single outstanding claim, collision/uncertainty fencing and read-only mapping guard. PR #347 merged with all 14 checks successful, including PostgreSQL.
 
-CC.03m adds [independently reviewed positive-receipt recovery](contextcon-cc03-postgres-recovery.md) for interrupted/uncertain operations, exact evidence and native grant pins, single-use consumption and audit rollback. Required live rehearsal uses synthetic evidence; distributed external fencing, collision repair, deletion/retention and real gateway integration remain gated.
+CC.03m adds [independently reviewed positive-receipt recovery](contextcon-cc03-postgres-recovery.md) for interrupted/uncertain operations, exact evidence and native grant pins, single-use consumption and audit rollback. PR #348 merged with all 14 checks successful, including PostgreSQL; actual evidence provenance and external fencing remain gated.
+
+CC.03n adds [native retention quarantine and reviewed deletion](contextcon-cc03-postgres-deletion.md), explicit unheld retention policy pins, single-use deletion claims and verified receipt tombstones. Required real PostgreSQL rehearsal uses synthetic evidence; unknown deletion/collision reconciliation and actual gateway integration remain gated.
 
 ## Priority queue, dependencies and acceptance
 
