@@ -54,7 +54,7 @@ DELETE_SCHEMA = (
     """CREATE TABLE uai_persistence.meko_delete_receipts (
         tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
         namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
-        operation TEXT COLLATE "C" NOT NULL, result_revision BIGINT NOT NULL CHECK(result_revision BETWEEN 5 AND 7),
+        operation TEXT COLLATE "C" NOT NULL, result_revision BIGINT NOT NULL CHECK(result_revision BETWEEN 5 AND 8),
         evidence_hash TEXT COLLATE "C" NOT NULL CHECK(evidence_hash ~ '^sha256:[a-f0-9]{64}$'),
         PRIMARY KEY(tenant_id,project_id,namespace_id,scope_binding,operation),
         FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation)

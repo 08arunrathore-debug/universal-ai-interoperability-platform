@@ -42,8 +42,8 @@ JOURNAL_SCHEMA = (
     """CREATE TABLE uai_persistence.meko_sync_events (
         tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
         namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
-        operation TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 7),
-        state TEXT COLLATE "C" NOT NULL CHECK(state IN ('queued','exporting','active','uncertain','quarantined','collision','deleting','deleted','delete_uncertain')),
+        operation TEXT COLLATE "C" NOT NULL, revision BIGINT NOT NULL CHECK(revision BETWEEN 1 AND 8),
+        state TEXT COLLATE "C" NOT NULL CHECK(state IN ('queued','exporting','active','uncertain','quarantined','collision','deleting','deleted','delete_uncertain','collision_retired')),
         claim_hash TEXT COLLATE "C" CHECK(claim_hash ~ '^sha256:[a-f0-9]{64}$'),
         CHECK((state IN ('exporting','deleting') AND claim_hash IS NOT NULL) OR
               (state NOT IN ('exporting','deleting') AND claim_hash IS NULL)),
@@ -61,14 +61,27 @@ JOURNAL_SCHEMA = (
         FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation)
             REFERENCES uai_persistence.meko_sync_operations(tenant_id,project_id,namespace_id,scope_binding,operation)
     )""",
+    """CREATE TABLE uai_persistence.meko_sync_collisions (
+        tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+        namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
+        operation TEXT COLLATE "C" NOT NULL, owner_operation TEXT COLLATE "C" NOT NULL,
+        document_id TEXT COLLATE "C" NOT NULL,
+        PRIMARY KEY(tenant_id,project_id,namespace_id,scope_binding,operation),
+        CHECK(operation<>owner_operation),
+        FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation)
+            REFERENCES uai_persistence.meko_sync_operations(tenant_id,project_id,namespace_id,scope_binding,operation),
+        FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,owner_operation)
+            REFERENCES uai_persistence.meko_sync_receipts(tenant_id,project_id,namespace_id,scope_binding,operation)
+    )""",
 )
 _COLUMNS = (*_FIELDS, "reviewer", "review_id")
 _EDGES = {None: ("queued",), "queued": ("exporting", "quarantined"),
           "exporting": ("active", "quarantined", "uncertain", "collision"),
           "uncertain": ("active", "quarantined", "collision"),
           "active": ("collision", "quarantined"), "quarantined": ("collision", "deleting"),
-          "deleting": ("deleted", "delete_uncertain")}
-_BLOCKED = ("exporting", "uncertain", "collision", "deleting", "delete_uncertain")
+          "deleting": ("deleted", "delete_uncertain"),
+          "delete_uncertain": ("deleted",), "collision": ("collision_retired",)}
+_BLOCKED = ("exporting", "uncertain", "collision", "deleting", "delete_uncertain", "collision_retired")
 
 
 class PostgresMekoJournal:
@@ -164,6 +177,8 @@ class PostgresMekoJournal:
                 raise AccessDenied("export review unavailable")
             self._reserve(conn)
             rows = self._operations(conn)
+            if any(row["state"] == "collision_retired" for row in rows):
+                raise AccessDenied("datapack retired")
             for row in rows:
                 if row["knowledge_id"] == review["knowledge_id"]:
                     if any(row[key] != review[key] for key in _COLUMNS):
@@ -236,6 +251,8 @@ class PostgresMekoJournal:
                 self._append(conn, other[0], "collision", prior["revision"]+1)
             elif prior["state"] != "deleted":
                 raise Conflict("provider collision requires review")
+            conn.execute("INSERT INTO uai_persistence.meko_sync_collisions VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                         (*self._binding, operation, other[0], receipt.document_id))
             state = "collision"
         else:
             state = "active" if self.reviews._authorize_in(conn, row) else "quarantined"
