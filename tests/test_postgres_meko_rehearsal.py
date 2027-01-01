@@ -442,3 +442,84 @@ class RealMekoReviewTests(unittest.TestCase):
         with owner.transaction(read_only=True) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.meko_recovery_consumptions").fetchone()[0], 1)
         self.assertEqual(migrator.status()["version"], 18)
+
+        # Candidate deletion: no provider call. Human review and journal
+        # claim/receipt writes remain distinct restricted connections.
+        from platform_core.meko_sync import DeletedReceipt
+        from platform_core.postgres_meko_deletion import DELETE_SCHEMA, PostgresMekoDeletion
+
+        deletion_tables = ("meko_delete_reviews", "meko_delete_revocations",
+                           "meko_delete_claims", "meko_delete_receipts")
+        with owner.transaction() as conn:
+            for table in deletion_tables:
+                self.assertEqual(conn.execute("SELECT to_regclass(%s)",
+                                              ("uai_persistence."+table,)).fetchone(), (None,))
+            for statement in DELETE_SCHEMA:
+                conn.execute(statement)
+            for table in deletion_tables:
+                for role, writable in ((ROLE, table in deletion_tables[:2]),
+                                       (journal_role, table in deletion_tables[2:])):
+                    conn.execute(sql.SQL("GRANT "+("SELECT, INSERT" if writable else "SELECT")+" ON {} TO {}").format(
+                        sql.Identifier("uai_persistence", table), sql.Identifier(role)))
+            conn.execute("INSERT INTO uai_persistence.project_retention VALUES ('t','p',30,1,NULL,1)")
+        for db, statement in (
+            (runtime, "INSERT INTO uai_persistence.meko_delete_claims SELECT * FROM uai_persistence.meko_delete_claims WHERE false"),
+            (journal_db, "INSERT INTO uai_persistence.meko_delete_reviews SELECT * FROM uai_persistence.meko_delete_reviews WHERE false"),
+            (journal_db, "UPDATE uai_persistence.project_retention SET hold=0 WHERE false"),
+            (journal_db, "DELETE FROM uai_persistence.meko_delete_receipts WHERE false"),
+        ):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with db.transaction() as conn:
+                    conn.execute(statement)
+
+        # Revocation sweep quarantines an already recovered active receipt
+        # even under hold, but deletion itself must be denied.
+        def verify_deleted(scope, operation, claim_hash, receipt, proof):
+            return (scope == recovery_scope and operation == op
+                    and claim_hash == _hash(delete_token.encode()) and receipt == deleted_receipt
+                    and proof == _hash(b"fixture-deleted"))
+        delete_worker = PostgresMekoDeletion(recovery_journal, verify_deleted=verify_deleted)
+        delete_reviewer = PostgresMekoDeletion(PostgresMekoJournal(review_service), verify_deleted=verify_deleted)
+        review_service.revoke(human, export_review, expected_revision=1)
+        self.assertEqual(delete_worker.sweep(human)["quarantined"], 0)
+        sweep = delete_worker.sweep(human, execute=True)
+        self.assertEqual(sweep["quarantined"], 1)
+        self.assertEqual(sweep["items"][0]["disposition"], "retention_policy_blocks_delete")
+        self.assertEqual(recovery_journal.status(worker, op)["revision"], 5)
+        def approve_delete(key):
+            return delete_reviewer.review(human, op, expected_revision=5, expected_document_id="recovered",
+                                          request_key=key, consent=True)
+        with self.assertRaises(AccessDenied):
+            approve_delete("held")
+        with owner.transaction() as conn:
+            conn.execute("UPDATE uai_persistence.project_retention SET hold=0,revision=2 WHERE tenant_id='t' AND project_id='p'")
+        stale = approve_delete("released")
+        with owner.transaction() as conn:
+            conn.execute("UPDATE uai_persistence.project_retention SET hold=1,revision=3 WHERE tenant_id='t' AND project_id='p'")
+        with self.assertRaises(AccessDenied):
+            delete_worker.claim(worker, stale)
+        with owner.transaction() as conn:
+            conn.execute("UPDATE uai_persistence.project_retention SET hold=0,revision=4 WHERE tenant_id='t' AND project_id='p'")
+        with self.assertRaises(AccessDenied):
+            delete_worker.claim(worker, stale)
+        delete_token = delete_worker.claim(worker, approve_delete("released-again"))
+        deleted_receipt = DeletedReceipt(op, recovery_scope.datapack, "recovered", True)
+        with owner.transaction() as conn:
+            conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(
+                sql.Identifier(journal_role)))
+        try:
+            with self.assertRaises(PersistenceError):
+                delete_worker.accept_deleted(worker, op, delete_token, deleted_receipt,
+                                             evidence_hash=_hash(b"fixture-deleted"))
+        finally:
+            with owner.transaction() as conn:
+                conn.execute(sql.SQL("GRANT INSERT ON uai_persistence.knowledge_audit TO {}").format(
+                    sql.Identifier(journal_role)))
+        self.assertEqual(recovery_journal.status(worker, op)["state"], "deleting")
+        result = delete_worker.accept_deleted(worker, op, delete_token, deleted_receipt,
+                                              evidence_hash=_hash(b"fixture-deleted"))
+        self.assertEqual((result["state"], result["revision"]), ("deleted", 7))
+        with owner.transaction(read_only=True) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.meko_delete_receipts").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.knowledge_items").fetchone()[0], 2)
+        self.assertEqual(migrator.status()["version"], 18)
