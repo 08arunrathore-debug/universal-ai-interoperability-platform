@@ -150,25 +150,28 @@ class PostgresMekoExportReviews:
                 VALUES (%s,%s,%s,%s,%s,%s)""", (*self._binding, review_id, principal.user_id))
             _audit_actor(conn, self.key, principal.user_id, "meko.review.revoked", review_id, 2)
 
-    def authorize_export(self, scope, row):
-        """Trusted callback candidate: false on stale, missing or failed authority.
+    def _authorize_in(self, conn, row):
+        """Recheck exact review inside the caller's native transaction."""
+        review = self._load(conn, " AND review_id=%s", (row["review_id"],))
+        if (not review or review["reviewer"] != row["reviewer"]
+                or self._revoked(conn, review["review_id"])
+                or any(review[name] != row[name] for name in _FIELDS)):
+            return False
+        principal = Principal(self.scope.tenant, review["reviewer"])
+        try:
+            current = self.authority._preview_in(conn, principal, review["knowledge_id"])
+            pins = self._pins(conn, principal)
+        except AccessDenied:
+            return False
+        return (all(current[name] == review[name] for name in _FIELDS)
+                and pins == tuple(review[name] for name in _PINS))
 
-        Not wired to a worker or journal. Never accepts an HTTP principal or
-        provider-controlled payload; consumers must still bind exact bytes.
-        """
+    def authorize_export(self, scope, row):
+        """Trusted callback: false on stale, missing or failed authority."""
         if scope != self.scope:
             return False
         try:
             with self.authority._promotion._transaction(read_only=True) as conn:
-                review = self._load(conn, " AND review_id=%s", (row["review_id"],))
-                if (not review or review["reviewer"] != row["reviewer"]
-                        or self._revoked(conn, review["review_id"])
-                        or any(review[name] != row[name] for name in _FIELDS)):
-                    return False
-                principal = Principal(scope.tenant, review["reviewer"])
-                current = self.authority._preview_in(conn, principal, review["knowledge_id"])
-                pins = self._pins(conn, principal)
-                return (all(current[name] == review[name] for name in _FIELDS)
-                        and pins == tuple(review[name] for name in _PINS))
+                return self._authorize_in(conn, row)
         except Exception:
             return False

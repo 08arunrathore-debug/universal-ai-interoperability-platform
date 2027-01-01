@@ -83,7 +83,9 @@ CC.03i adds [PostgreSQL promotion-backed Meko authority](contextcon-cc03-postgre
 
 CC.03j adds [isolated PostgreSQL native export-review candidate](contextcon-cc03-postgres-review.md) with append-only consent/revocation records, exact payload/scope binding, request-key replay, live pinned approver/worker grant checks and atomic native audit. DDL remains deliberately outside supported chains; distributed dispatch and live acceptance remain gated.
 
-CC.03k adds a [required disposable PostgreSQL schema/role rehearsal](contextcon-cc03-postgres-review.md#cc03k-mandatory-disposable-postgresql-rehearsal) with real constraints, isolated restricted login, concurrent replay, audit rollback and grant-reissue fencing. Live CI evidence is required; supported migration activation and distributed journal/receipt mapping remain next.
+CC.03k adds a [required disposable PostgreSQL schema/role rehearsal](contextcon-cc03-postgres-review.md#cc03k-mandatory-disposable-postgresql-rehearsal) with real constraints, isolated restricted login, concurrent replay, audit rollback and grant-reissue fencing. PR #346 merged with all 14 checks successful; supported migration activation remains gated.
+
+CC.03l adds an [isolated PostgreSQL synchronization journal and durable receipt mapping](contextcon-cc03-postgres-journal.md) with append-only scope/operation/event/receipt records, same-transaction review checks, single outstanding claim, collision/uncertainty fencing and read-only mapping guard. Live rehearsal is required; distributed recovery, deletion/retention and gateway integration remain next.
 
 ## Priority queue, dependencies and acceptance
 
