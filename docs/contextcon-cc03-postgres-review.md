@@ -98,3 +98,31 @@ journal and receipt mapping, lifecycle/deletion/recovery/retention integration,
 explicit authenticated control-plane wiring, installed Meko contract and
 two-real-agent acceptance. CC.03 remains partial, with no production
 activation or provider dispatch.
+
+### CC.03k: mandatory disposable PostgreSQL rehearsal
+
+The existing `postgres-integration` check now runs
+`tests/test_postgres_meko_rehearsal.py` after the original required suite.
+CI creates a fresh `uai_ci_meko_review` database in its pinned PostgreSQL 16/
+pgvector container (TLS verification required), leaving the original fixture
+database untouched. The test checks the initial v18 schema does not contain
+the candidate tables, explicitly provisions the fixed DDL, and verifies
+that the migration ledger stays at v18. The owner seeds synthetic authored
+knowledge and promotion; a distinct restricted login issues/revokes reviews.
+
+The fixture verifies exact table privileges, denied DDL/updates/deletes/
+truncation and native grant mutation, real unique/check/foreign-key
+constraints, TLS, cross-scope and service-actor denial, concurrent same-key
+issuance with conflict inspection, restart replay, audit-write denial and
+transaction rollback, terminal revocation and invalidation after a worker
+grant is removed and reissued. The job fails on a skip or missing test.
+The disposable container is removed by the existing cleanup trap.
+
+The role inventory is deliberately limited to this authored-source fixture;
+derived-source and distributed dispatcher roles require separate review.
+The default and supported migration chains and existing production roles
+are unchanged. This is a CI rehearsal, not production authorization or
+provider acceptance. Local discovery skips it without the explicit
+`UAI_TEST_POSTGRES_MEKO_REHEARSAL=1` opt-in and dedicated loopback TLS DSN.
+Do not point it at an existing or production database. Real execution
+evidence must come from the completed required PostgreSQL job.

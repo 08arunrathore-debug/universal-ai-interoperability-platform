@@ -81,7 +81,9 @@ CC.03h adds [explicitly delegated local scheduled maintenance](contextcon-cc03-m
 
 CC.03i adds [PostgreSQL promotion-backed Meko authority](contextcon-cc03-postgres-authority.md): read-only human export preview and guarded candidate retrieval with serializable native snapshots, current distinct service/reader checks and exact binding verification. Durable PostgreSQL egress reviews, synchronized mapping authority, distributed lifecycle and live acceptance remain gated.
 
-CC.03j adds [isolated PostgreSQL native export-review candidate](contextcon-cc03-postgres-review.md) with append-only consent/revocation records, exact payload/scope binding, request-key replay, live pinned approver/worker grant checks and atomic native audit. DDL is deliberately outside supported chains pending real PostgreSQL schema/role rehearsal; distributed dispatch and live acceptance remain gated.
+CC.03j adds [isolated PostgreSQL native export-review candidate](contextcon-cc03-postgres-review.md) with append-only consent/revocation records, exact payload/scope binding, request-key replay, live pinned approver/worker grant checks and atomic native audit. DDL remains deliberately outside supported chains; distributed dispatch and live acceptance remain gated.
+
+CC.03k adds a [required disposable PostgreSQL schema/role rehearsal](contextcon-cc03-postgres-review.md#cc03k-mandatory-disposable-postgresql-rehearsal) with real constraints, isolated restricted login, concurrent replay, audit rollback and grant-reissue fencing. Live CI evidence is required; supported migration activation and distributed journal/receipt mapping remain next.
 
 ## Priority queue, dependencies and acceptance
 

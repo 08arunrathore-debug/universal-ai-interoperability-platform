@@ -1,0 +1,245 @@
+"""Disposable real PostgreSQL v18 candidate rehearsal (no Meko traffic).
+
+Only the dedicated TLS CI database may be provisioned. The owner seeds synthetic
+native knowledge; candidate operations use a different, append-only login.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import os
+import secrets
+from threading import Barrier
+import unittest
+
+from platform_core.context_store import AccessDenied, Conflict, Principal
+from platform_core.meko_sync import ExportScope
+from platform_core.postgres_knowledge_promotion import PromotionAdmin, PostgresKnowledgePromotion
+from platform_core.postgres_knowledge_store import PostgresKnowledgeStore
+from platform_core.postgres_meko import PostgresMekoAuthority
+from platform_core.postgres_meko_review import PostgresMekoExportReviews, REVIEW_SCHEMA
+from platform_core.postgres_persistence import PersistenceError, PostgresDatabase, PostgresTarget, SchemaMigrator
+
+DB = "uai_ci_meko_review"
+OWNER = "uai_ci_owner"
+ROLE = "uai_ci_meko_review_runtime"
+# Explicit minimum inventory for this authored-promotion rehearsal. Derived
+# knowledge and future dispatcher profiles require separate privilege review.
+READ = ("projects", "memberships", "principal_attributes", "principal_suspensions",
+        "project_retention", "project_access_policies", "project_dlp_policies",
+        "applications", "knowledge_namespaces", "knowledge_grants",
+        "knowledge_approvers", "knowledge_items", "knowledge_revisions",
+        "knowledge_promotions", "knowledge_promotion_events", "knowledge_retention",
+        "knowledge_sources", "knowledge_derived_sources")
+CANDIDATE = ("meko_export_reviews", "meko_export_revocations")
+
+
+@unittest.skipUnless(os.environ.get("UAI_TEST_POSTGRES_MEKO_REHEARSAL") == "1",
+                     "optional dedicated real PostgreSQL Meko candidate rehearsal")
+class RealMekoReviewTests(unittest.TestCase):
+    def test_candidate_schema_role_and_review_lifecycle(self):
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+        dsn = os.environ["UAI_TEST_POSTGRES_DSN"]
+        config = conninfo_to_dict(dsn)
+        # Refuse any non-disposable target before connecting/mutating.
+        self.assertEqual((config.get("host"), config.get("dbname"), config.get("user"),
+                          config.get("sslmode")), ("127.0.0.1", DB, OWNER, "verify-full"))
+        self.assertTrue(config.get("sslrootcert"))
+        self.assertNotIn("hostaddr", config)
+        self.assertNotIn("service", config)
+        owner = PostgresDatabase(PostgresTarget(DB, OWNER),
+                                 lambda: psycopg.connect(dsn, autocommit=True))
+        migrator = SchemaMigrator(owner)
+        self.assertEqual(migrator.status()["version"], 0)
+        self.assertEqual(migrator.migrate(expected_version=0, execute=True)["version"], 18)
+        with owner.transaction() as conn:
+            for table in CANDIDATE:
+                self.assertEqual(conn.execute("SELECT to_regclass(%s)",
+                                              ("uai_persistence." + table,)).fetchone(), (None,))
+            for statement in REVIEW_SCHEMA:
+                conn.execute(statement)
+            conn.execute("INSERT INTO uai_persistence.projects VALUES ('t','p')")
+            conn.execute("""INSERT INTO uai_persistence.memberships VALUES
+                ('t','p','worker','writer'),('t','p','human','writer')""")
+            conn.execute("""INSERT INTO uai_persistence.principal_attributes VALUES
+                ('t','worker',2,'service'),('t','human',2,'human')""")
+            conn.execute("""INSERT INTO uai_persistence.applications VALUES
+                ('t','p','app','Fixture','codex','stdio','enabled','human','now')""")
+            password = secrets.token_hex(24)
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                 "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}").format(
+                                     sql.Identifier(ROLE), sql.Literal(password)))
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA uai_persistence TO {}").format(sql.Identifier(ROLE)))
+            for table in (*READ, *CANDIDATE, "knowledge_audit"):
+                privileges = ("SELECT, INSERT" if table in CANDIDATE else
+                              "INSERT" if table == "knowledge_audit" else "SELECT")
+                conn.execute(sql.SQL("GRANT " + privileges + " ON {} TO {}").format(
+                    sql.Identifier("uai_persistence", table), sql.Identifier(ROLE)))
+        self.assertEqual(migrator.status()["version"], 18)
+
+        admin = PromotionAdmin(owner)
+        private = admin.provision("t", "p", classification="public", application_id="app",
+                                  service_principal="worker")
+        shared = admin.provision("t", "p", classification="public")
+        for actor in ("worker", "human"):
+            admin.set_grant("t", "p", shared, actor, "writer", expected_revision=0)
+        admin.set_approver("t", "p", shared, "human", True, expected_revision=0)
+        worker, human = Principal("t", "worker"), Principal("t", "human")
+        source = PostgresKnowledgeStore(owner).publish(worker, "p", private, "Fixture",
+                                                       "Use synthetic test fixtures", "source")
+        promotion = PostgresKnowledgePromotion(owner)
+        pending = promotion.request_promotion(worker, "p", private, source["knowledge_id"],
+                                              1, shared, "promotion")
+        ident = promotion.decide_promotion(human, "p", shared, pending["promotion_id"], True,
+            expected_revision=1, binding_hash=pending["binding_hash"])["promotion_id"]
+
+        runtime_dsn = make_conninfo(dsn, user=ROLE, password=password)
+        def compose(scope):
+            runtime = PostgresDatabase(PostgresTarget(DB, ROLE),
+                                       lambda: psycopg.connect(runtime_dsn, autocommit=True))
+            return runtime, PostgresMekoExportReviews(PostgresMekoAuthority(runtime, scope))
+
+        scope = ExportScope("t", "p", shared, "pack", "http://127.0.0.1:7777/mcp", "worker",
+                            enabled=True, isolated_datapack_approved=True)
+        runtime, review = compose(scope)
+        with runtime.transaction(read_only=True) as conn:
+            self.assertEqual(conn.execute("SELECT current_user").fetchone(), (ROLE,))
+            self.assertEqual(conn.execute("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()").fetchone(),
+                             (True,))
+            self.assertFalse(conn.execute("SELECT has_schema_privilege(current_user,'uai_persistence','CREATE')").fetchone()[0])
+            rows = conn.execute("""SELECT c.relname, has_table_privilege(current_user,c.oid,'SELECT'),
+                has_table_privilege(current_user,c.oid,'INSERT'),
+                has_table_privilege(current_user,c.oid,'UPDATE'),
+                has_table_privilege(current_user,c.oid,'DELETE'),
+                has_table_privilege(current_user,c.oid,'TRUNCATE'),
+                has_table_privilege(current_user,c.oid,'REFERENCES'),
+                has_table_privilege(current_user,c.oid,'TRIGGER')
+                FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='uai_persistence' AND c.relkind IN ('r','p')""").fetchall()
+            self.assertTrue(set((*READ, *CANDIDATE, "knowledge_audit")) <= {r[0] for r in rows})
+            for name, select, insert, *forbidden in rows:
+                self.assertEqual((select, insert), (name in (*READ, *CANDIDATE),
+                                                     name in (*CANDIDATE, "knowledge_audit")), name)
+                self.assertFalse(any(forbidden), name)
+        for statement in (
+            "UPDATE uai_persistence.meko_export_reviews SET reviewer='other' WHERE false",
+            "DELETE FROM uai_persistence.meko_export_revocations WHERE false",
+            "TRUNCATE uai_persistence.meko_export_reviews",
+            "CREATE TABLE uai_persistence.forbidden (id int)",
+            "UPDATE uai_persistence.knowledge_grants SET revision=99 WHERE false",
+            "SELECT * FROM uai_persistence.schema_migrations",
+        ):
+            with self.subTest(statement=statement), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with runtime.transaction() as conn:
+                    conn.execute(statement)
+
+        preview = review.authority.preview_export(human, ident)
+        def issue(service, key, principal=human):
+            return service.review_export(principal, ident, expected_payload_hash=preview["payload_hash"],
+                                         request_key=key, consent=True)
+
+        with self.assertRaises(AccessDenied):
+            issue(review, "no-service-consent", worker)
+        with self.assertRaises(AccessDenied):
+            issue(review, "wrong-tenant", Principal("other", "human"))
+        def counts():
+            with owner.transaction(read_only=True) as conn:
+                return tuple(conn.execute("SELECT count(*) FROM uai_persistence." + table).fetchone()[0]
+                             for table in CANDIDATE) + (conn.execute(
+                    "SELECT count(*) FROM uai_persistence.knowledge_audit WHERE operation LIKE 'meko.review.%'"
+                ).fetchone()[0],)
+
+        # Force actual audit INSERT denial, not a simulated database exception.
+        def audit_grant(allow):
+            with owner.transaction() as conn:
+                conn.execute(sql.SQL(("GRANT INSERT ON uai_persistence.knowledge_audit TO " if allow else
+                                      "REVOKE INSERT ON uai_persistence.knowledge_audit FROM ") + "{}"
+                                     ).format(sql.Identifier(ROLE)))
+
+        audit_grant(False)
+        try:
+            with self.assertRaises(PersistenceError):
+                issue(review, "audit-failure")
+        finally:
+            audit_grant(True)
+        self.assertEqual(counts(), (0, 0, 0))
+
+        # Concurrent same-key transactions either share the ID or return a
+        # conflict requiring inspection; no automatic retries of unknown writes.
+        barrier = Barrier(2, timeout=10)
+        def concurrent_issue():
+            _, service = compose(scope)
+            barrier.wait()
+            try:
+                return issue(service, "shared-key")
+            except Conflict:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: concurrent_issue(), range(2)))
+        review_id = issue(review, "shared-key")
+        self.assertIn(review_id, results)
+        self.assertTrue(all(r in (None, review_id) for r in results))
+        self.assertEqual(counts(), (1, 0, 1))
+        _, restarted = compose(scope)
+        row = {**preview, "review_id": review_id, "reviewer": human.user_id}
+        self.assertEqual(issue(restarted, "shared-key"), review_id)
+        self.assertTrue(restarted.authorize_export(scope, row))
+        self.assertFalse(restarted.authorize_export(scope, {**row, "payload_hash": "sha256:"+"0"*64}))
+        foreign_scope = replace(scope, datapack="other")
+        _, foreign = compose(foreign_scope)
+        self.assertFalse(foreign.authorize_export(foreign_scope, row))
+        with self.assertRaises(Conflict):
+            foreign.revoke(human, review_id, expected_revision=1)
+
+        # Exercise the actual candidate PK/unique, digest/revision and FK DDL
+        # directly on the disposable database; each failing write rolls back.
+        with owner.transaction(read_only=True) as conn:
+            persisted = list(conn.execute("SELECT * FROM uai_persistence.meko_export_reviews").fetchone())
+        self.assertNotIn("shared-key", repr(persisted))
+        self.assertNotIn("Use synthetic test fixtures", repr(persisted))
+        for index, value, error in (
+            (4, review_id, psycopg.errors.UniqueViolation),
+            (4, "second-id", psycopg.errors.UniqueViolation),
+            (3, "bad-digest", psycopg.errors.CheckViolation),
+            (12, 0, psycopg.errors.CheckViolation),
+            (2, "missing-namespace", psycopg.errors.ForeignKeyViolation),
+        ):
+            changed = persisted.copy()
+            changed[index] = value
+            with self.subTest(column=index, value=value), self.assertRaises(error):
+                with runtime.transaction() as conn:
+                    conn.execute("INSERT INTO uai_persistence.meko_export_reviews VALUES (" +
+                                 ",".join(["%s"]*len(changed)) + ")", changed)
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            with runtime.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.meko_export_revocations VALUES (%s,%s,%s,%s,%s,%s)",
+                             ("t", "p", shared, scope.binding, "missing-review", "human"))
+
+        audit_grant(False)
+        try:
+            with self.assertRaises(PersistenceError):
+                restarted.revoke(human, review_id, expected_revision=1)
+        finally:
+            audit_grant(True)
+        self.assertEqual(counts(), (1, 0, 1))
+        self.assertTrue(restarted.authorize_export(scope, row))
+        restarted.revoke(human, review_id, expected_revision=1)
+        self.assertFalse(restarted.authorize_export(scope, row))
+        with self.assertRaises(Conflict):
+            issue(restarted, "shared-key")
+        fresh = {**row, "review_id": issue(restarted, "fresh-key")}
+        self.assertTrue(restarted.authorize_export(scope, fresh))
+        admin.set_grant("t", "p", shared, "worker", None, expected_revision=1)
+        admin.set_grant("t", "p", shared, "worker", "writer", expected_revision=2)
+        self.assertFalse(restarted.authorize_export(scope, fresh))
+        with self.assertRaises(Conflict):
+            issue(restarted, "fresh-key")
+        self.assertEqual(counts(), (2, 1, 3))
+        self.assertEqual(migrator.status()["version"], 18)
+        with owner.transaction(read_only=True) as conn:
+            events = conn.execute("""SELECT actor_id,operation,resource_id,resource_version
+                FROM uai_persistence.knowledge_audit WHERE operation LIKE 'meko.review.%'""").fetchall()
+        self.assertCountEqual(events, [("human", "meko.review.export", review_id, 1),
+                                      ("human", "meko.review.revoked", review_id, 2),
+                                      ("human", "meko.review.export", fresh["review_id"], 1)])
