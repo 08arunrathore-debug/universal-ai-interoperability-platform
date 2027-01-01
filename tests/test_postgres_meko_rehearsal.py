@@ -243,3 +243,120 @@ class RealMekoReviewTests(unittest.TestCase):
         self.assertCountEqual(events, [("human", "meko.review.export", review_id, 1),
                                       ("human", "meko.review.revoked", review_id, 2),
                                       ("human", "meko.review.export", fresh["review_id"], 1)])
+
+        # Separate journal role: reads review evidence but cannot issue or
+        # revoke reviews. Fixed candidate DDL remains outside v18.
+        from platform_core.meko_provider import MekoConfig, MekoDocument
+        from platform_core.meko_sync import IndexedReceipt
+        from platform_core.postgres_meko_journal import JOURNAL_SCHEMA, PostgresMekoJournal
+
+        journal_tables = ("meko_sync_scopes", "meko_sync_operations",
+                          "meko_sync_events", "meko_sync_receipts")
+        journal_role = "uai_ci_meko_journal_runtime"
+        journal_password = secrets.token_hex(24)
+        with owner.transaction() as conn:
+            for table in journal_tables:
+                self.assertEqual(conn.execute("SELECT to_regclass(%s)",
+                                              ("uai_persistence."+table,)).fetchone(), (None,))
+            for statement in JOURNAL_SCHEMA:
+                conn.execute(statement)
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                 "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}").format(
+                                     sql.Identifier(journal_role), sql.Literal(journal_password)))
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA uai_persistence TO {}").format(sql.Identifier(journal_role)))
+            for table in (*READ, *CANDIDATE, *journal_tables, "knowledge_audit"):
+                privileges = ("SELECT, INSERT" if table in journal_tables else
+                              "INSERT" if table == "knowledge_audit" else "SELECT")
+                conn.execute(sql.SQL("GRANT "+privileges+" ON {} TO {}").format(
+                    sql.Identifier("uai_persistence", table), sql.Identifier(journal_role)))
+        journal_dsn = make_conninfo(dsn, user=journal_role, password=journal_password)
+        claim_scope = replace(scope, dispatch_enabled=True)
+
+        def compose_journal():
+            db = PostgresDatabase(PostgresTarget(DB, journal_role),
+                                  lambda: psycopg.connect(journal_dsn, autocommit=True))
+            return db, PostgresMekoJournal(PostgresMekoExportReviews(PostgresMekoAuthority(db, claim_scope)))
+
+        journal_db, journal = compose_journal()
+        with journal_db.transaction(read_only=True) as conn:
+            rows = conn.execute("""SELECT c.relname, has_table_privilege(current_user,c.oid,'SELECT'),
+                has_table_privilege(current_user,c.oid,'INSERT'),
+                has_table_privilege(current_user,c.oid,'UPDATE'),
+                has_table_privilege(current_user,c.oid,'DELETE'),
+                has_table_privilege(current_user,c.oid,'TRUNCATE'),
+                has_table_privilege(current_user,c.oid,'REFERENCES'),
+                has_table_privilege(current_user,c.oid,'TRIGGER')
+                FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='uai_persistence' AND c.relkind IN ('r','p')""").fetchall()
+            self.assertTrue(set(journal_tables) <= {r[0] for r in rows})
+            for name, select, insert, *forbidden in rows:
+                self.assertEqual((select, insert), (name in (*READ, *CANDIDATE, *journal_tables),
+                                                     name in (*journal_tables, "knowledge_audit")), name)
+                self.assertFalse(any(forbidden), name)
+            self.assertFalse(conn.execute("SELECT has_schema_privilege(current_user,'uai_persistence','CREATE')").fetchone()[0])
+        for statement in (
+            "INSERT INTO uai_persistence.meko_export_revocations SELECT * FROM uai_persistence.meko_export_revocations WHERE false",
+            "UPDATE uai_persistence.meko_sync_events SET state='active' WHERE false",
+            "DELETE FROM uai_persistence.meko_sync_receipts WHERE false",
+        ):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with journal_db.transaction() as conn:
+                    conn.execute(statement)
+
+        first_id = issue(restarted, "journal-first")
+        first = journal.stage(worker, first_id)
+        second_source = PostgresKnowledgeStore(owner).publish(worker, "p", private, "Fixture two",
+                                                               "Second synthetic rule", "source-two")
+        second_pending = promotion.request_promotion(worker, "p", private, second_source["knowledge_id"],
+                                                      1, shared, "promotion-two")
+        second_ident = promotion.decide_promotion(human, "p", shared, second_pending["promotion_id"], True,
+            expected_revision=1, binding_hash=second_pending["binding_hash"])["promotion_id"]
+        second_preview = restarted.authority.preview_export(human, second_ident)
+        second_review = restarted.review_export(human, second_ident, expected_payload_hash=second_preview["payload_hash"],
+                                                request_key="journal-second", consent=True)
+        second = journal.stage(worker, second_review)
+
+        # Two different operations contend for the same datapack. Serializable
+        # predicate reads must prevent both claims from committing.
+        barrier = Barrier(2, timeout=10)
+        def claim_one(row):
+            _, service = compose_journal()
+            barrier.wait()
+            try:
+                return row, service.claim(worker, row["operation"])
+            except Conflict:
+                return row, None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(claim_one, (first, second)))
+        self.assertEqual(sum(token is not None for _, token in claims), 1)
+        winner, token = next((r, t) for r, t in claims if t is not None)
+        loser = next(r for r, t in claims if t is None)
+        _, journal = compose_journal()
+        self.assertEqual(journal.status(worker, winner["operation"])["state"], "exporting")
+        self.assertEqual(journal.status(worker, loser["operation"])["state"], "queued")
+        receipt = IndexedReceipt(winner["operation"], scope.datapack, "ci-document", winner["payload_hash"], True)
+
+        with owner.transaction() as conn:
+            conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(sql.Identifier(journal_role)))
+        try:
+            with self.assertRaises(PersistenceError):
+                journal.accept_indexed(worker, winner["operation"], token, receipt)
+        finally:
+            with owner.transaction() as conn:
+                conn.execute(sql.SQL("GRANT INSERT ON uai_persistence.knowledge_audit TO {}").format(sql.Identifier(journal_role)))
+        self.assertEqual(journal.status(worker, winner["operation"])["state"], "exporting")
+        self.assertEqual(journal.accept_indexed(worker, winner["operation"], token, receipt)["state"], "active")
+        config = MekoConfig(enabled=True, isolated_datapack_approved=True, endpoint=scope.endpoint,
+                            tenant="t", project="p", namespace=shared, datapack=scope.datapack,
+                            principals=("worker",), query="synthetic rule", documents=(
+                                MekoDocument(receipt.document_id, winner["knowledge_id"], 1,
+                                             winner["content_hash"], winner["promotion_binding"]),))
+        self.assertTrue(journal.mapping_guard(config, worker))
+        token = journal.claim(worker, loser["operation"])
+        self.assertFalse(journal.mapping_guard(config, worker))
+        collision = IndexedReceipt(loser["operation"], scope.datapack, receipt.document_id,
+                                   loser["payload_hash"], True)
+        self.assertEqual(journal.accept_indexed(worker, loser["operation"], token, collision)["state"], "collision")
+        self.assertEqual(journal.status(worker, winner["operation"])["state"], "collision")
+        self.assertFalse(journal.mapping_guard(config, worker))
+        self.assertEqual(migrator.status()["version"], 18)
