@@ -97,6 +97,8 @@ CC.03p adds a [private authenticated native human Meko control listener](context
 
 CC.03q adds [evidence-bound native recovery and reconciliation human controls](contextcon-cc03-postgres-evidence-control.md): opt-in startup-provisioned evidence, verified redacted previews, same-transaction exact preview/authority/retention pins, independent review and revocation, no HTTP evidence submission or worker consumption. Actual evidence provenance and distributed fencing/gateway wiring remain next gates.
 
+CC.03r adds [offline signed evidence provenance](contextcon-cc03-signed-evidence.md): role-separated Ed25519 attestations with independently provisioned public keys, exact native context/receipt binding, bounded validity and revalidation at review and consumption. PR #352 merged with all 14 checks successful. Real external fencing, signer custody, provider gateway and live two-agent acceptance remain gated.
+
 ## Priority queue, dependencies and acceptance
 
 Dates are target windows in IST, subject to the eligibility/technical gates and CI. P0 = deadline critical within this milestone, P1 = supporting hardening. First finish any already-open PR and validate main; then schedule CC.01 and critical-path CC work before unrelated pending enhancements, without deferring security prerequisites. Each row is one independently reviewable PR (split only when necessary with linked dependencies). Resume the original order after submission readiness; no existing task removed or marked done. If safe integration cannot meet the date, reduce nonessential presentation scope or miss the contest, never bypass controls.
