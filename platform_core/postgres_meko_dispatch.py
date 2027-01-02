@@ -1,4 +1,4 @@
-"""Native, read-only pre-dispatch authorization for a trusted future gateway.
+"""Native pre-dispatch authorization and durable reservation for a trusted future gateway.
 
 No network, provider client, claim issuance, automatic retry or external
 fencing. A positive result is only a fresh native transaction snapshot.
@@ -6,9 +6,28 @@ fencing. A positive result is only a fresh native transaction snapshot.
 from dataclasses import dataclass, field
 
 from .context_store import AccessDenied, Conflict
-from .meko_sync import _export_envelope, _hash
+from .meko_sync import _export_envelope, _hash, _json
 from .postgres_meko_deletion import PostgresMekoDeletion
 from .postgres_meko_journal import PostgresMekoJournal, _BLOCKED
+from .postgres_meko_review import _SCOPE
+from .postgres_persistence import PersistenceError
+
+
+# Candidate only: provision after JOURNAL_SCHEMA in an isolated rehearsal.
+DISPATCH_SCHEMA = (
+    """CREATE TABLE uai_persistence.meko_dispatch_intents (
+        tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+        namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
+        operation TEXT COLLATE "C" NOT NULL,
+        kind TEXT COLLATE "C" NOT NULL CHECK(kind IN ('export','delete')),
+        claim_revision BIGINT NOT NULL CHECK(claim_revision BETWEEN 2 AND 8),
+        claim_hash TEXT COLLATE "C" NOT NULL CHECK(claim_hash ~ '^sha256:[a-f0-9]{64}$'),
+        candidate_hash TEXT COLLATE "C" NOT NULL CHECK(candidate_hash ~ '^sha256:[a-f0-9]{64}$'),
+        PRIMARY KEY(tenant_id,project_id,namespace_id,scope_binding,operation,kind),
+        FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation,claim_revision)
+            REFERENCES uai_persistence.meko_sync_events(tenant_id,project_id,namespace_id,scope_binding,operation,revision)
+    )""",
+)
 
 
 @dataclass(frozen=True)
@@ -57,26 +76,29 @@ class PostgresMekoDispatchGate:
                for r in journal._operations(conn)):
             raise Conflict("datapack dispatch fenced")
 
+    def _prepare_export_in(self, conn, principal, operation, claim):
+        journal = self.journal
+        row = journal._claimed(conn, principal, operation, claim)
+        self._exclusive(conn, row)
+        if not journal.reviews._authorize_in(conn, row):
+            raise AccessDenied("export review unavailable")
+        authority = journal.reviews.authority
+        worker, key = authority._worker(conn)
+        record = authority._record(conn, worker, key, row["knowledge_id"])
+        op, payload, content_hash, promotion = _export_envelope(
+            self.scope, row["knowledge_id"], record["title"], record["content"],
+            record["content_hash"], record["promotion_binding"])
+        digest = _hash(payload)
+        if (op, content_hash, promotion, digest) != (
+                operation, row["content_hash"], row["promotion_binding"], row["payload_hash"]):
+            raise AccessDenied("export payload changed")
+        return ExportDispatch(self.scope.binding, operation, row["revision"], digest, payload)
+
     def prepare_export(self, principal, operation, claim):
         """Return only the exact approved immutable payload to the native worker."""
-        journal = self.journal
         try:
-            with journal._transaction(read_only=True) as conn:
-                row = journal._claimed(conn, principal, operation, claim)
-                self._exclusive(conn, row)
-                if not journal.reviews._authorize_in(conn, row):
-                    raise AccessDenied("export review unavailable")
-                authority = journal.reviews.authority
-                worker, key = authority._worker(conn)
-                record = authority._record(conn, worker, key, row["knowledge_id"])
-                op, payload, content_hash, promotion = _export_envelope(
-                    self.scope, row["knowledge_id"], record["title"], record["content"],
-                    record["content_hash"], record["promotion_binding"])
-                digest = _hash(payload)
-                if (op, content_hash, promotion, digest) != (
-                        operation, row["content_hash"], row["promotion_binding"], row["payload_hash"]):
-                    raise AccessDenied("export payload changed")
-                return ExportDispatch(self.scope.binding, operation, row["revision"], digest, payload)
+            with self.journal._transaction(read_only=True) as conn:
+                return self._prepare_export_in(conn, principal, operation, claim)
         except (AccessDenied, Conflict):
             raise
         except Exception:
@@ -92,19 +114,22 @@ class PostgresMekoDispatchGate:
             raise AccessDenied("export candidate changed")
         return True
 
-    def prepare_delete(self, principal, operation, claim):
-        """Return the exact reviewed provider document, never native content."""
+    def _prepare_delete_in(self, conn, principal, operation, claim):
         if self.deletion is None:
             raise AccessDenied("deletion dispatch unavailable")
+        row, review = self.deletion._claimed(conn, principal, operation, claim)
+        self._exclusive(conn, row)
+        self.deletion._authorize(conn, review, row)
+        if (not row["document_id"] or row["revision"] != review["target_revision"] + 1):
+            raise AccessDenied("deletion target changed")
+        return DeleteDispatch(self.scope.binding, operation, row["revision"],
+                              review["review_id"], review["retention_revision"], row["document_id"])
+
+    def prepare_delete(self, principal, operation, claim):
+        """Return the exact reviewed provider document, never native content."""
         try:
             with self.journal._transaction(read_only=True) as conn:
-                row, review = self.deletion._claimed(conn, principal, operation, claim)
-                self._exclusive(conn, row)
-                self.deletion._authorize(conn, review, row)
-                if (not row["document_id"] or row["revision"] != review["target_revision"] + 1):
-                    raise AccessDenied("deletion target changed")
-                return DeleteDispatch(self.scope.binding, operation, row["revision"],
-                                      review["review_id"], review["retention_revision"], row["document_id"])
+                return self._prepare_delete_in(conn, principal, operation, claim)
         except (AccessDenied, Conflict):
             raise
         except Exception:
@@ -120,3 +145,44 @@ class PostgresMekoDispatchGate:
         if candidate != self.prepare_delete(principal, candidate.operation, claim):
             raise AccessDenied("deletion candidate changed")
         return True
+
+
+    def _reserve(self, principal, operation, claim, kind):
+        """Commit a single intent before releasing the fresh snapshot.
+
+        A crash or ambiguous commit must not cause re-dispatch. This ledger
+        does not establish provider-side idempotency or remote fencing.
+        """
+        try:
+            with self.journal._transaction(read_only=False) as conn:
+                if kind == "export":
+                    candidate = self._prepare_export_in(conn, principal, operation, claim)
+                    target = [candidate.payload_hash]
+                else:
+                    candidate = self._prepare_delete_in(conn, principal, operation, claim)
+                    target = [candidate.review_id, candidate.retention_revision,
+                              candidate.document_id]
+                binding = self.journal._binding
+                key = (*binding, operation, kind)
+                if conn.execute("SELECT 1 FROM uai_persistence.meko_dispatch_intents WHERE "
+                                + _SCOPE + " AND operation=%s AND kind=%s", key).fetchone():
+                    raise Conflict("dispatch intent already reserved; do not retry")
+                digest = _hash(_json(["meko-dispatch-intent-v1", *binding, operation,
+                                      kind, candidate.revision, *target]))
+                conn.execute("INSERT INTO uai_persistence.meko_dispatch_intents "
+                             "(tenant_id,project_id,namespace_id,scope_binding,operation,kind,"
+                             "claim_revision,claim_hash,candidate_hash) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                             (*key, candidate.revision, _hash(claim.encode()), digest))
+            return candidate
+        except (AccessDenied, Conflict, PersistenceError):
+            raise
+        except Exception:
+            raise AccessDenied("native dispatch reservation unavailable") from None
+
+    def reserve_export(self, principal, operation, claim):
+        """Reserve one export intent, returning the snapshot only after commit."""
+        return self._reserve(principal, operation, claim, "export")
+
+    def reserve_delete(self, principal, operation, claim):
+        """Reserve one deletion intent, independently of the export intent."""
+        return self._reserve(principal, operation, claim, "delete")

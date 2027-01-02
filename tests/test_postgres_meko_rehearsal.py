@@ -249,17 +249,18 @@ class RealMekoReviewTests(unittest.TestCase):
         from platform_core.meko_provider import MekoConfig, MekoDocument
         from platform_core.meko_sync import IndexedReceipt
         from platform_core.postgres_meko_journal import JOURNAL_SCHEMA, PostgresMekoJournal
-        from platform_core.postgres_meko_dispatch import PostgresMekoDispatchGate
+        from platform_core.postgres_meko_dispatch import DISPATCH_SCHEMA, PostgresMekoDispatchGate
 
         journal_tables = ("meko_sync_scopes", "meko_sync_operations",
-                          "meko_sync_events", "meko_sync_receipts", "meko_sync_collisions")
+                          "meko_sync_events", "meko_sync_receipts", "meko_sync_collisions",
+                          "meko_dispatch_intents")
         journal_role = "uai_ci_meko_journal_runtime"
         journal_password = secrets.token_hex(24)
         with owner.transaction() as conn:
             for table in journal_tables:
                 self.assertEqual(conn.execute("SELECT to_regclass(%s)",
                                               ("uai_persistence."+table,)).fetchone(), (None,))
-            for statement in JOURNAL_SCHEMA:
+            for statement in (*JOURNAL_SCHEMA, *DISPATCH_SCHEMA):
                 conn.execute(statement)
             conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
                                  "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}").format(
@@ -299,6 +300,8 @@ class RealMekoReviewTests(unittest.TestCase):
             "INSERT INTO uai_persistence.meko_export_revocations SELECT * FROM uai_persistence.meko_export_revocations WHERE false",
             "UPDATE uai_persistence.meko_sync_events SET state='active' WHERE false",
             "DELETE FROM uai_persistence.meko_sync_receipts WHERE false",
+            "UPDATE uai_persistence.meko_dispatch_intents SET kind='delete' WHERE false",
+            "DELETE FROM uai_persistence.meko_dispatch_intents WHERE false",
         ):
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 with journal_db.transaction() as conn:
@@ -344,6 +347,22 @@ class RealMekoReviewTests(unittest.TestCase):
             dispatch.recheck_export(human, token, candidate)
         with self.assertRaises(AccessDenied):
             dispatch.recheck_export(worker, token, replace(candidate, payload=b"changed"))
+
+        # Concurrent reservations of the same claim yield exactly one committed
+        # snapshot even through independently composed journal connections.
+        reserve_barrier = Barrier(2, timeout=10)
+        def reserve_one(_):
+            _, service = compose_journal()
+            reserve_barrier.wait()
+            try:
+                return PostgresMekoDispatchGate(service).reserve_export(worker, winner["operation"], token)
+            except Conflict:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reserved = list(pool.map(reserve_one, range(2)))
+        self.assertEqual([r for r in reserved if r is not None], [candidate])
+        with self.assertRaises(Conflict):
+            dispatch.reserve_export(worker, winner["operation"], token)
 
         with owner.transaction() as conn:
             conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(sql.Identifier(journal_role)))
@@ -519,6 +538,9 @@ class RealMekoReviewTests(unittest.TestCase):
         target = delete_dispatch.prepare_delete(worker, op, delete_token)
         self.assertEqual(target.document_id, "recovered")
         self.assertTrue(delete_dispatch.recheck_delete(worker, delete_token, target))
+        self.assertEqual(delete_dispatch.reserve_delete(worker, op, delete_token), target)
+        with self.assertRaises(Conflict):
+            delete_dispatch.reserve_delete(worker, op, delete_token)
         with self.assertRaises(AccessDenied):
             delete_dispatch.recheck_delete(worker, delete_token, replace(target, document_id="other"))
         with owner.transaction() as conn:
