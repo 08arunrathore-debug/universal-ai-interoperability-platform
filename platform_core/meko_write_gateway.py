@@ -15,6 +15,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from .context_store import _identifier
+from .meko_contract import MekoContractPin
 from .meko_provider import MekoUnavailable, _BoundTransport
 from .meko_sync import DeletedReceipt, IndexedReceipt, MekoSync, _hash
 
@@ -53,7 +54,7 @@ class MekoWriteGateway:
     """
 
     def __init__(self, sync, *, token, upload_prefix, conversation_id,
-                 contract_approved=False, timeout=15, polls=3, transport_factory=None):
+                 contract_approved=False, timeout=15, polls=3, transport_factory=None, contract_pin=None):
         if not isinstance(sync, MekoSync) or contract_approved is not True:
             raise ValueError("trusted sync and reviewed provider contract required")
         if not isinstance(token, str) or not 1 <= len(token) <= 4096 or any(
@@ -65,6 +66,11 @@ class MekoWriteGateway:
         ):
             raise ValueError("explicit literal upload path prefix required")
         _identifier(conversation_id, "trusted conversation")
+        if contract_pin is not None:
+            if type(contract_pin) is not MekoContractPin:
+                raise ValueError("trusted contract pin required")
+            contract_pin.check_context(sync.scope.endpoint, sync.scope.datapack, conversation_id, "write")
+        self._contract_pin = contract_pin
         if type(timeout) is not int or not 1 <= timeout <= 30 or type(polls) is not int or not 1 <= polls <= 5:
             raise ValueError("invalid gateway budget")
         self._sync, self._token = sync, token
@@ -122,6 +128,10 @@ class MekoWriteGateway:
                 ) as session:
                     await session.initialize()
                     listed = await session.list_tools()
+                    if listed.nextCursor is not None:
+                        raise MekoUnavailable("Meko tool listing incomplete")
+                    if self._contract_pin is not None:
+                        self._contract_pin.verify(listed)
                     yield session, listed.tools
 
     async def _call(self, connection, name, args, authorize=None):
