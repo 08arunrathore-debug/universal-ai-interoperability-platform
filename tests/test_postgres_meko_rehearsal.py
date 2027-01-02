@@ -249,6 +249,7 @@ class RealMekoReviewTests(unittest.TestCase):
         from platform_core.meko_provider import MekoConfig, MekoDocument
         from platform_core.meko_sync import IndexedReceipt
         from platform_core.postgres_meko_journal import JOURNAL_SCHEMA, PostgresMekoJournal
+        from platform_core.postgres_meko_dispatch import PostgresMekoDispatchGate
 
         journal_tables = ("meko_sync_scopes", "meko_sync_operations",
                           "meko_sync_events", "meko_sync_receipts", "meko_sync_collisions")
@@ -335,6 +336,14 @@ class RealMekoReviewTests(unittest.TestCase):
         self.assertEqual(journal.status(worker, winner["operation"])["state"], "exporting")
         self.assertEqual(journal.status(worker, loser["operation"])["state"], "queued")
         receipt = IndexedReceipt(winner["operation"], scope.datapack, "ci-document", winner["payload_hash"], True)
+        dispatch = PostgresMekoDispatchGate(journal)
+        candidate = dispatch.prepare_export(worker, winner["operation"], token)
+        self.assertEqual(candidate.payload_hash, winner["payload_hash"])
+        self.assertTrue(dispatch.recheck_export(worker, token, candidate))
+        with self.assertRaises(AccessDenied):
+            dispatch.recheck_export(human, token, candidate)
+        with self.assertRaises(AccessDenied):
+            dispatch.recheck_export(worker, token, replace(candidate, payload=b"changed"))
 
         with owner.transaction() as conn:
             conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(sql.Identifier(journal_role)))
@@ -346,6 +355,8 @@ class RealMekoReviewTests(unittest.TestCase):
                 conn.execute(sql.SQL("GRANT INSERT ON uai_persistence.knowledge_audit TO {}").format(sql.Identifier(journal_role)))
         self.assertEqual(journal.status(worker, winner["operation"])["state"], "exporting")
         self.assertEqual(journal.accept_indexed(worker, winner["operation"], token, receipt)["state"], "active")
+        with self.assertRaises(Conflict):
+            dispatch.recheck_export(worker, token, candidate)
         config = MekoConfig(enabled=True, isolated_datapack_approved=True, endpoint=scope.endpoint,
                             tenant="t", project="p", namespace=shared, datapack=scope.datapack,
                             principals=("worker",), query="synthetic rule", documents=(
@@ -504,6 +515,12 @@ class RealMekoReviewTests(unittest.TestCase):
             delete_worker.claim(worker, stale)
         delete_token = delete_worker.claim(worker, approve_delete("released-again"))
         deleted_receipt = DeletedReceipt(op, recovery_scope.datapack, "recovered", True)
+        delete_dispatch = PostgresMekoDispatchGate(recovery_journal, deletion=delete_worker)
+        target = delete_dispatch.prepare_delete(worker, op, delete_token)
+        self.assertEqual(target.document_id, "recovered")
+        self.assertTrue(delete_dispatch.recheck_delete(worker, delete_token, target))
+        with self.assertRaises(AccessDenied):
+            delete_dispatch.recheck_delete(worker, delete_token, replace(target, document_id="other"))
         with owner.transaction() as conn:
             conn.execute(sql.SQL("REVOKE INSERT ON uai_persistence.knowledge_audit FROM {}").format(
                 sql.Identifier(journal_role)))
@@ -519,6 +536,8 @@ class RealMekoReviewTests(unittest.TestCase):
         result = delete_worker.accept_deleted(worker, op, delete_token, deleted_receipt,
                                               evidence_hash=_hash(b"fixture-deleted"))
         self.assertEqual((result["state"], result["revision"]), ("deleted", 7))
+        with self.assertRaises(Conflict):
+            delete_dispatch.recheck_delete(worker, delete_token, target)
         with owner.transaction(read_only=True) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.meko_delete_receipts").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT count(*) FROM uai_persistence.knowledge_items").fetchone()[0], 2)
