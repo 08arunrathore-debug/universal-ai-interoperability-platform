@@ -101,6 +101,8 @@ CC.03r adds [offline signed evidence provenance](contextcon-cc03-signed-evidence
 
 CC.03s adds [scoped provider contract preflight and schema pins](contextcon-cc03-provider-contract.md): trusted stored conversation ID support, read-only MCP metadata probe, exact optional read/write schema pins and drift denial before tool calls. PR #353 merged with all 14 checks successful. Installed-provider result semantics, native dispatch and fencing remain gated.
 
+CC.03t adds [native PostgreSQL pre-dispatch authorization](contextcon-cc03-postgres-dispatch-gate.md): read-only worker-claim-bound reconstruction of exact reviewed payloads and deletion targets, fresh authority/retention and exclusive datapack rechecks. PR #354 merged with all 14 checks successful. External fencing and actual provider gateway dispatch remain gated.
+
 ## Priority queue, dependencies and acceptance
 
 Dates are target windows in IST, subject to the eligibility/technical gates and CI. P0 = deadline critical within this milestone, P1 = supporting hardening. First finish any already-open PR and validate main; then schedule CC.01 and critical-path CC work before unrelated pending enhancements, without deferring security prerequisites. Each row is one independently reviewable PR (split only when necessary with linked dependencies). Resume the original order after submission readiness; no existing task removed or marked done. If safe integration cannot meet the date, reduce nonessential presentation scope or miss the contest, never bypass controls.
