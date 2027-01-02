@@ -30,6 +30,7 @@ class Wire:
         self.calls, self.posts = [], []
         self.url, self.dedupe = URL, False
         self.status, self.pack, self.delete_ack = "completed", "pack", True
+        self.datapack = "pack"
         self.on_prepare = lambda: None
         self.on_list = lambda: None
         self.post_failure = False
@@ -64,17 +65,17 @@ class Wire:
         elif method == "tools/call":
             name, args = data["params"]["name"], data["params"]["arguments"]
             self.calls.append((name, args))
-            assert args["datapack_id"] == "pack" and args["conversation_id"] == "conversation"
+            assert args["datapack_id"] == self.datapack and args["conversation_id"] == "conversation"
             if name == _UPLOAD:
                 self.digest = args["content_hash"]
                 self.on_prepare()
-                result = dict(document_key="key-1", datapack_id="pack", upload_url=self.url,
+                result = dict(document_key="key-1", datapack_id=self.datapack, upload_url=self.url,
                               already_uploaded=self.dedupe)
             elif name == _STATUS:
                 result = dict(document_key="key-1", datapack_id=self.pack, content_hash=self.digest,
                               status=self.status, document_id=self.document)
             elif name == _DELETE:
-                result = dict(datapack_id="pack", document_id="doc-1", deleted=self.delete_ack)
+                result = dict(datapack_id=self.datapack, document_id=self.document, deleted=self.delete_ack)
             else:
                 raise AssertionError(name)
             result = {"content": [{"type": "text", "text": json.dumps(result)}]}
