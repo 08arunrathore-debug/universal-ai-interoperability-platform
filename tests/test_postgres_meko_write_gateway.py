@@ -10,7 +10,7 @@ from mcp.types import ListToolsResult, Tool
 from platform_core.context_store import AccessDenied, Conflict
 from platform_core.meko_contract import MekoContractPin, inspect_contract
 from platform_core.meko_provider import MekoUnavailable
-from platform_core.meko_sync import _hash
+from platform_core.meko_sync import _hash, _json
 from platform_core.meko_write_gateway import _DELETE, _STATUS, _UPLOAD
 from platform_core.postgres_meko_write_gateway import PostgresMekoWriteGateway
 import test_meko_write_gateway as wire
@@ -166,3 +166,59 @@ class NativeGatewayTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 self.gateway(**kwargs)
         self.assertEqual(self.fixture.intents(), [])
+
+
+    def progress(self, kind="export"):
+        return self.gate.wire_progress(self.f.human, self.f.op, kind)["checkpoints"]
+
+    async def test_export_checkpoints_match_wire_order_and_redact(self):
+        claim = self.fixture.export()
+        receipt = await self.gateway().export(self.f.a, self.f.op, claim)
+        key_hash = _hash(_json(["meko-provider-key-v1", self.f.scope.binding, "key-1"]))
+        self.assertEqual([name for name, _ in self.progress()],
+                         ["prepare_started", "upload_identified", "post_started", "positive_observation"])
+        self.assertEqual(self.progress()[1:3], (("upload_identified", key_hash), ("post_started", key_hash)))
+        digest = _hash(_json(["meko-indexed-observation-v1", self.f.scope.binding,
+            receipt.operation, key_hash, receipt.datapack, receipt.document_id, receipt.payload_hash, True]))
+        self.assertEqual(self.progress()[3][1], digest)
+        for secret in (claim, "key-1", "doc-1", "fixture-token", "fixture-secret", "pinned text"):
+            self.assertNotIn(secret, repr(self.progress()))
+
+    async def test_ambiguous_post_records_attempt_not_outcome(self):
+        claim = self.fixture.export()
+        self.wire.post_failure = True
+        with self.assertRaises(MekoUnavailable):
+            await self.gateway().export(self.f.a, self.f.op, claim)
+        self.assertEqual([name for name, _ in self.progress()],
+                         ["prepare_started", "upload_identified", "post_started"])
+        self.assertEqual(self.state(), "uncertain")
+
+    async def test_checkpoint_failure_before_post_blocks_egress(self):
+        claim = self.fixture.export()
+        original = self.gate.record_wire_step
+        def interrupted(principal, token, candidate, kind, phase, digest):
+            if phase == "post_started":
+                raise RuntimeError("fixture failure")
+            return original(principal, token, candidate, kind, phase, digest)
+        self.gate.record_wire_step = interrupted
+        with self.assertRaises(MekoUnavailable):
+            await self.gateway().export(self.f.a, self.f.op, claim)
+        self.assertFalse(self.wire.posts)
+        self.assertEqual([name for name, _ in self.progress()], ["prepare_started", "upload_identified"])
+
+    async def test_delete_checkpoint_requires_positive_exact_ack(self):
+        claim = self.fixture.delete()
+        self.wire.delete_ack = False
+        with self.assertRaises(MekoUnavailable):
+            await self.gateway().delete(self.f.a, self.f.op, claim)
+        self.assertEqual([name for name, _ in self.progress("delete")], ["delete_started"])
+        self.assertEqual(self.state(), "delete_uncertain")
+
+    async def test_missing_wire_schema_blocks_mutation(self):
+        claim = self.fixture.export()
+        self.f.f.db.execute("DROP TABLE uai_persistence.meko_wire_checkpoints")
+        with self.assertRaises(MekoUnavailable):
+            await self.gateway().export(self.f.a, self.f.op, claim)
+        self.assertEqual(self.wire.calls, [])
+        self.assertEqual(self.wire.posts, [])
+        self.assertEqual(self.state(), "uncertain")

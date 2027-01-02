@@ -190,3 +190,57 @@ class DispatchTests(unittest.TestCase):
         self.f.f.db.execute("DROP TABLE uai_persistence.meko_dispatch_intents")
         with self.assertRaises(PersistenceError):
             self.gate.reserve_export(self.f.a, self.f.op, claim)
+
+
+    def test_wire_checkpoint_requires_exact_intent_and_order(self):
+        claim = self.export()
+        candidate = self.gate.prepare_export(self.f.a, self.f.op, claim)
+        digest = _hash(b"contract")
+        def record(phase, detail=digest, target=candidate):
+            return self.gate.record_wire_step(self.f.a, claim, target, "export", phase, detail)
+        with self.assertRaises(AccessDenied):
+            record("prepare_started")
+        self.gate.reserve_export(self.f.a, self.f.op, claim)
+        with self.assertRaises(Conflict):
+            record("post_started")
+        with self.assertRaises(AccessDenied):
+            record("prepare_started", target=replace(candidate, payload=b"changed"))
+        record("prepare_started")
+        with self.assertRaises(Conflict):
+            record("prepare_started")
+        key_hash = _hash(b"key")
+        record("upload_identified", key_hash)
+        with self.assertRaises(AccessDenied):
+            record("post_started", _hash(b"other key"))
+        record("post_started", key_hash)
+        self.assertEqual(len(self.gate.wire_progress(self.f.human, self.f.op, "export")["checkpoints"]), 3)
+
+    def test_checkpoint_history_read_only_and_scoped(self):
+        claim = self.export()
+        candidate = self.gate.reserve_export(self.f.a, self.f.op, claim)
+        self.gate.record_wire_step(self.f.a, claim, candidate, "export", "prepare_started", _hash(b"contract"))
+        self.journal.mark_uncertain(self.f.a, self.f.op, claim)
+        restarted = PostgresMekoDispatchGate(PostgresMekoJournal(self.f.reviews))
+        self.f.f.flags.clear()
+        info = restarted.wire_progress(self.f.human, self.f.op, "export")
+        self.assertEqual(self.f.f.flags, [True])
+        self.assertEqual(info["state"], "uncertain")
+        self.assertEqual(info["checkpoints"], (("prepare_started", _hash(b"contract")),))
+        self.assertNotIn(claim, repr(info))
+        for actor in (self.f.a, self.f.b, Principal("other", self.f.human.user_id)):
+            with self.assertRaises(AccessDenied):
+                restarted.wire_progress(actor, self.f.op, "export")
+        with self.assertRaises(AccessDenied):
+            restarted.wire_progress(self.f.human, self.f.op, "delete")
+        with self.assertRaises(Conflict):
+            self.gate.record_wire_step(self.f.a, claim, candidate, "export", "upload_identified", _hash(b"key"))
+
+    def test_corrupt_wire_history_fails_closed(self):
+        claim = self.export()
+        candidate = self.gate.reserve_export(self.f.a, self.f.op, claim)
+        self.gate.record_wire_step(self.f.a, claim, candidate, "export", "prepare_started", _hash(b"contract"))
+        self.f.f.db.execute("UPDATE uai_persistence.meko_wire_checkpoints SET phase=2")
+        with self.assertRaises(AccessDenied):
+            self.gate.wire_progress(self.f.human, self.f.op, "export")
+        with self.assertRaises(AccessDenied):
+            self.gate.record_wire_step(self.f.a, claim, candidate, "export", "upload_identified", _hash(b"key"))
