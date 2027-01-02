@@ -635,7 +635,8 @@ class RealMekoReviewTests(unittest.TestCase):
                                        lambda: psycopg.connect(maintenance_dsn, autocommit=True))
         for db, table in ((runtime, "meko_sync_events"), (maintenance, "meko_export_reviews"),
                           (maintenance, "meko_delete_reviews"), (maintenance, "meko_sync_receipts"),
-                          (maintenance, "meko_delete_receipts"), (maintenance, "meko_sync_operations")):
+                          (maintenance, "meko_delete_receipts"), (maintenance, "meko_sync_operations"),
+                          (maintenance, "meko_recovery_reviews"), (maintenance, "meko_reconcile_reviews")):
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 with db.transaction() as conn:
                     conn.execute(sql.SQL("INSERT INTO {} SELECT * FROM {} WHERE false").format(
@@ -686,6 +687,86 @@ class RealMekoReviewTests(unittest.TestCase):
                 self.assertEqual(result["items"][0]["disposition"], "independent_delete_review_required")
                 self.assertEqual(control_worker.status(worker, op)["state"], "quarantined")
                 await call("POST", path+"/claim", 404)
+                # Externally provisioned evidence is independent of the bearer
+                # request. Exercise preview pins and review/worker separation.
+                from platform_core.postgres_meko_control_api import NativeMekoEvidence
+                deletion_review = await call("POST", path+"/delete-reviews", 201,
+                                             json={**body, "request_key": "http-delete-again"})
+                delete_claim = control_delete.claim(worker, deletion_review["review_id"])
+                control_delete.mark_uncertain(worker, op, delete_claim)
+                deletion_evidence = ReconciliationEvidence(_hash(b"http-fenced"), _hash(b"http-deleted"),
+                    DeletedReceipt(op, control_scope.datapack, "http-document", True))
+
+                def verify_deletion(s, kind, snapshot, supplied):
+                    return (s.binding == control_scope.binding and kind == "deletion"
+                            and snapshot[4] == _hash(delete_claim.encode()) and supplied == deletion_evidence)
+
+                catalog = NativeMekoEvidence(control_scope, {(op, "deletion"): deletion_evidence},
+                    verify_recovery=lambda *_: False, verify_reconciliation=verify_deletion)
+                evidence_app = create_postgres_meko_control_app(runtime, maintenance, control_scope,
+                    bindings, verifier(), audit_store=audit, evidence=catalog)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=evidence_app),
+                                             base_url="https://native.example") as evidence_client:
+                    target_path = root+path+"/evidence/deletion"
+                    headers = {"Authorization": "Bearer human"}
+                    preview_response = await evidence_client.get(target_path+"/preview", headers=headers)
+                    self.assertEqual(preview_response.status_code, 200, preview_response.text)
+                    target = preview_response.json()
+                    self.assertNotIn("http-document", preview_response.text)
+                    request = dict(expected_revision=target["revision"], consent=True,
+                                   expected_evidence_binding=target["evidence_binding"], request_key="http-reconcile")
+                    response = await evidence_client.post(target_path+"/reviews", headers=headers,
+                        json={**request, "expected_evidence_binding": _hash(b"forged")})
+                    self.assertEqual(response.status_code, 409, response.text)
+                    response = await evidence_client.post(target_path+"/reviews", headers=headers, json=request)
+                    self.assertEqual(response.status_code, 201, response.text)
+                    rid = response.json()["review_id"]
+                    response = await evidence_client.post(root+"/evidence/reconciliation/reviews/"+rid+"/revoke",
+                                                          headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    reconciler = PostgresMekoReconciliation(control_delete, verify_evidence=verify_deletion)
+                    with self.assertRaises(Conflict):
+                        reconciler.reconcile(worker, rid, deletion_evidence)
+                    response = await evidence_client.post(target_path+"/reviews", headers=headers,
+                        json={**request, "request_key": "http-reconcile-again"})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    self.assertEqual(reconciler.reconcile(worker, response.json()["review_id"],
+                                                         deletion_evidence)["state"], "deleted")
+
+                recovery_http_scope = replace(control_scope, datapack="http-recovery-pack")
+                reviews = PostgresMekoExportReviews(PostgresMekoAuthority(runtime, recovery_http_scope))
+                metadata = reviews.authority.preview_export(human, ident)
+                recovery_review = reviews.review_export(human, ident, expected_payload_hash=metadata["payload_hash"],
+                                                        request_key="http-recovery-export", consent=True)
+                recovery_http_journal = PostgresMekoJournal(PostgresMekoExportReviews(PostgresMekoAuthority(
+                    journal_db, replace(recovery_http_scope, dispatch_enabled=True))))
+                row = recovery_http_journal.stage(worker, recovery_review)
+                recovery_op = row["operation"]
+                recovery_claim = recovery_http_journal.claim(worker, recovery_op)
+                recovery_evidence = RecoveryEvidence(IndexedReceipt(recovery_op, recovery_http_scope.datapack,
+                    "http-recovered-document", row["payload_hash"], True), _hash(b"http-stopped"), _hash(b"http-indexed"))
+
+                def verify_recovery(s, operation, claim, supplied):
+                    return (s.binding == recovery_http_scope.binding and operation == recovery_op
+                            and claim == _hash(recovery_claim.encode()) and supplied == recovery_evidence)
+
+                catalog = NativeMekoEvidence(recovery_http_scope, {(recovery_op, "recovery"): recovery_evidence},
+                    verify_recovery=verify_recovery, verify_reconciliation=lambda *_: False)
+                recovery_app = create_postgres_meko_control_app(runtime, maintenance, recovery_http_scope,
+                    bindings, verifier(), audit_store=audit, evidence=catalog)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=recovery_app),
+                                             base_url="https://native.example") as recovery_client:
+                    recovery_path = root+"/operations/"+recovery_op+"/evidence/recovery"
+                    response = await recovery_client.get(recovery_path+"/preview", headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    target = response.json()
+                    response = await recovery_client.post(recovery_path+"/reviews", headers=headers,
+                        json=dict(expected_revision=target["revision"], expected_evidence_binding=target["evidence_binding"],
+                                  consent=True, request_key="http-recovery"))
+                    self.assertEqual(response.status_code, 201, response.text)
+                    recover = PostgresMekoRecovery(recovery_http_journal, verify_evidence=verify_recovery)
+                    self.assertEqual(recover.reconcile(worker, response.json()["review_id"], recovery_evidence)["state"],
+                                     "active")
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(exercise(ContextStore(Path(tmp)/"http-audit.sqlite")))

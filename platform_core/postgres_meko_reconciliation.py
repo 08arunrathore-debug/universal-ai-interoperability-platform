@@ -152,7 +152,21 @@ class PostgresMekoReconciliation:
         return _hash(_json([self.scope.binding, kind, row["operation"], row["revision"], snapshot,
                             evidence.fence_hash, evidence.outcome_hash])), retention
 
-    def review(self, principal, operation, *, kind, expected_revision, evidence, request_key, consent):
+    @staticmethod
+    def _preview_binding(binding, retention, pins):
+        return _hash(_json([binding, retention, pins]))
+
+    def preview(self, principal, operation, *, kind, evidence):
+        """Read-only verified evidence metadata, including current hold pin."""
+        with self._transaction(read_only=True) as conn:
+            pins = self.reviews._pins(conn, principal)
+            row = self.journal._read(conn, operation)
+            binding, retention = self._target(conn, row, kind, evidence)
+            return {"operation": operation, "state": row["state"], "revision": row["revision"],
+                    "evidence_binding": self._preview_binding(binding, retention, pins)}
+
+    def review(self, principal, operation, *, kind, expected_revision, evidence, request_key, consent,
+               expected_preview_binding=None):
         if consent is not True:
             raise AccessDenied("explicit reconciliation consent required")
         _identifier(request_key, "request key")
@@ -162,6 +176,9 @@ class PostgresMekoReconciliation:
             if type(expected_revision) is not int or row["revision"] != expected_revision:
                 raise Conflict("reconciliation target changed")
             binding, retention = self._target(conn, row, kind, evidence)
+            if (expected_preview_binding is not None and
+                    expected_preview_binding != self._preview_binding(binding, retention, pins)):
+                raise Conflict("reconciliation evidence preview changed")
             request_hash = _hash(_json([request_key]))
             prior = self._load(conn, " AND reviewer=%s AND request_hash=%s", (principal.user_id, request_hash))
             if prior:

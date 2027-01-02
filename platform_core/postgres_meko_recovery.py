@@ -126,8 +126,21 @@ class PostgresMekoRecovery:
             raise AccessDenied("independent recovery evidence unavailable")
         return binding
 
+    @staticmethod
+    def _preview_binding(binding, pins):
+        return _hash(_json([binding, pins]))
+
+    def preview(self, principal, operation, evidence):
+        """Read-only verified evidence metadata, pinned to current authority."""
+        with self._transaction(read_only=True) as conn:
+            pins = self.reviews._pins(conn, principal)
+            row = self.journal._read(conn, operation)
+            binding = self._target(conn, row, evidence)
+            return {"operation": operation, "state": row["state"], "revision": row["revision"],
+                    "evidence_binding": self._preview_binding(binding, pins)}
+
     def review(self, principal, operation, *, expected_revision, expected_state,
-               evidence, request_key, consent):
+               evidence, request_key, consent, expected_preview_binding=None):
         if consent is not True:
             raise AccessDenied("explicit recovery consent required")
         _identifier(request_key, "request key")
@@ -139,6 +152,9 @@ class PostgresMekoRecovery:
             if (row["revision"], row["state"]) != (expected_revision, expected_state):
                 raise Conflict("recovery target changed")
             binding = self._target(conn, row, evidence)
+            if (expected_preview_binding is not None and
+                    expected_preview_binding != self._preview_binding(binding, pins)):
+                raise Conflict("recovery evidence preview changed")
             request_hash = _hash(_json([request_key]))
             prior = self._load(conn, " AND reviewer=%s AND request_hash=%s",
                                (principal.user_id, request_hash))

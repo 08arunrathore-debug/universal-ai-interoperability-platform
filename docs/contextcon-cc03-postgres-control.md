@@ -23,4 +23,4 @@ The dedicated disposable TLS PostgreSQL CI rehearsal configures the isolated rol
 
 ## Still gated
 
-No public listener or startup integration, automatic DDL, new supported migration, production grants, actual Meko calls, provider receipts or external evidence submissions. Recovery and reconciliation human review routes require a separate evidence-provenance design. Actual worker fencing, provider gateway wiring, deployment privilege review and live two-agent acceptance are still pending; this candidate does not prove production Meko integration or contest readiness.
+No public listener or startup integration, automatic DDL, new supported migration, production grants, actual Meko calls, provider receipts or external evidence submissions. Optional recovery and reconciliation human review routes are described in [CC.03q](contextcon-cc03-postgres-evidence-control.md); actual evidence provenance remains gated. Actual worker fencing, provider gateway wiring, deployment privilege review and live two-agent acceptance are still pending; this candidate does not prove production Meko integration or contest readiness.

@@ -4,7 +4,9 @@ No worker claims, provider endpoints, credentials or evidence submission.
 The reviewed native services remain the only authority for state changes.
 """
 import asyncio
-from typing import Annotated
+import re
+from types import MappingProxyType
+from typing import Annotated, Literal
 
 from fastapi import Header, HTTPException, Path
 from fastapi.responses import JSONResponse
@@ -17,6 +19,8 @@ from .postgres_meko import PostgresMekoAuthority
 from .postgres_meko_deletion import PostgresMekoDeletion
 from .postgres_meko_journal import PostgresMekoJournal
 from .postgres_meko_review import PostgresMekoExportReviews
+from .postgres_meko_recovery import PostgresMekoRecovery, RecoveryEvidence
+from .postgres_meko_reconciliation import PostgresMekoReconciliation, ReconciliationEvidence
 from .postgres_persistence import PostgresDatabase
 from .token_verifier import TokenVerifier
 
@@ -25,6 +29,7 @@ Operation = Annotated[str, Path(pattern="^"+_HASH+"$")]
 Revision = Annotated[int, Field(strict=True, ge=1, le=8)]
 RequestKey = Annotated[str, Field(strict=True, min_length=1, max_length=128)]
 Authorization = Annotated[list[str] | None, Header()]
+EvidenceKind = Literal["recovery", "deletion", "collision"]
 
 
 class ReviewRequest(BaseModel):
@@ -40,6 +45,52 @@ class ExportReview(ReviewRequest):
 class DeleteReview(ReviewRequest):
     expected_revision: Revision
     expected_document_binding: Digest
+
+
+class EvidenceReview(ReviewRequest):
+    expected_revision: Revision
+    expected_evidence_binding: Digest
+
+
+class NativeMekoEvidence:
+    """Explicit startup provisioned, scoped, immutable evidence inventory.
+
+    Trusted independent local verifiers MUST establish provenance, positive
+    receipt and fencing; inventory membership alone is not verification.
+    Never populate this inventory from an HTTP/model request.
+    """
+    def __init__(self, scope, entries, *, verify_recovery, verify_reconciliation):
+        if (type(scope) is not ExportScope or not scope.enabled or scope.dispatch_enabled
+                or type(entries) is not dict or len(entries) > 1024
+                or not callable(verify_recovery) or not callable(verify_reconciliation)):
+            raise ValueError("bounded trusted evidence and independent verifiers required")
+        copied = {}
+        for key, evidence in entries.items():
+            if (type(key) is not tuple or len(key) != 2 or type(key[0]) is not str
+                    or not re.fullmatch(_HASH, key[0]) or key[1] not in ("recovery", "deletion", "collision")):
+                raise ValueError("invalid evidence lookup")
+            kind = key[1]
+            if kind == "recovery":
+                valid = (type(evidence) is RecoveryEvidence and evidence.receipt.operation == key[0]
+                         and evidence.receipt.datapack == scope.datapack and evidence.receipt.indexed is True)
+            else:
+                valid = (type(evidence) is ReconciliationEvidence and
+                         ((kind == "collision" and evidence.receipt is None) or
+                          (kind == "deletion" and evidence.receipt is not None
+                           and evidence.receipt.operation == key[0] and evidence.receipt.datapack == scope.datapack
+                           and evidence.receipt.deleted is True)))
+            if not valid:
+                raise ValueError("evidence scope or kind mismatch")
+            copied[key] = evidence
+        self._binding = scope.binding
+        self._entries = MappingProxyType(copied)
+        self._verify_recovery = verify_recovery
+        self._verify_reconciliation = verify_reconciliation
+
+    def get(self, scope, operation, kind):
+        if scope.binding != self._binding or (operation, kind) not in self._entries:
+            raise AccessDenied("independent evidence unavailable")
+        return self._entries[(operation, kind)]
 
 
 class RevisionRequest(BaseModel):
@@ -59,7 +110,7 @@ class PostgresMekoControlPlane:
     maintenance connection may append quarantine events but cannot review,
     stage, claim, or record provider receipts; no grants are modified here.
     """
-    def __init__(self, review_database, maintenance_database, scope):
+    def __init__(self, review_database, maintenance_database, scope, *, evidence=None):
         if (not isinstance(review_database, PostgresDatabase)
                 or not isinstance(maintenance_database, PostgresDatabase)
                 or review_database.target.database != maintenance_database.target.database
@@ -68,7 +119,10 @@ class PostgresMekoControlPlane:
             raise ValueError("distinct restricted role targets and enabled non-dispatch scope required")
         self._review_database = review_database
         self._maintenance_database = maintenance_database
+        if evidence is not None and (type(evidence) is not NativeMekoEvidence or evidence._binding != scope.binding):
+            raise ValueError("exact scoped trusted evidence inventory required")
         self.scope = scope
+        self._evidence = evidence
 
     def _review(self, principal, *, maintenance=False):
         database = self._maintenance_database if maintenance else self._review_database
@@ -133,6 +187,36 @@ class PostgresMekoControlPlane:
         self._deletion(principal).revoke(principal, review_id)
         return {"revoked": True}
 
+    def _evidence_service(self, principal, kind):
+        if self._evidence is None:
+            raise AccessDenied("evidence control unavailable")
+        deletion = self._deletion(principal)
+        if kind == "recovery":
+            return PostgresMekoRecovery(deletion.journal, verify_evidence=self._evidence._verify_recovery)
+        return PostgresMekoReconciliation(deletion, verify_evidence=self._evidence._verify_reconciliation)
+
+    def preview_evidence(self, principal, operation, kind):
+        service = self._evidence_service(principal, kind)
+        evidence = self._evidence.get(self.scope, operation, kind)
+        if kind == "recovery":
+            return service.preview(principal, operation, evidence)
+        return service.preview(principal, operation, kind=kind, evidence=evidence)
+
+    def review_evidence(self, principal, operation, kind, body):
+        service = self._evidence_service(principal, kind)
+        evidence = self._evidence.get(self.scope, operation, kind)
+        common = dict(expected_revision=body.expected_revision, evidence=evidence,
+                      request_key=body.request_key, consent=body.consent,
+                      expected_preview_binding=body.expected_evidence_binding)
+        if kind == "recovery":
+            return service.review(principal, operation, expected_state={2: "exporting", 3: "uncertain"}.get(
+                body.expected_revision, ""), **common)
+        return service.review(principal, operation, kind=kind, **common)
+
+    def revoke_evidence(self, principal, family, review_id):
+        self._evidence_service(principal, family).revoke(principal, review_id)
+        return {"revoked": True}
+
     def quarantine(self, principal, operation, body):
         row = self._deletion(principal, maintenance=True).quarantine(
             principal, operation, expected_revision=body.expected_revision)
@@ -142,7 +226,7 @@ class PostgresMekoControlPlane:
         return self._deletion(principal, maintenance=True).sweep(principal, execute=body.execute)
 
 
-def create_postgres_meko_control_app(review_database, maintenance_database, scope, bindings, verifier, *, audit_store):
+def create_postgres_meko_control_app(review_database, maintenance_database, scope, bindings, verifier, *, audit_store, evidence=None):
     """Explicit private resource server; never mounted on default native API.
 
     No worker or provider gateway, startup schema changes, or global app.
@@ -151,7 +235,7 @@ def create_postgres_meko_control_app(review_database, maintenance_database, scop
     if (type(bindings) is not NativeHumanBindings or not isinstance(verifier, TokenVerifier)
             or not isinstance(audit_store, ContextStore)):
         raise ValueError("native identity bindings, verifier and security audit store required")
-    control = PostgresMekoControlPlane(review_database, maintenance_database, scope)
+    control = PostgresMekoControlPlane(review_database, maintenance_database, scope, evidence=evidence)
     app, principal_for, _ = _native_http_base(bindings, verifier, audit_store, database_type=_HumanDatabase,
                                               max_body_bytes=16384)
     root = "/v1/projects/{project_id}/knowledge/{namespace_id}/meko"
@@ -210,5 +294,22 @@ def create_postgres_meko_control_app(review_database, maintenance_database, scop
     async def retention_sweep(project_id: str, namespace_id: str, body: RetentionSweepRequest,
                               authorization: Authorization = None):
         return await call(authorization, project_id, namespace_id, control.sweep, body)
+
+    if evidence is not None:
+        @app.get(root+"/operations/{operation}/evidence/{kind}/preview")
+        async def evidence_preview(project_id: str, namespace_id: str, operation: Operation, kind: EvidenceKind,
+                                   authorization: Authorization = None):
+            return await call(authorization, project_id, namespace_id, control.preview_evidence, operation, kind)
+
+        @app.post(root+"/operations/{operation}/evidence/{kind}/reviews", status_code=201)
+        async def evidence_review(project_id: str, namespace_id: str, operation: Operation, kind: EvidenceKind,
+                                  body: EvidenceReview, authorization: Authorization = None):
+            return await call(authorization, project_id, namespace_id, control.review_evidence, operation, kind,
+                              body, created=True)
+
+        @app.post(root+"/evidence/{family}/reviews/{review_id}/revoke")
+        async def evidence_revoke(project_id: str, namespace_id: str, family: Literal["recovery", "reconciliation"],
+                                  review_id: str, authorization: Authorization = None):
+            return await call(authorization, project_id, namespace_id, control.revoke_evidence, family, review_id)
 
     return app

@@ -93,7 +93,9 @@ CC.03n adds [native retention quarantine and reviewed deletion](contextcon-cc03-
 
 CC.03o adds [reviewed deletion reconciliation and permanent collision retirement](contextcon-cc03-postgres-reconciliation.md) with exact original claim/evidence and retention pins, single-use consumption, persisted collision ownership and permanently fenced datapack retirement. PR #350 merged with all 14 checks successful, including the mandatory PostgreSQL rehearsal using synthetic evidence; actual provider gateway and external fencing remain gated.
 
-CC.03p adds a [private authenticated native human Meko control listener](contextcon-cc03-postgres-control.md) for export review/revocation, redacted operation preview, retention quarantine/sweep and exact deletion review/revocation. Distinct review and maintenance role targets, dispatch disabled, no default mount. Evidence-bound recovery/reconciliation review, actual gateway/fencing and deployment remain next gates.
+CC.03p adds a [private authenticated native human Meko control listener](contextcon-cc03-postgres-control.md) for export review/revocation, redacted operation preview, retention quarantine/sweep and exact deletion review/revocation. Distinct review and maintenance role targets, dispatch disabled, no default mount. PR #351 merged with all 14 checks successful, including the retried Docker job. Actual gateway/fencing and deployment remain gated.
+
+CC.03q adds [evidence-bound native recovery and reconciliation human controls](contextcon-cc03-postgres-evidence-control.md): opt-in startup-provisioned evidence, verified redacted previews, same-transaction exact preview/authority/retention pins, independent review and revocation, no HTTP evidence submission or worker consumption. Actual evidence provenance and distributed fencing/gateway wiring remain next gates.
 
 ## Priority queue, dependencies and acceptance
 
