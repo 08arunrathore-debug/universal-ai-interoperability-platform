@@ -4,9 +4,10 @@ No network, provider client, claim issuance, automatic retry or external
 fencing. A positive result is only a fresh native transaction snapshot.
 """
 from dataclasses import dataclass, field
+import re
 
 from .context_store import AccessDenied, Conflict
-from .meko_sync import _export_envelope, _hash, _json
+from .meko_sync import _export_envelope, _hash, _json, _HASH
 from .postgres_meko_deletion import PostgresMekoDeletion
 from .postgres_meko_journal import PostgresMekoJournal, _BLOCKED
 from .postgres_meko_review import _SCOPE
@@ -27,7 +28,22 @@ DISPATCH_SCHEMA = (
         FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation,claim_revision)
             REFERENCES uai_persistence.meko_sync_events(tenant_id,project_id,namespace_id,scope_binding,operation,revision)
     )""",
+    """CREATE TABLE uai_persistence.meko_wire_checkpoints (
+        tenant_id TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
+        namespace_id TEXT COLLATE "C" NOT NULL, scope_binding TEXT COLLATE "C" NOT NULL,
+        operation TEXT COLLATE "C" NOT NULL,
+        kind TEXT COLLATE "C" NOT NULL CHECK(kind IN ('export','delete')),
+        phase BIGINT NOT NULL CHECK((kind='export' AND phase BETWEEN 1 AND 4) OR
+                                    (kind='delete' AND phase BETWEEN 1 AND 2)),
+        detail_hash TEXT COLLATE "C" NOT NULL CHECK(detail_hash ~ '^sha256:[a-f0-9]{64}$'),
+        PRIMARY KEY(tenant_id,project_id,namespace_id,scope_binding,operation,kind,phase),
+        FOREIGN KEY(tenant_id,project_id,namespace_id,scope_binding,operation,kind)
+            REFERENCES uai_persistence.meko_dispatch_intents(tenant_id,project_id,namespace_id,scope_binding,operation,kind)
+    )""",
 )
+
+_PHASES = {"export": ("prepare_started", "upload_identified", "post_started", "positive_observation"),
+           "delete": ("delete_started", "positive_observation")}
 
 
 @dataclass(frozen=True)
@@ -147,6 +163,12 @@ class PostgresMekoDispatchGate:
         return True
 
 
+    def _intent_digest(self, candidate, kind):
+        target = ([candidate.payload_hash] if kind == "export" else
+                  [candidate.review_id, candidate.retention_revision, candidate.document_id])
+        return _hash(_json(["meko-dispatch-intent-v1", *self.journal._binding,
+                            candidate.operation, kind, candidate.revision, *target]))
+
     def _reserve(self, principal, operation, claim, kind):
         """Commit a single intent before releasing the fresh snapshot.
 
@@ -157,18 +179,14 @@ class PostgresMekoDispatchGate:
             with self.journal._transaction(read_only=False) as conn:
                 if kind == "export":
                     candidate = self._prepare_export_in(conn, principal, operation, claim)
-                    target = [candidate.payload_hash]
                 else:
                     candidate = self._prepare_delete_in(conn, principal, operation, claim)
-                    target = [candidate.review_id, candidate.retention_revision,
-                              candidate.document_id]
                 binding = self.journal._binding
                 key = (*binding, operation, kind)
                 if conn.execute("SELECT 1 FROM uai_persistence.meko_dispatch_intents WHERE "
                                 + _SCOPE + " AND operation=%s AND kind=%s", key).fetchone():
                     raise Conflict("dispatch intent already reserved; do not retry")
-                digest = _hash(_json(["meko-dispatch-intent-v1", *binding, operation,
-                                      kind, candidate.revision, *target]))
+                digest = self._intent_digest(candidate, kind)
                 conn.execute("INSERT INTO uai_persistence.meko_dispatch_intents "
                              "(tenant_id,project_id,namespace_id,scope_binding,operation,kind,"
                              "claim_revision,claim_hash,candidate_hash) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -186,3 +204,71 @@ class PostgresMekoDispatchGate:
     def reserve_delete(self, principal, operation, claim):
         """Reserve one deletion intent, independently of the export intent."""
         return self._reserve(principal, operation, claim, "delete")
+
+
+    def _wire_rows(self, conn, key, kind):
+        rows = conn.execute("SELECT phase,detail_hash FROM uai_persistence.meko_wire_checkpoints WHERE "
+                            + _SCOPE + " AND operation=%s AND kind=%s ORDER BY phase", key).fetchall()
+        if (len(rows) > len(_PHASES[kind])
+                or any(phase != i or type(digest) is not str or not re.fullmatch(_HASH, digest)
+                       for i, (phase, digest) in enumerate(rows, 1))
+                or (kind == "export" and len(rows) >= 3 and rows[1][1] != rows[2][1])):
+            raise AccessDenied("invalid native wire history")
+        return rows
+
+    def record_wire_step(self, principal, claim, candidate, kind, phase, detail_hash):
+        """Commit one exact ordered checkpoint while the original claim is live.
+
+        A committed start proves only intent to send, never delivery. Only a
+        trusted gateway may invoke this method; no public/agent interface.
+        """
+        if (type(kind) is not str or kind not in _PHASES or type(phase) is not str
+                or phase not in _PHASES[kind] or type(detail_hash) is not str
+                or not re.fullmatch(_HASH, detail_hash)
+                or type(candidate) is not (ExportDispatch if kind == "export" else DeleteDispatch)):
+            raise AccessDenied("invalid wire checkpoint")
+        with self.journal._transaction(read_only=False) as conn:
+            fresh = (self._prepare_export_in if kind == "export" else self._prepare_delete_in)(
+                conn, principal, candidate.operation, claim)
+            if candidate != fresh:
+                raise AccessDenied("wire candidate changed")
+            key = (*self.journal._binding, fresh.operation, kind)
+            intent = conn.execute("SELECT claim_revision,claim_hash,candidate_hash FROM "
+                "uai_persistence.meko_dispatch_intents WHERE " + _SCOPE +
+                " AND operation=%s AND kind=%s", key).fetchone()
+            if not intent or tuple(intent) != (fresh.revision, _hash(claim.encode()),
+                                               self._intent_digest(fresh, kind)):
+                raise AccessDenied("exact dispatch intent unavailable")
+            rows = self._wire_rows(conn, key, kind)
+            ordinal = _PHASES[kind].index(phase) + 1
+            if ordinal != len(rows) + 1:
+                raise Conflict("wire checkpoint already used or out of order")
+            if kind == "export" and ordinal == 3 and rows[1][1] != detail_hash:
+                raise AccessDenied("provider key changed before upload")
+            conn.execute("INSERT INTO uai_persistence.meko_wire_checkpoints VALUES "
+                         "(%s,%s,%s,%s,%s,%s,%s,%s)", (*key, ordinal, detail_hash))
+
+    def wire_progress(self, principal, operation, kind):
+        """Reviewed read-only redacted evidence for independent investigation."""
+        if type(kind) is not str or kind not in _PHASES:
+            raise AccessDenied("invalid wire checkpoint kind")
+        with self.journal._transaction(read_only=True) as conn:
+            self.journal.reviews._reviewer(conn, principal)
+            row = self.journal._read(conn, operation)
+            key = (*self.journal._binding, operation, kind)
+            intent = conn.execute("SELECT claim_revision,claim_hash,candidate_hash FROM "
+                "uai_persistence.meko_dispatch_intents WHERE " + _SCOPE +
+                " AND operation=%s AND kind=%s", key).fetchone()
+            if not intent:
+                raise AccessDenied("dispatch intent unavailable")
+            prior = conn.execute("SELECT state,claim_hash FROM uai_persistence.meko_sync_events WHERE "
+                + _SCOPE + " AND operation=%s AND revision=%s",
+                (*self.journal._binding, operation, intent[0])).fetchone()
+            if (not prior or tuple(prior) != ("exporting" if kind == "export" else "deleting", intent[1])
+                    or any(type(d) is not str or not re.fullmatch(_HASH, d) for d in intent[1:])):
+                raise AccessDenied("invalid native dispatch intent")
+            return {"operation": operation, "kind": kind, "state": row["state"],
+                    "revision": row["revision"], "claim_revision": intent[0],
+                    "candidate_hash": intent[2],
+                    "checkpoints": tuple((_PHASES[kind][phase-1], digest)
+                                         for phase, digest in self._wire_rows(conn, key, kind))}

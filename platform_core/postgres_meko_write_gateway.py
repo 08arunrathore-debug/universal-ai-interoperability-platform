@@ -9,7 +9,7 @@ import base64
 from .context_store import _identifier
 from .meko_contract import MekoContractPin
 from .meko_provider import MekoUnavailable
-from .meko_sync import DeletedReceipt, IndexedReceipt
+from .meko_sync import DeletedReceipt, IndexedReceipt, _hash, _json
 from .meko_write_gateway import _DELETE, _STATUS, _UPLOAD, _MekoWireClient
 from .postgres_meko_dispatch import PostgresMekoDispatchGate
 
@@ -35,6 +35,8 @@ class PostgresMekoWriteGateway(_MekoWireClient):
                         polls=polls, transport_factory=transport_factory,
                         contract_pin=contract_pin)
         self._gate = gate
+        self._wire_binding = _hash(_json(["meko-wire-contract-v1", gate.scope.binding,
+                                          conversation_id, upload_prefix, contract_pin.digests]))
 
     async def _observe_indexed(self, connection, candidate, key, authorize):
         for index in range(self._polls):
@@ -52,37 +54,48 @@ class PostgresMekoWriteGateway(_MekoWireClient):
                 await asyncio.sleep(0.2)
         raise MekoUnavailable("Meko indexing unverified")
 
-    async def _upload(self, candidate, authorize):
+    async def _upload(self, candidate, authorize, checkpoint):
         async with asyncio.timeout(self._timeout), self._session() as connection:
             result = await self._call(connection, _UPLOAD, {
                 "filename": candidate.operation.removeprefix("sha256:") + ".json",
                 "size": len(candidate.payload),
                 "content_hash": candidate.payload_hash.removeprefix("sha256:"),
                 "content_head_base64": base64.b64encode(candidate.payload[:3072]).decode("ascii"),
-            }, authorize)
+            }, lambda: checkpoint("prepare_started", self._wire_binding))
             if (result.get("already_uploaded", False) is not False
                     or result.get("datapack_id") != self._scope.datapack):
                 raise MekoUnavailable("Meko upload ownership unverified")
             key = _identifier(result.get("document_key"), "provider document key")
-            await self._post(self._url(result.get("upload_url")), candidate.payload, authorize)
-            return await self._observe_indexed(connection, candidate, key, authorize)
+            url = self._url(result.get("upload_url"))
+            key_hash = _hash(_json(["meko-provider-key-v1", self._scope.binding, key]))
+            checkpoint("upload_identified", key_hash)
+            await self._post(url, candidate.payload, lambda: checkpoint("post_started", key_hash))
+            receipt = await self._observe_indexed(connection, candidate, key, authorize)
+            checkpoint("positive_observation", _hash(_json(["meko-indexed-observation-v1",
+                self._scope.binding, receipt.operation, key_hash, receipt.datapack,
+                receipt.document_id, receipt.payload_hash, receipt.indexed])))
+            return receipt
 
-    async def _delete(self, candidate, authorize):
+    async def _delete(self, candidate, authorize, checkpoint):
         async with asyncio.timeout(self._timeout), self._session() as connection:
-            result = await self._call(connection, _DELETE, {"document_id": candidate.document_id}, authorize)
+            result = await self._call(connection, _DELETE, {"document_id": candidate.document_id},
+                                      lambda: checkpoint("delete_started", self._wire_binding))
             if (result.get("datapack_id"), result.get("document_id"), result.get("deleted")) != (
                     self._scope.datapack, candidate.document_id, True) or result.get("deleted") is not True:
                 raise MekoUnavailable("Meko deletion unverified")
-            return DeletedReceipt(candidate.operation, self._scope.datapack, candidate.document_id, True)
+            receipt = DeletedReceipt(candidate.operation, self._scope.datapack, candidate.document_id, True)
+            checkpoint("positive_observation", _hash(_json(["meko-deleted-observation-v1",
+                self._scope.binding, receipt.operation, receipt.datapack, receipt.document_id, receipt.deleted])))
+            return receipt
 
     @staticmethod
-    async def _attempt(action, candidate, authorize, fence):
+    async def _attempt(action, candidate, authorize, checkpoint, fence):
         # No transaction spans network I/O. Only the reservation winner reaches
         # this function. A crash/fence-write failure leaves the original claim
         # blocked; never retry an ambiguous write.
         try:
             authorize()
-            receipt = await action(candidate, authorize)
+            receipt = await action(candidate, authorize, checkpoint)
         except asyncio.CancelledError:
             try:
                 fence()
@@ -105,10 +118,12 @@ class PostgresMekoWriteGateway(_MekoWireClient):
         candidate = self._gate.reserve_export(principal, operation, claim)
         return await self._attempt(self._upload, candidate,
             lambda: self._gate.recheck_export(principal, claim, candidate),
+            lambda phase, digest: self._gate.record_wire_step(principal, claim, candidate, "export", phase, digest),
             lambda: self._gate.journal.mark_uncertain(principal, operation, claim))
 
     async def delete(self, principal, operation, claim):
         candidate = self._gate.reserve_delete(principal, operation, claim)
         return await self._attempt(self._delete, candidate,
             lambda: self._gate.recheck_delete(principal, claim, candidate),
+            lambda phase, digest: self._gate.record_wire_step(principal, claim, candidate, "delete", phase, digest),
             lambda: self._gate.deletion.mark_uncertain(principal, operation, claim))

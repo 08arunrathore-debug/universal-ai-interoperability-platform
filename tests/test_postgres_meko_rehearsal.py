@@ -253,7 +253,7 @@ class RealMekoReviewTests(unittest.TestCase):
 
         journal_tables = ("meko_sync_scopes", "meko_sync_operations",
                           "meko_sync_events", "meko_sync_receipts", "meko_sync_collisions",
-                          "meko_dispatch_intents")
+                          "meko_dispatch_intents", "meko_wire_checkpoints")
         journal_role = "uai_ci_meko_journal_runtime"
         journal_password = secrets.token_hex(24)
         with owner.transaction() as conn:
@@ -302,6 +302,8 @@ class RealMekoReviewTests(unittest.TestCase):
             "DELETE FROM uai_persistence.meko_sync_receipts WHERE false",
             "UPDATE uai_persistence.meko_dispatch_intents SET kind='delete' WHERE false",
             "DELETE FROM uai_persistence.meko_dispatch_intents WHERE false",
+            "UPDATE uai_persistence.meko_wire_checkpoints SET phase=1 WHERE false",
+            "DELETE FROM uai_persistence.meko_wire_checkpoints WHERE false",
         ):
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 with journal_db.transaction() as conn:
@@ -646,6 +648,16 @@ class RealMekoReviewTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             asyncio.run(gateway.delete(worker, uncertain_op, claim))
         self.assertEqual(len(fixture_wire.calls), 1)
+        reviewer_gate = PostgresMekoDispatchGate(PostgresMekoJournal(rr))
+        progress = reviewer_gate.wire_progress(human, uncertain_op, "delete")
+        self.assertEqual([phase for phase, _ in progress["checkpoints"]],
+                         ["delete_started", "positive_observation"])
+        self.assertEqual(progress["state"], "delete_uncertain")
+        with self.assertRaises(AccessDenied):
+            reviewer_gate.wire_progress(worker, uncertain_op, "delete")
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with runtime.transaction() as conn:
+                conn.execute("INSERT INTO uai_persistence.meko_wire_checkpoints SELECT * FROM uai_persistence.meko_wire_checkpoints WHERE false")
         evidence = ReconciliationEvidence(_hash(b"fixture-stopped"), _hash(b"fixture-positive"),
             DeletedReceipt(uncertain_op, reconcile_scope.datapack, "uncertain-document", True))
         def verify_uncertain(s, kind, snapshot, supplied):
