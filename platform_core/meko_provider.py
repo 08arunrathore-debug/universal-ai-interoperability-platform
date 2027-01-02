@@ -17,6 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from .content_policy import check_content
 from .context_store import AccessDenied, Principal, _identifier
+from .meko_contract import MekoContractPin
 
 _SEARCH = "knowledgebase_search"
 _MAX_BYTES = 512 * 1024
@@ -59,6 +60,9 @@ class MekoConfig:
     query: str = ""
     documents: tuple[MekoDocument, ...] = ()
     timeout: int = 10
+    # Operator-pinned existing conversation; never request/model supplied.
+    conversation_id: str = ""
+    contract_pin: MekoContractPin | None = None
 
     def __post_init__(self):
         if type(self.enabled) is not bool or type(self.isolated_datapack_approved) is not bool:
@@ -90,6 +94,12 @@ class MekoConfig:
                 raise ValueError("duplicate document mapping")
         if type(self.timeout) is not int or not 1 <= self.timeout <= 30:
             raise ValueError("invalid timeout")
+        if self.conversation_id != "":
+            _identifier(self.conversation_id, "trusted conversation")
+        if self.contract_pin is not None:
+            if type(self.contract_pin) is not MekoContractPin:
+                raise ValueError("trusted contract pin required")
+            self.contract_pin.check_context(self.endpoint, self.datapack, self.conversation_id, "read")
 
 
 class _BudgetStream(httpx.AsyncByteStream):
@@ -249,6 +259,10 @@ class MekoProvider:
                     ) as session:
                         await session.initialize()
                         listed = await session.list_tools()
+                        if listed.nextCursor is not None:
+                            raise MekoUnavailable("Meko tool listing incomplete")
+                        if config.contract_pin is not None:
+                            config.contract_pin.verify(listed)
                         tools = [tool for tool in listed.tools if tool.name == _SEARCH]
                         if len(tools) != 1:
                             raise MekoUnavailable("Meko scoped tool unavailable")
@@ -257,6 +271,8 @@ class MekoProvider:
                             "query": config.query,
                             "limit": len(config.documents),
                         }
+                        if config.conversation_id:
+                            arguments["conversation_id"] = config.conversation_id
                         schema = tools[0].inputSchema
                         properties = schema.get("properties", {})
                         if not isinstance(properties, dict) or not arguments.keys() <= properties.keys():
