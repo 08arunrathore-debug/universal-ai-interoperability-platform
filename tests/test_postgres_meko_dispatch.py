@@ -1,13 +1,15 @@
 """SQL-shaped native dispatch authorization tests, no network or provider."""
 from dataclasses import replace
 import json
+import re
 import unittest
 
 from platform_core.context_store import AccessDenied, Conflict, Principal
 from platform_core.meko_sync import _hash
 from platform_core.postgres_meko import PostgresMekoAuthority
 from platform_core.postgres_meko_deletion import PostgresMekoDeletion
-from platform_core.postgres_meko_dispatch import PostgresMekoDispatchGate
+from platform_core.postgres_meko_dispatch import DISPATCH_SCHEMA, PostgresMekoDispatchGate
+from platform_core.postgres_persistence import PersistenceError
 from platform_core.postgres_meko_journal import PostgresMekoJournal
 from platform_core.postgres_meko_review import PostgresMekoExportReviews
 import test_postgres_meko_deletion as fixtures
@@ -21,6 +23,9 @@ class DispatchTests(unittest.TestCase):
         self.journal = self.f.journal
         self.deletion = PostgresMekoDeletion(self.journal, verify_deleted=lambda *_: False)
         self.gate = PostgresMekoDispatchGate(self.journal, deletion=self.deletion)
+        for statement in DISPATCH_SCHEMA:
+            sql = re.sub(r" CHECK\(\w+ ~ '[^']+'\)", "", statement.replace(' COLLATE "C"', ""))
+            self.f.f.db.execute(sql.replace("REFERENCES uai_persistence.", "REFERENCES "))
 
     def export(self):
         self.f.stage()
@@ -117,3 +122,71 @@ class DispatchTests(unittest.TestCase):
             self.gate.recheck_delete(self.f.a, claim, candidate)
         with self.assertRaises(AccessDenied):
             PostgresMekoDispatchGate(self.journal).prepare_delete(self.f.a, self.f.op, claim)
+
+
+    def intents(self):
+        return self.f.f.db.execute("SELECT * FROM uai_persistence.meko_dispatch_intents").fetchall()
+
+    def test_export_reservation_is_durable_and_redacted(self):
+        claim = self.export()
+        self.f.f.flags.clear()
+        candidate = self.gate.reserve_export(self.f.a, self.f.op, claim)
+        self.assertEqual(self.f.f.flags, [False])
+        self.assertEqual(candidate.payload_hash, self.f.row["payload_hash"])
+        self.assertEqual(len(self.intents()), 1)
+        self.assertEqual(self.intents()[0][5:8], ("export", candidate.revision, _hash(claim.encode())))
+        self.assertNotIn(claim, repr(self.intents()))
+        self.assertNotIn("pinned text", repr(self.intents()))
+        restarted = PostgresMekoDispatchGate(PostgresMekoJournal(self.f.reviews))
+        with self.assertRaises(Conflict):
+            restarted.reserve_export(self.f.a, self.f.op, claim)
+        self.assertTrue(restarted.recheck_export(self.f.a, claim, candidate))
+
+    def test_denied_claim_and_revoked_review_never_reserve(self):
+        claim = self.export()
+        with self.assertRaises(AccessDenied):
+            self.gate.reserve_export(self.f.human, self.f.op, claim)
+        with self.assertRaises(Conflict):
+            self.gate.reserve_export(self.f.a, self.f.op, "0"*64)
+        self.f.reviews.revoke(self.f.human, self.f.row["review_id"], expected_revision=1)
+        with self.assertRaises(AccessDenied):
+            self.gate.reserve_export(self.f.a, self.f.op, claim)
+        self.assertEqual(self.intents(), [])
+
+    def test_independent_export_and_deletion_reservations(self):
+        token = self.export()
+        self.gate.reserve_export(self.f.a, self.f.op, token)
+        self.journal.accept_indexed(self.f.a, self.f.op, token, self.f.receipt())
+        self.f.retention_policy()
+        self.deletion.quarantine(self.f.human, self.f.op, expected_revision=3)
+        claim = self.deletion.claim(self.f.a, self.f.approve())
+        target = self.gate.reserve_delete(self.f.a, self.f.op, claim)
+        self.assertEqual(target.document_id, "doc-1")
+        self.assertEqual({row[5] for row in self.intents()}, {"export", "delete"})
+        self.assertNotIn("doc-1", repr(self.intents()))
+        self.assertNotIn(claim, repr(self.intents()))
+        with self.assertRaises(Conflict):
+            self.gate.reserve_delete(self.f.a, self.f.op, claim)
+
+    def test_deletion_hold_denies_reservation(self):
+        claim = self.delete()
+        self.f.f.db.execute("UPDATE uai_persistence.project_retention SET hold=1,revision=2")
+        with self.assertRaises(AccessDenied):
+            self.gate.reserve_delete(self.f.a, self.f.op, claim)
+        self.assertEqual(self.intents(), [])
+
+    def test_failed_commit_releases_no_candidate(self):
+        claim = self.export()
+        self.f.f.commit_failure = "08006"
+        try:
+            with self.assertRaises(PersistenceError):
+                self.gate.reserve_export(self.f.a, self.f.op, claim)
+        finally:
+            self.f.f.commit_failure = None
+        self.assertEqual(self.intents(), [])
+
+    def test_missing_schema_fails_closed(self):
+        claim = self.export()
+        self.f.f.db.execute("DROP TABLE uai_persistence.meko_dispatch_intents")
+        with self.assertRaises(PersistenceError):
+            self.gate.reserve_export(self.f.a, self.f.op, claim)

@@ -154,3 +154,5 @@ Suggested recording (4:45, actual timing verified before submission):
 - 4:30–4:45: clear value and limitations, verified submission assets.
 
 Do not substitute a prerecorded fake interaction for real runs. Preserve actual trace/test logs, reproducible setup and honest evidence of limitations.
+
+CC.03u adds [durable native PostgreSQL dispatch intents](contextcon-cc03-postgres-dispatch-intents.md): fresh native authorization and one append-only effect reservation per operation and kind, committed before returning the target; restart/concurrent replay denial, redacted evidence and no automatic retry. External fencing, actual provider gateway and deployment remain gated.
