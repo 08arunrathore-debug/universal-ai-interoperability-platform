@@ -156,3 +156,5 @@ Suggested recording (4:45, actual timing verified before submission):
 Do not substitute a prerecorded fake interaction for real runs. Preserve actual trace/test logs, reproducible setup and honest evidence of limitations.
 
 CC.03u adds [durable native PostgreSQL dispatch intents](contextcon-cc03-postgres-dispatch-intents.md): fresh native authorization and one append-only effect reservation per operation and kind, committed before returning the target; restart/concurrent replay denial, redacted evidence and no automatic retry. External fencing, actual provider gateway and deployment remain gated.
+
+CC.03v adds [native PostgreSQL Meko write gateway composition](contextcon-cc03-postgres-write-gateway.md): explicit pinned loopback MCP transport, durable intent reservation, fresh authorization at every effect, bounded positive wire observations and mandatory independently reviewed recovery/reconciliation even on a positive response. Live provider semantics, external fencing, supported deployment and two-agent acceptance remain gated.

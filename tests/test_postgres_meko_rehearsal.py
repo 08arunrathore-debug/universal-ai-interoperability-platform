@@ -625,7 +625,27 @@ class RealMekoReviewTests(unittest.TestCase):
         deletion_id = dr.review(human, uncertain_op, expected_revision=4, expected_document_id="uncertain-document",
                                 request_key="uncertain-delete", consent=True)
         claim = dw.claim(worker, deletion_id)
-        dw.mark_uncertain(worker, uncertain_op, claim)
+        # Real TLS PostgreSQL journal plus actual MCP SDK over a mock transport.
+        # A positive wire observation is not an independent receipt acceptance.
+        import asyncio
+        import httpx
+        from platform_core.postgres_meko_write_gateway import PostgresMekoWriteGateway
+        from test_meko_write_gateway import Wire
+        from test_postgres_meko_write_gateway import fixture_pin
+        fixture_wire = Wire()
+        fixture_wire.datapack = reconcile_scope.datapack
+        fixture_wire.document = "uncertain-document"
+        gateway = PostgresMekoWriteGateway(PostgresMekoDispatchGate(rj, deletion=dw),
+            token="fixture-token", upload_prefix="/upload/", conversation_id="conversation",
+            contract_pin=fixture_pin(reconcile_scope), contract_approved=True,
+            transport_factory=lambda: httpx.MockTransport(fixture_wire.handle))
+        observation = asyncio.run(gateway.delete(worker, uncertain_op, claim))
+        self.assertEqual(observation, DeletedReceipt(uncertain_op, reconcile_scope.datapack,
+                                                     "uncertain-document", True))
+        self.assertEqual(rj.status(worker, uncertain_op)["state"], "delete_uncertain")
+        with self.assertRaises(Conflict):
+            asyncio.run(gateway.delete(worker, uncertain_op, claim))
+        self.assertEqual(len(fixture_wire.calls), 1)
         evidence = ReconciliationEvidence(_hash(b"fixture-stopped"), _hash(b"fixture-positive"),
             DeletedReceipt(uncertain_op, reconcile_scope.datapack, "uncertain-document", True))
         def verify_uncertain(s, kind, snapshot, supplied):
@@ -649,10 +669,8 @@ class RealMekoReviewTests(unittest.TestCase):
         self.assertEqual(migrator.status()["version"], 18)
 
         # HTTP control uses a distinct maintenance login, not the worker.
-        import asyncio
         import tempfile
         from pathlib import Path
-        import httpx
         from platform_core.context_store import ContextStore
         from platform_core.postgres_api import NativeHumanBindings
         from platform_core.postgres_meko_control_api import create_postgres_meko_control_app

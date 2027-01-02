@@ -45,18 +45,11 @@ def _result(result):
     return data
 
 
-class MekoWriteGateway:
-    """Use a pinned loopback MCP endpoint and an independently pinned upload path.
+class _MekoWireClient:
+    """Trusted, bounded wire helpers shared by candidate gateways."""
 
-    The provider must attest document key, pack, digest and document ID explicitly.
-    A provider version without those fields cannot activate mappings. Enable only
-    after reviewing the installed provider contract; fixture support is not proof.
-    """
-
-    def __init__(self, sync, *, token, upload_prefix, conversation_id,
-                 contract_approved=False, timeout=15, polls=3, transport_factory=None, contract_pin=None):
-        if not isinstance(sync, MekoSync) or contract_approved is not True:
-            raise ValueError("trusted sync and reviewed provider contract required")
+    def _configure(self, scope, *, token, upload_prefix, conversation_id,
+                   timeout, polls, transport_factory, contract_pin):
         if not isinstance(token, str) or not 1 <= len(token) <= 4096 or any(
             ord(c) < 33 or ord(c) > 126 for c in token
         ):
@@ -69,13 +62,92 @@ class MekoWriteGateway:
         if contract_pin is not None:
             if type(contract_pin) is not MekoContractPin:
                 raise ValueError("trusted contract pin required")
-            contract_pin.check_context(sync.scope.endpoint, sync.scope.datapack, conversation_id, "write")
+            contract_pin.check_context(scope.endpoint, scope.datapack, conversation_id, "write")
         self._contract_pin = contract_pin
         if type(timeout) is not int or not 1 <= timeout <= 30 or type(polls) is not int or not 1 <= polls <= 5:
             raise ValueError("invalid gateway budget")
-        self._sync, self._token = sync, token
+        self._scope, self._token = scope, token
         self._prefix, self._conversation = upload_prefix, conversation_id
         self._timeout, self._polls, self._factory = timeout, polls, transport_factory
+
+    def _transport(self):
+        return self._factory() if self._factory else httpx.AsyncHTTPTransport(retries=0, trust_env=False)
+
+    @asynccontextmanager
+    async def _session(self):
+        endpoint = self._scope.endpoint
+        async with httpx.AsyncClient(
+            transport=_BoundTransport(endpoint, self._transport()), trust_env=False,
+            follow_redirects=False, timeout=self._timeout,
+            headers={"Authorization": "Bearer " + self._token, "Accept-Encoding": "identity"},
+        ) as client:
+            async with streamable_http_client(endpoint, http_client=client) as streams:
+                async with ClientSession(
+                    streams[0], streams[1], read_timeout_seconds=timedelta(seconds=self._timeout)
+                ) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    if listed.nextCursor is not None:
+                        raise MekoUnavailable("Meko tool listing incomplete")
+                    if self._contract_pin is not None:
+                        self._contract_pin.verify(listed)
+                    yield session, listed.tools
+
+    async def _call(self, connection, name, args, authorize=None):
+        session, tools = connection
+        args = dict(args, datapack_id=self._scope.datapack, conversation_id=self._conversation)
+        matching = [tool for tool in tools if tool.name == name]
+        if len(matching) != 1:
+            raise MekoUnavailable("Meko tool unavailable")
+        schema = matching[0].inputSchema
+        props, required = schema.get("properties"), schema.get("required", [])
+        if not isinstance(props, dict) or not args.keys() <= props.keys() or not isinstance(required, list) or not all(
+            isinstance(key, str) and key in args for key in required
+        ):
+            raise MekoUnavailable("Meko tool schema mismatch")
+        if authorize is not None:
+            authorize()
+        return _result(await session.call_tool(name, args))
+
+    def _url(self, raw):
+        # Reject normalization tricks, credentials, fragments and encoded paths.
+        origin = self._scope.endpoint.removesuffix("/mcp")
+        if not isinstance(raw, str) or len(raw) > 4096 or not re.fullmatch(
+            re.escape(origin + self._prefix) + r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\?[!-~]+)?", raw
+        ) or "#" in raw or "\\" in raw:
+            raise MekoUnavailable("Meko upload destination denied")
+        return raw
+
+    async def _post(self, url, payload, authorize):
+        # Separate client: signed upload never receives the MCP bearer/cookies.
+        async with httpx.AsyncClient(
+            transport=_BoundTransport(url, self._transport()), trust_env=False,
+            follow_redirects=False, timeout=self._timeout,
+            headers={"Accept-Encoding": "identity"},
+        ) as client:
+            authorize()
+            async with client.stream("POST", url, content=payload,
+                                     headers={"Content-Type": "application/octet-stream"}) as response:
+                if response.status_code not in (200, 201, 204):
+                    raise MekoUnavailable("Meko upload not acknowledged")
+
+
+class MekoWriteGateway(_MekoWireClient):
+    """Use a pinned loopback MCP endpoint and an independently pinned upload path.
+
+    The provider must attest document key, pack, digest and document ID explicitly.
+    A provider version without those fields cannot activate mappings. Enable only
+    after reviewing the installed provider contract; fixture support is not proof.
+    """
+
+    def __init__(self, sync, *, token, upload_prefix, conversation_id,
+                 contract_approved=False, timeout=15, polls=3, transport_factory=None, contract_pin=None):
+        if not isinstance(sync, MekoSync) or contract_approved is not True:
+            raise ValueError("trusted sync and reviewed provider contract required")
+        self._configure(sync.scope, token=token, upload_prefix=upload_prefix,
+                        conversation_id=conversation_id, timeout=timeout, polls=polls,
+                        transport_factory=transport_factory, contract_pin=contract_pin)
+        self._sync = sync
         with sync._db() as db:
             db.execute(_SCHEMA)
             db.execute("CREATE TABLE IF NOT EXISTS meko_wire_scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding TEXT NOT NULL)")
@@ -83,9 +155,6 @@ class MekoWriteGateway:
             db.execute("INSERT OR IGNORE INTO meko_wire_scope VALUES (1,?)", (binding,))
             if db.execute("SELECT binding FROM meko_wire_scope").fetchone()[0] != binding:
                 raise ValueError("Meko wire scope mismatch")
-
-    def _transport(self):
-        return self._factory() if self._factory else httpx.AsyncHTTPTransport(retries=0, trust_env=False)
 
     def _row(self, scope, operation, state):
         self._sync._gate(dispatch=True)
@@ -113,64 +182,6 @@ class MekoWriteGateway:
         if row["document_id"] != document:
             raise MekoUnavailable("Meko deletion target denied")
         self._sync._approved(self._sync._approve_delete, row)
-
-    @asynccontextmanager
-    async def _session(self):
-        endpoint = self._sync.scope.endpoint
-        async with httpx.AsyncClient(
-            transport=_BoundTransport(endpoint, self._transport()), trust_env=False,
-            follow_redirects=False, timeout=self._timeout,
-            headers={"Authorization": "Bearer " + self._token, "Accept-Encoding": "identity"},
-        ) as client:
-            async with streamable_http_client(endpoint, http_client=client) as streams:
-                async with ClientSession(
-                    streams[0], streams[1], read_timeout_seconds=timedelta(seconds=self._timeout)
-                ) as session:
-                    await session.initialize()
-                    listed = await session.list_tools()
-                    if listed.nextCursor is not None:
-                        raise MekoUnavailable("Meko tool listing incomplete")
-                    if self._contract_pin is not None:
-                        self._contract_pin.verify(listed)
-                    yield session, listed.tools
-
-    async def _call(self, connection, name, args, authorize=None):
-        session, tools = connection
-        args = dict(args, datapack_id=self._sync.scope.datapack, conversation_id=self._conversation)
-        matching = [tool for tool in tools if tool.name == name]
-        if len(matching) != 1:
-            raise MekoUnavailable("Meko tool unavailable")
-        schema = matching[0].inputSchema
-        props, required = schema.get("properties"), schema.get("required", [])
-        if not isinstance(props, dict) or not args.keys() <= props.keys() or not isinstance(required, list) or not all(
-            isinstance(key, str) and key in args for key in required
-        ):
-            raise MekoUnavailable("Meko tool schema mismatch")
-        if authorize is not None:
-            authorize()
-        return _result(await session.call_tool(name, args))
-
-    def _url(self, raw):
-        # Reject normalization tricks, credentials, fragments and encoded paths.
-        origin = self._sync.scope.endpoint.removesuffix("/mcp")
-        if not isinstance(raw, str) or len(raw) > 4096 or not re.fullmatch(
-            re.escape(origin + self._prefix) + r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:\?[!-~]+)?", raw
-        ) or "#" in raw or "\\" in raw:
-            raise MekoUnavailable("Meko upload destination denied")
-        return raw
-
-    async def _post(self, url, payload, authorize):
-        # Separate client: signed upload never receives the MCP bearer/cookies.
-        async with httpx.AsyncClient(
-            transport=_BoundTransport(url, self._transport()), trust_env=False,
-            follow_redirects=False, timeout=self._timeout,
-            headers={"Accept-Encoding": "identity"},
-        ) as client:
-            authorize()
-            async with client.stream("POST", url, content=payload,
-                                     headers={"Content-Type": "application/octet-stream"}) as response:
-                if response.status_code not in (200, 201, 204):
-                    raise MekoUnavailable("Meko upload not acknowledged")
 
     async def _indexed(self, connection, scope, operation):
         wire = self._wire(operation)
